@@ -5,6 +5,7 @@ import {
   closeRoom,
   createRoom,
   editChannel,
+  editSpots,
   expirePendingOffers,
   expireRoom,
   joinQueue,
@@ -201,5 +202,56 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
 
     const expired = expireRoom(room, 99_999_999);
     expect(expired.status).toBe("closed");
+  });
+
+  it("edits spot labels and pin coordinates live without losing occupants and blocks unsafe shrinking", () => {
+    let room = makeRoom(1000);
+    room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
+    room = mustOk(seatOrMoveUser(room, "2", 4, "1", false, 1200)); // Spot 5 occupied!
+
+    // Non-leader rejected
+    expect(
+      editSpots(room, [{ label: "Top", x: 0.5, y: 0.2 }], "2", false, 1300).ok
+    ).toBe(false);
+
+    // Shrinking to 4 spots while Spot 5 is occupied MUST be rejected
+    expect(
+      editSpots(
+        room,
+        [
+          { label: "Top", x: 0.4, y: 0.2 },
+          { label: "Mid", x: 0.7, y: 0.45 },
+          { label: "Low", x: 0.5, y: 0.7 },
+          { label: "Bot", x: 0.5, y: 0.9 }
+        ],
+        "1",
+        false,
+        1350
+      ).ok
+    ).toBe(false);
+
+    // Editing all 5 spots updates labels/coords while preserving both occupants
+    const edited = editSpots(
+      room,
+      [
+        { label: "Top-L", x: 0.3, y: 0.2 },
+        { label: "Mid-R", x: 0.78, y: 0.4 },
+        { label: "Lower", x: 0.55, y: 0.68 },
+        { label: "Bot-L", x: 0.25, y: 0.9 },
+        { label: "Bot-R", x: 0.75, y: 0.9 }
+      ],
+      "1",
+      false,
+      1400
+    );
+    expect(edited.ok).toBe(true);
+    if (edited.ok) {
+      expect(edited.visualChanged).toBe(true);
+      expect(edited.state.spots[0]?.occupant?.id).toBe("1");
+      expect(edited.state.spots[4]?.occupant?.id).toBe("2");
+      expect(edited.state.spots[4]?.label).toBe("Bot-R");
+      expect(edited.state.spots[4]?.x).toBe(0.75);
+      expect(edited.state.spots[4]?.y).toBe(0.9);
+    }
   });
 });

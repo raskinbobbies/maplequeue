@@ -646,6 +646,63 @@ export function editChannel(
   };
 }
 
+export function editSpots(
+  state: RoomState,
+  newSpots: PresetSpot[],
+  actorId: string,
+  isMod: boolean,
+  now: number
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue is already closed." };
+  }
+  if (!canManageRoom(state, actorId, isMod)) {
+    return { ok: false, error: "Only the Party Leader or a Mod can edit platform spots." };
+  }
+  const bounded = newSpots.slice(0, MAX_SPOTS);
+  if (bounded.length === 0) {
+    return { ok: false, error: "Provide 1–8 platform spots (e.g. `Top@50/18`)." };
+  }
+
+  // Never silently evict someone if shrinking spot count
+  for (let i = bounded.length; i < state.spots.length; i++) {
+    const removed = state.spots[i]!;
+    if (removed.occupant) {
+      return {
+        ok: false,
+        error: `Move or remove <@${removed.occupant.id}> off **Spot ${removed.index + 1}** before reducing the map to ${bounded.length} spots.`
+      };
+    }
+    if (removed.pendingOffer) {
+      return {
+        ok: false,
+        error: `Cancel <@${removed.pendingOffer.user.id}>'s offer on **Spot ${removed.index + 1}** before reducing the map to ${bounded.length} spots.`
+      };
+    }
+  }
+
+  const next = cloneState(state);
+  next.spots = bounded.map((s, idx) => {
+    const prev = next.spots[idx];
+    return {
+      index: idx,
+      label: sanitizeLabel(s.label, 24) || `Spot ${idx + 1}`,
+      x: Math.max(0.05, Math.min(0.95, Number(s.x.toFixed(3)))),
+      y: Math.max(0.05, Math.min(0.95, Number(s.y.toFixed(3)))),
+      occupant: prev?.occupant ?? null,
+      seatedAt: prev?.seatedAt ?? null,
+      pendingOffer: prev?.pendingOffer ?? null
+    };
+  });
+  bumpRevision(next, now, true);
+  return {
+    ok: true,
+    state: next,
+    visualChanged: true,
+    reply: `Updated **${next.spots.length}** platform spots and pin positions.`
+  };
+}
+
 export function closeRoom(
   state: RoomState,
   actorId: string,

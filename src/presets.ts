@@ -240,10 +240,16 @@ function inferCoordFromLabel(
   return { x, y, hasHint: x !== undefined || y !== undefined };
 }
 
+export function formatSpotsForEditor(spots: ReadonlyArray<{ label: string; x: number; y: number }>): string {
+  return spots
+    .map((s) => `${s.label}@${Math.round(s.x * 100)}/${Math.round(s.y * 100)}`)
+    .join("\n");
+}
+
 export function parseCustomPlatforms(raw: string, preset?: MapPreset | null): PresetSpot[] {
   const seen = new Set<string>();
   const entries: Array<{ label: string; explicitX?: number; explicitY?: number }> = [];
-  for (const part of raw.split(",")) {
+  for (const part of raw.split(/[,\r\n]+/)) {
     const trimmed = part.trim();
     const coordMatch = EXPLICIT_COORD_RE.exec(trimmed);
     let rawLabel = trimmed;
@@ -269,12 +275,13 @@ export function parseCustomPlatforms(raw: string, preset?: MapPreset | null): Pr
 
   if (entries.length === 0) return [];
 
+  const hasExplicit = entries.some((e) => e.explicitX !== undefined);
   const hasExplicitOrHint = entries.some(
     (e) => e.explicitX !== undefined || inferCoordFromLabel(e.label).hasHint
   );
 
   // If user didn't pass explicit @x/y coords and count matches preset, reuse preset coordinates verbatim
-  if (preset && entries.length === preset.spots.length && !entries.some((e) => e.explicitX !== undefined)) {
+  if (preset && entries.length === preset.spots.length && !hasExplicit) {
     return entries.map((e, i) => ({
       label: e.label,
       x: preset.spots[i]!.x,
@@ -282,8 +289,8 @@ export function parseCustomPlatforms(raw: string, preset?: MapPreset | null): Pr
     }));
   }
 
-  // Smart positional placement from keywords (Top/Mid/Bot + Left/Right) or explicit Label@x/y
-  if (preset && hasExplicitOrHint) {
+  // Smart positional placement from explicit Label@x/y or keywords (works on both presets and custom maps!)
+  if (hasExplicit || (preset && hasExplicitOrHint)) {
     const rawSpots = entries.map((e, i) => {
       const hint = inferCoordFromLabel(e.label);
       const fallbackY =

@@ -174,6 +174,8 @@ const ACTIONS_NO_ARG = new Set([
   "bump",
   "editch",
   "editch_modal",
+  "editspots",
+  "editspots_modal",
   "rmseat",
   "rmq",
   "leadsel",

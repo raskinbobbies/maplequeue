@@ -5,7 +5,7 @@ import {
   MAX_VISIBLE_QUEUE
 } from "./types.ts";
 import { buildCustomId, truncateCodePoints } from "./discord-security.ts";
-import { MAP_PRESETS } from "./presets.ts";
+import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
 
 export interface DiscordComponent {
   type: number;
@@ -452,6 +452,12 @@ export function buildManagePanelPayload(state: RoomState): {
       {
         type: 2,
         style: 2, // Secondary
+        label: "Edit Spots",
+        custom_id: buildCustomId(state.roomId, "editspots")
+      },
+      {
+        type: 2,
+        style: 2, // Secondary
         label: "↓ Bump Board",
         custom_id: buildCustomId(state.roomId, "bump")
       },
@@ -598,6 +604,62 @@ export function buildManageAssignTargetPayload(
     content: `**Assign / Move <@${targetUserId}>** (${where})${rows.length === 1 ? "\n_No open spots available right now._" : ""}`,
     allowed_mentions: { parse: [] },
     components: rows
+  };
+}
+
+export function buildEditSpotsModal(state: RoomState): {
+  type: number;
+  data: {
+    custom_id: string;
+    title: string;
+    components: DiscordComponent[];
+  };
+} {
+  const rows: DiscordComponent[] = [
+    {
+      type: 1,
+      components: [
+        {
+          type: 4, // TextInput
+          custom_id: "spots",
+          style: 2, // Paragraph (one spot per line)
+          label: "Spots: Label@X/Y (X=left-right, Y=top-bot)",
+          value: formatSpotsForEditor(state.spots),
+          placeholder: "Top@36/21\nMid-Right@80/42\nBot-Left@30/89\nBot-Right@72/89",
+          min_length: 1,
+          max_length: 400,
+          required: true
+        }
+      ]
+    }
+  ];
+
+  if (state.mapSlug !== "custom") {
+    rows.push({
+      type: 1,
+      components: [
+        {
+          type: 4,
+          custom_id: "save_default",
+          style: 1,
+          label: "Save as server default for this map? (yes/no)",
+          value: "no",
+          placeholder: "Type yes to save for future parties",
+          min_length: 1,
+          max_length: 10,
+          required: false
+        }
+      ]
+    });
+  }
+
+  return {
+    type: 9, // MODAL
+    data: {
+      custom_id: buildCustomId(state.roomId, "editspots_modal"),
+      title: truncateCodePoints(`Edit Spots — ${state.shortName}`, 45),
+      components: rows
+    }
   };
 }
 

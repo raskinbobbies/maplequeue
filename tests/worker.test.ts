@@ -262,6 +262,73 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       );
       expect(sentCmds[0]).toMatchObject({ type: "edit_ch", newCh: 12 });
 
+      const savedTemplates = new Map<string, unknown>();
+      const origStubFetch = fakeStub.fetch;
+      fakeStub.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes("/template")) {
+          if (init?.method === "PUT") {
+            const body = JSON.parse(String(init.body)) as { mapSlug: string; spots: unknown };
+            savedTemplates.set(body.mapSlug, body.spots);
+            return Response.json({ ok: true });
+          }
+          const slug = new URL(url).searchParams.get("mapSlug") ?? "";
+          return Response.json({ spots: savedTemplates.get(slug) ?? null });
+        }
+        return origStubFetch(url, init);
+      });
+
+      // Edit Spots modal returns prefilled Label@X/Y lines, and submit updates + saves guild template
+      const editSpotsModal = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-editspots",
+            type: 3,
+            token: "t",
+            guild_id: "g1",
+            channel_id: "c1",
+            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
+            data: { custom_id: "mq:room77:editspots" }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { custom_id: string } };
+      expect(editSpotsModal.type).toBe(9);
+      expect(editSpotsModal.data.custom_id).toBe("mq:room77:editspots_modal");
+
+      sentCmds.length = 0;
+      const editSpotsSub = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-editspots-sub",
+            type: 5,
+            token: "t",
+            guild_id: "g1",
+            channel_id: "c1",
+            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
+            data: {
+              custom_id: "mq:room77:editspots_modal",
+              components: [
+                {
+                  type: 1,
+                  components: [
+                    {
+                      type: 4,
+                      custom_id: "spots",
+                      value: "Top@36/21\nMid-R@80/42\nLower@56/68\nBot-L@26/90\nBot-R@74/90"
+                    }
+                  ]
+                },
+                { type: 1, components: [{ type: 4, custom_id: "save_default", value: "yes" }] }
+              ]
+            }
+          }),
+          env
+        )
+      ).json()) as { data: { content: string } };
+      expect(sentCmds[0]).toMatchObject({ type: "edit_spots" });
+      expect(savedTemplates.has("pd3")).toBe(true);
+      expect(editSpotsSub.data.content).toContain("Saved as this server's default");
+
       // DO failure returns clean ephemeral reply instead of unhandled 500
       failDO = true;
       const errRes = await worker.fetch(

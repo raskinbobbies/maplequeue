@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildBoardPayload,
   buildEditChannelModal,
+  buildEditSpotsModal,
   buildLauncherOpenModal,
   buildLauncherPayload,
   buildManageAssignTargetPayload,
@@ -149,6 +150,11 @@ describe("format and Discord limits", () => {
     const modal = buildEditChannelModal(room.roomId, room.ch);
     expect(modal.type).toBe(9);
     expect(modal.data.custom_id).toBe("mq:r9:editch_modal");
+
+    const spotsModal = buildEditSpotsModal(room);
+    expect(spotsModal.type).toBe(9);
+    expect(spotsModal.data.custom_id).toBe("mq:r9:editspots_modal");
+    expect(JSON.stringify(spotsModal.data.components)).toContain("S1@");
 
     const choices = autocompletePresets("rotting");
     expect(choices[0]?.value).toBe("rotting2");

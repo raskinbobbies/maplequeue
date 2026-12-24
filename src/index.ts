@@ -2,6 +2,7 @@ import type {
   DiscordInteraction,
   DiscordOption,
   Env,
+  PresetSpot,
   RoomState,
   UserProfile,
   UserRef,
@@ -22,6 +23,7 @@ import {
 } from "./discord-security.ts";
 import {
   buildEditChannelModal,
+  buildEditSpotsModal,
   buildLauncherOpenModal,
   buildLauncherPayload,
   buildLinkIgnModal,
@@ -176,6 +178,45 @@ async function saveLauncherMessageId(
     });
   } catch {
     // Best-effort sticky launcher tracking
+  }
+}
+
+async function fetchMapTemplate(
+  env: Env,
+  guildId: string,
+  mapSlug: string
+): Promise<PresetSpot[] | null> {
+  if (!mapSlug || mapSlug === "custom") return null;
+  try {
+    const stub = getProfileStub(env, guildId);
+    const res = await stub.fetch(
+      `https://room.internal/template?mapSlug=${encodeURIComponent(mapSlug)}`
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { spots?: PresetSpot[] | null };
+    return Array.isArray(data.spots) && data.spots.length > 0 ? data.spots : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveMapTemplate(
+  env: Env,
+  guildId: string,
+  mapSlug: string,
+  spots: PresetSpot[]
+): Promise<boolean> {
+  if (!mapSlug || mapSlug === "custom") return false;
+  try {
+    const stub = getProfileStub(env, guildId);
+    const res = await stub.fetch("https://room.internal/template", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mapSlug, spots })
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 
@@ -467,8 +508,16 @@ async function handleSlashCommand(
       shortName,
       ch: rawCh,
       world,
-      spots,
       canAttachFiles
+    };
+
+    const resolveEffectiveSpots = async (): Promise<PresetSpot[]> => {
+      if (customSpots.length > 0) return customSpots;
+      if (preset) {
+        const saved = await fetchMapTemplate(env, guildId, preset.slug);
+        if (saved) return saved;
+      }
+      return spots;
     };
 
     // Defer immediately so Discord REST POST never risks the 3-second interaction deadline
@@ -479,8 +528,11 @@ async function handleSlashCommand(
         (async () => {
           let replyText = "Something went wrong while opening the map board. Please try again.";
           try {
-            const creator = await enrichActorWithProfile(actor, env, guildId);
-            const res = await sendRoomCommand(stub, { ...openBase, creator });
+            const [creator, effectiveSpots] = await Promise.all([
+              enrichActorWithProfile(actor, env, guildId),
+              resolveEffectiveSpots()
+            ]);
+            const res = await sendRoomCommand(stub, { ...openBase, spots: effectiveSpots, creator });
             replyText = res.reply;
           } catch (err) {
             console.error("Deferred /map open failed:", err);
@@ -495,8 +547,11 @@ async function handleSlashCommand(
       return deferredEphemeralReply();
     }
 
-    const creator = await enrichActorWithProfile(actor, env, guildId);
-    const res = await sendRoomCommand(stub, { ...openBase, creator });
+    const [creator, effectiveSpots] = await Promise.all([
+      enrichActorWithProfile(actor, env, guildId),
+      resolveEffectiveSpots()
+    ]);
+    const res = await sendRoomCommand(stub, { ...openBase, spots: effectiveSpots, creator });
     return ephemeralReply(res.reply);
   }
 
@@ -638,6 +693,17 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
     }
     // Modals MUST be the immediate response (no defer)
     return Response.json(buildEditChannelModal(state.roomId, state.ch));
+  }
+
+  if (parsed.action === "editspots") {
+    const state = await fetchRoomState(stub);
+    if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, actor.id, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can edit platform spots.");
+    }
+    return Response.json(buildEditSpotsModal(state));
   }
 
   if (parsed.action === "join") {
@@ -852,7 +918,11 @@ async function handleModalSubmit(
       }
 
       const threadStub = getRoomStub(env, guildId, threadId);
-      const creator = await enrichActorWithProfile(actor, env, guildId);
+      const [creator, savedTemplate] = await Promise.all([
+        enrichActorWithProfile(actor, env, guildId),
+        customSpots.length === 0 && preset ? fetchMapTemplate(env, guildId, preset.slug) : Promise.resolve(null)
+      ]);
+      const effectiveSpots = savedTemplate ?? spots;
       const openCmd: RoomCommand = {
         type: "open",
         interactionId: interaction.id,
@@ -864,7 +934,7 @@ async function handleModalSubmit(
         shortName,
         ch,
         world,
-        spots,
+        spots: effectiveSpots,
         creator,
         canAttachFiles
       };
@@ -905,6 +975,41 @@ async function handleModalSubmit(
     }
 
     return ephemeralReply(await launchThread());
+  }
+
+  if (parsed.action === "editspots_modal" && parsed.roomId !== "launcher") {
+    const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
+    const current = await fetchRoomState(stub);
+    if (!current || current.status !== "active" || current.roomId !== parsed.roomId) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    const rawSpots = extractModalField(interaction, "spots").trim();
+    const preset = resolvePreset(current.mapSlug);
+    const parsedSpots = parseCustomPlatforms(rawSpots, preset);
+    if (parsedSpots.length === 0) {
+      return ephemeralReply("Provide 1–8 platform spots (e.g. `Top@36/21` one per line).");
+    }
+    const res = await sendRoomCommand(stub, {
+      type: "edit_spots",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      spots: parsedSpots,
+      actorId: actor.id,
+      isMod: hasModPermission(interaction.member?.permissions)
+    });
+    if (!res.ok) return ephemeralReply(res.reply);
+
+    const saveRaw = extractModalField(interaction, "save_default").trim().toLowerCase();
+    const wantsSave = saveRaw === "yes" || saveRaw === "y" || saveRaw === "true" || saveRaw === "1";
+    if (wantsSave && current.mapSlug !== "custom") {
+      const saved = await saveMapTemplate(env, interaction.guild_id, current.mapSlug, parsedSpots);
+      if (saved) {
+        return ephemeralReply(
+          `${res.reply} Saved as this server's default layout for **${current.mapName}**!`
+        );
+      }
+    }
+    return ephemeralReply(res.reply);
   }
 
   if (parsed.action !== "editch_modal" || parsed.roomId === "launcher") {

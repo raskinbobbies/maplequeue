@@ -1,11 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserProfile, UserRef, World } from "./types.ts";
-import { OPENING_TIMEOUT_MS, PING_TTL_MS, SYNC_RECOVERY_ALARM_MS } from "./types.ts";
+import { MAX_SPOTS, OPENING_TIMEOUT_MS, PING_TTL_MS, SYNC_RECOVERY_ALARM_MS } from "./types.ts";
 import {
   claimSpot,
   closeRoom,
   createRoom,
   editChannel,
+  editSpots,
   expirePendingOffers,
   expireRoom,
   joinQueue,
@@ -116,6 +117,14 @@ export type RoomCommand =
       interactionId: string;
       roomId: string;
       newCh: number;
+      actorId: string;
+      isMod: boolean;
+    }
+  | {
+      type: "edit_spots";
+      interactionId: string;
+      roomId: string;
+      spots: PresetSpot[];
       actorId: string;
       isMod: boolean;
     }
@@ -285,6 +294,11 @@ export class MapRoomDO extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS channel_meta (
           channel_id TEXT PRIMARY KEY,
           launcher_message_id TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS map_templates (
+          map_slug TEXT PRIMARY KEY,
+          spots_json TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         );
       `);
@@ -1266,6 +1280,55 @@ export class MapRoomDO extends DurableObject<Env> {
       );
       return Response.json({ ok: true });
     }
+    if (url.pathname === "/template" && request.method === "GET") {
+      const mapSlug = url.searchParams.get("mapSlug") ?? "";
+      if (!mapSlug || mapSlug === "custom") return Response.json({ spots: null });
+      const rows = this.ctx.storage.sql
+        .exec<{ spots_json: string }>(
+          "SELECT spots_json FROM map_templates WHERE map_slug = ? LIMIT 1",
+          mapSlug
+        )
+        .toArray();
+      if (!rows[0]) return Response.json({ spots: null });
+      try {
+        const parsed = JSON.parse(rows[0].spots_json) as PresetSpot[];
+        return Response.json({ spots: Array.isArray(parsed) && parsed.length > 0 ? parsed : null });
+      } catch {
+        return Response.json({ spots: null });
+      }
+    }
+    if (url.pathname === "/template" && request.method === "PUT") {
+      const body = (await request.json()) as { mapSlug?: string; spots?: PresetSpot[] };
+      if (
+        !body?.mapSlug ||
+        body.mapSlug === "custom" ||
+        !/^[a-z0-9_-]{1,24}$/i.test(body.mapSlug) ||
+        !Array.isArray(body.spots) ||
+        body.spots.length === 0 ||
+        body.spots.length > MAX_SPOTS
+      ) {
+        return new Response("Invalid map template", { status: 400 });
+      }
+      const cleanSpots: PresetSpot[] = body.spots.map((s) => ({
+        label: String(s.label ?? "").slice(0, 24),
+        x: Math.max(0.05, Math.min(0.95, Number(s.x))),
+        y: Math.max(0.05, Math.min(0.95, Number(s.y)))
+      }));
+      if (cleanSpots.some((s) => !s.label || !Number.isFinite(s.x) || !Number.isFinite(s.y))) {
+        return new Response("Invalid spot coordinates", { status: 400 });
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO map_templates (map_slug, spots_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(map_slug) DO UPDATE SET
+           spots_json = excluded.spots_json,
+           updated_at = excluded.updated_at`,
+        body.mapSlug,
+        JSON.stringify(cleanSpots),
+        Date.now()
+      );
+      return Response.json({ ok: true });
+    }
     return new Response("Not Found", { status: 404 });
   }
 
@@ -1576,6 +1639,9 @@ export class MapRoomDO extends DurableObject<Env> {
         break;
       case "edit_ch":
         outcome = editChannel(current, cmd.newCh, cmd.actorId, cmd.isMod, now);
+        break;
+      case "edit_spots":
+        outcome = editSpots(current, cmd.spots, cmd.actorId, cmd.isMod, now);
         break;
       case "close":
         outcome = closeRoom(current, cmd.actorId, cmd.isMod, now);
