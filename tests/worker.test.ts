@@ -519,7 +519,7 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       expect(customRes.type).toBe(9);
       expect(customRes.data.custom_id).toBe("mq:launcher:open_modal:custom");
 
-      // Submitting preset modal spawns thread, opens board in thread DO, adds member, edits reply
+      // Submitting preset modal with custom spot names preserves preset slug & vertical coordinates
       discordCalls.length = 0;
       sentCmds.length = 0;
       doNames.length = 0;
@@ -539,7 +539,16 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
               components: [
                 { type: 1, components: [{ type: 4, custom_id: "ch", value: "7" }] },
                 { type: 1, components: [{ type: 4, custom_id: "world", value: "z" }] },
-                { type: 1, components: [{ type: 4, custom_id: "platforms", value: "" }] }
+                {
+                  type: 1,
+                  components: [
+                    {
+                      type: 4,
+                      custom_id: "platforms",
+                      value: "Spore/Mye, Mye/Dusk, Dusk Mid, Dusk Bot"
+                    }
+                  ]
+                }
               ]
             }
           }),
@@ -556,7 +565,13 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
         channelId: "thread-99",
         mapSlug: "rotting2",
         ch: 7,
-        world: "Zenith"
+        world: "Zenith",
+        spots: [
+          { label: "Spore/Mye", x: 0.5, y: 0.16 },
+          { label: "Mye/Dusk", x: 0.5, y: 0.39 },
+          { label: "Dusk Mid", x: 0.5, y: 0.62 },
+          { label: "Dusk Bot", x: 0.5, y: 0.86 }
+        ]
       });
       expect(
         discordCalls.some((c) => c.method === "PUT" && c.url.endsWith("/channels/thread-99/thread-members/u2"))

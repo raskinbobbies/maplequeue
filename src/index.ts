@@ -222,9 +222,8 @@ async function handleSlashCommand(
     }
     const world: World = rawWorld === "Zenith" ? "Zenith" : "Windia";
     const preset = resolvePreset(rawMap);
-    const customSpots = rawPlatforms ? parseCustomPlatforms(rawPlatforms) : [];
-    const usingCustomSpots = customSpots.length > 0;
-    const spots = usingCustomSpots ? customSpots : preset?.spots ?? [];
+    const customSpots = rawPlatforms ? parseCustomPlatforms(rawPlatforms, preset) : [];
+    const spots = customSpots.length > 0 ? customSpots : preset?.spots ?? [];
 
     if (spots.length === 0) {
       return ephemeralReply(
@@ -240,8 +239,7 @@ async function handleSlashCommand(
       roomId: interaction.id,
       guildId: interaction.guild_id,
       channelId: interaction.channel_id,
-      // Use schematic renderer when custom platforms override preset coordinates
-      mapSlug: preset && !usingCustomSpots ? preset.slug : "custom",
+      mapSlug: preset ? preset.slug : "custom",
       mapName,
       shortName,
       ch: rawCh,
@@ -484,9 +482,8 @@ async function handleModalSubmit(
     const isCustomModal = parsed.arg === "custom";
     const rawMapName = isCustomModal ? extractModalField(interaction, "map").trim() : (parsed.arg ?? "");
     const preset = resolvePreset(rawMapName);
-    const customSpots = rawPlatforms ? parseCustomPlatforms(rawPlatforms) : [];
-    const usingCustomSpots = customSpots.length > 0;
-    const spots = usingCustomSpots ? customSpots : preset?.spots ?? [];
+    const customSpots = rawPlatforms ? parseCustomPlatforms(rawPlatforms, preset) : [];
+    const spots = customSpots.length > 0 ? customSpots : preset?.spots ?? [];
 
     if (spots.length === 0) {
       return ephemeralReply(
@@ -500,7 +497,7 @@ async function handleModalSubmit(
     const shortName = preset && !isCustomModal
       ? preset.shortName
       : sanitizeLabel(rawMapName, 14) || preset?.shortName || "Map";
-    const mapSlug = preset && !usingCustomSpots ? preset.slug : "custom";
+    const mapSlug = preset ? preset.slug : "custom";
     const canAttachFiles = hasBotAttachPermission(interaction.app_permissions);
     const guildId = interaction.guild_id;
     const parentChannelId = interaction.channel_id;

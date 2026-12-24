@@ -103,6 +103,14 @@ describe("renderer and avatar fetcher", () => {
     expect(resolvePreset("coolies")?.slug).toBe("coolies");
     expect(resolvePreset("gobies")?.slug).toBe("gobies");
     expect(resolvePreset("skeles")?.slug).toBe("skeles");
+
+    // Custom spot count on tall preset distributes vertically along shaft
+    const threeSpots = parseCustomPlatforms("Top, Mid, Bot", rot2);
+    expect(threeSpots).toEqual([
+      { label: "Top", x: 0.5, y: 0.16 },
+      { label: "Mid", x: 0.5, y: 0.51 },
+      { label: "Bot", x: 0.5, y: 0.86 }
+    ]);
   });
 
   it("uses redirect:manual (rejects 302), accepts PNG/JPEG, rejects WebP/oversized, skips #6+, and caches hits", async () => {

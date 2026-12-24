@@ -218,7 +218,7 @@ export function autocompletePresets(query: string): Array<{ name: string; value:
   }));
 }
 
-export function parseCustomPlatforms(raw: string): PresetSpot[] {
+export function parseCustomPlatforms(raw: string, preset?: MapPreset | null): PresetSpot[] {
   const seen = new Set<string>();
   const labels: string[] = [];
   for (const part of raw.split(",")) {
@@ -230,6 +230,28 @@ export function parseCustomPlatforms(raw: string): PresetSpot[] {
     labels.push(clean);
     if (labels.length >= MAX_SPOTS) break;
   }
+
+  // When renaming spots on a known preset, preserve its real minimap coordinates
+  if (preset && labels.length > 0) {
+    if (labels.length === preset.spots.length) {
+      return labels.map((label, i) => ({
+        label,
+        x: preset.spots[i]!.x,
+        y: preset.spots[i]!.y
+      }));
+    }
+    if (preset.aspect < 0.85) {
+      return labels.map((label, i) => ({
+        label,
+        x: 0.5,
+        y:
+          labels.length === 1
+            ? 0.5
+            : Number((0.16 + (i / (labels.length - 1)) * 0.7).toFixed(3))
+      }));
+    }
+  }
+
   const cols = labels.length <= 4 ? labels.length : Math.ceil(labels.length / 2);
   const rows = labels.length <= 4 ? 1 : 2;
   return labels.map((label, i) => {
