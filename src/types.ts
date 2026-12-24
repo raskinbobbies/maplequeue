@@ -38,6 +38,7 @@ export interface RoomState {
   visualRevision: number;
   lastAttachmentId: string | null;
   lastAttachmentFilename: string | null;
+  lastRenderedVisualRevision: number;
   createdAt: number;
   updatedAt: number;
   expiresAt: number;
@@ -51,6 +52,8 @@ export interface PresetSpot {
 
 export interface MapPreset {
   slug: string;
+  mapId?: string;
+  aspect: number;
   name: string;
   shortName: string;
   aliases: string[];
@@ -67,6 +70,7 @@ export interface Env {
 export const MAX_SPOTS = 8;
 export const MAX_QUEUE = 25;
 export const MAX_VISIBLE_QUEUE = 10;
+export const MAX_VISUAL_QUEUE = 5;
 export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 export const OPENING_TIMEOUT_MS = 45 * 1000;
 export const PING_TTL_MS = 10 * 60 * 1000;

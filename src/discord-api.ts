@@ -127,6 +127,65 @@ async function parseRetryAfterMs(res: Response): Promise<{ ms: number; bodyText:
   return { ms: 2000, bodyText };
 }
 
+interface DiscordRawMessage {
+  id: string;
+  attachments?: Array<{ id: string; filename?: string }>;
+  components?: unknown[];
+}
+
+function findGalleryAttachment(
+  nodes: unknown[] | undefined
+): { id: string; filename: string | null } | null {
+  if (!Array.isArray(nodes)) return null;
+  for (const node of nodes) {
+    if (!node || typeof node !== "object") continue;
+    const rec = node as Record<string, unknown>;
+    if (rec.type === 12 && Array.isArray(rec.items)) {
+      for (const item of rec.items) {
+        if (!item || typeof item !== "object") continue;
+        const media = (item as Record<string, unknown>).media as Record<string, unknown> | undefined;
+        if (media && typeof media.attachment_id === "string" && media.attachment_id.length > 0) {
+          let filename: string | null = null;
+          if (typeof media.url === "string") {
+            const cleanPath = media.url.split("?")[0] ?? "";
+            const seg = cleanPath.split("/").pop();
+            if (seg) filename = seg;
+          }
+          return { id: media.attachment_id, filename };
+        }
+      }
+    }
+    if (Array.isArray(rec.components)) {
+      const nested = findGalleryAttachment(rec.components);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function extractAttachment(
+  msg: DiscordRawMessage,
+  fallbackFilename?: string
+): { attachmentId: string | null; attachmentFilename: string | null } {
+  // In Discord Components V2, files referenced by MediaGallery appear in components[*].items[*].media.attachment_id
+  // while top-level msg.attachments is empty. Check components first, then fall back to msg.attachments[0].
+  const fromGallery = findGalleryAttachment(msg.components);
+  if (fromGallery) {
+    return {
+      attachmentId: fromGallery.id,
+      attachmentFilename: fromGallery.filename ?? fallbackFilename ?? null
+    };
+  }
+  const top = msg.attachments?.[0];
+  if (top?.id) {
+    return {
+      attachmentId: top.id,
+      attachmentFilename: top.filename ?? fallbackFilename ?? null
+    };
+  }
+  return { attachmentId: null, attachmentFilename: null };
+}
+
 export function createDiscordClient(
   botToken: string,
   fetchImpl: typeof fetch = fetch
@@ -138,7 +197,7 @@ export function createDiscordClient(
     file?: FileUpload,
     auth = true,
     allowInlineRetry = true
-  ): Promise<{ id: string; attachments?: Array<{ id: string; filename?: string }> }> {
+  ): Promise<DiscordRawMessage> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const built = payload !== undefined ? buildRequestBody(payload, file) : null;
       const headers: Record<string, string> = {
@@ -168,10 +227,7 @@ export function createDiscordClient(
         throw new DiscordApiError(res.status, text, null, parseDiscordCode(text));
       }
 
-      return (await res.json()) as {
-        id: string;
-        attachments?: Array<{ id: string; filename?: string }>;
-      };
+      return (await res.json()) as DiscordRawMessage;
     }
     throw new DiscordApiError(429, "Rate limited after retry", 2000);
   }
@@ -179,12 +235,8 @@ export function createDiscordClient(
   return {
     async createChannelMessage(channelId, payload, file) {
       const msg = await requestJson("POST", `/channels/${channelId}/messages`, payload, file);
-      const att = msg.attachments?.[0];
-      return {
-        id: msg.id,
-        attachmentId: att?.id ?? null,
-        attachmentFilename: att?.filename ?? file?.filename ?? null
-      };
+      const { attachmentId, attachmentFilename } = extractAttachment(msg, file?.filename);
+      return { id: msg.id, attachmentId, attachmentFilename };
     },
 
     async editChannelMessage(channelId, messageId, payload, file) {
@@ -194,12 +246,8 @@ export function createDiscordClient(
         payload,
         file
       );
-      const att = msg.attachments?.[0];
-      return {
-        id: msg.id,
-        attachmentId: att?.id ?? null,
-        attachmentFilename: att?.filename ?? file?.filename ?? null
-      };
+      const { attachmentId, attachmentFilename } = extractAttachment(msg, file?.filename);
+      return { id: msg.id, attachmentId, attachmentFilename };
     },
 
     async checkMessageExists(channelId, messageId) {

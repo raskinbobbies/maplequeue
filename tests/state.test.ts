@@ -60,14 +60,30 @@ describe("room state machine", () => {
 
     const q1 = joinQueue(room, u("5", "Aelle"), 3000);
     expect(q1.ok).toBe(true);
-    if (q1.ok) expect(q1.visualChanged).toBe(false);
+    // Top-5 waitlist entry updates the visual Waitlist Avatar Rail
+    if (q1.ok) expect(q1.visualChanged).toBe(true);
     room = mustOk(q1);
+
+    // Queue positions #1..#5 update the visual rail, #6 flips the 5+ overflow indicator, and #7+ skips re-render
+    for (let i = 6; i <= 9; i++) {
+      room = mustOk(joinQueue(room, u(String(i), `Q${i}`), 3000 + i));
+    }
+    const q6 = joinQueue(room, u("10", "SixthWaiter"), 3050);
+    expect(q6.ok).toBe(true);
+    if (q6.ok) expect(q6.visualChanged).toBe(true); // 5 -> 5+ boundary
+    room = mustOk(q6);
+
+    const q7 = joinQueue(room, u("11", "DeepWaiter"), 3060);
+    expect(q7.ok).toBe(true);
+    if (q7.ok) expect(q7.visualChanged).toBe(false); // #7+ skips render
+    room = mustOk(q7);
 
     // Vacate spot 4 while queue is non-empty -> new joiner MUST go to FIFO tail, not cut in front of #1
     room = mustOk(leaveRoom(room, "4", 3100));
-    room = mustOk(joinQueue(room, u("6", "Tora"), 3200));
+    room = mustOk(joinQueue(room, u("12", "Tora"), 3200));
     expect(room.spots[3]?.occupant).toBeNull();
-    expect(room.queue.map((x) => x.user.id)).toEqual(["5", "6"]);
+    expect(room.queue[0]?.user.id).toBe("5");
+    expect(room.queue[room.queue.length - 1]?.user.id).toBe("12");
   });
 
   it("enforces waitlist cap of 25", () => {
@@ -156,7 +172,10 @@ describe("room state machine", () => {
     expect(passLeader(room, "2", "2", false, 1200).ok).toBe(false);
     expect(closeRoom(room, "2", false, 1200).ok).toBe(false);
 
-    room = mustOk(editChannel(room, 12, "999", true, 1300));
+    const chRes = editChannel(room, 12, "999", true, 1300);
+    expect(chRes.ok).toBe(true);
+    if (chRes.ok) expect(chRes.visualChanged).toBe(false);
+    room = mustOk(chRes);
     expect(room.ch).toBe(12);
 
     room = mustOk(passLeader(room, "2", "1", false, 1400));

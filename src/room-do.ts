@@ -14,7 +14,15 @@ import {
   type StateOutcome
 } from "./state.ts";
 import { buildBoardPayload, type DiscordMessagePayload } from "./format.ts";
-import { createDiscordClient, DiscordApiError, type DiscordClient } from "./discord-api.ts";
+import {
+  createDiscordClient,
+  DiscordApiError,
+  type DiscordClient,
+  type DiscordMessageResult,
+  type FileUpload
+} from "./discord-api.ts";
+import { fetchRoomAvatars } from "./avatars.ts";
+import { renderTacticalCardPng } from "./renderer.ts";
 
 export type RoomCommand =
   | {
@@ -30,6 +38,7 @@ export type RoomCommand =
       world: World;
       spots: PresetSpot[];
       creator: UserRef;
+      canAttachFiles?: boolean;
     }
   | {
       type: "join";
@@ -97,9 +106,28 @@ type PendingEditRow = {
   channel_id: string;
   room_id: string;
   revision: number;
+  state_json: string | null;
+  legacy_payload_json: string | null;
+  next_retry_at: number;
+  attempts: number;
+};
+
+type LegacyPendingEditRow = {
+  message_id: string;
+  channel_id: string;
+  room_id: string;
+  revision: number;
   payload_json: string;
   next_retry_at: number;
   attempts: number;
+};
+
+type MessageAttachmentRow = {
+  message_id: string;
+  attachment_id: string | null;
+  attachment_filename: string | null;
+  rendered_visual_revision: number;
+  image_retry_after: number;
 };
 
 type PendingPingRow = {
@@ -121,6 +149,33 @@ const SEEN_RETENTION_MS = 60 * 60 * 1000;
 const MAX_SYNC_ATTEMPTS = 5;
 const BACKOFF_MS = [2000, 5000, 15000, 30000, 60000, 300000];
 const DISCORD_THREAD_ARCHIVED_CODE = 50083;
+const MAX_MESSAGE_ATTACHMENT_ROWS = 32;
+const IMAGE_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
+
+function isRecoverableImage4xx(err: unknown): boolean {
+  return (
+    err instanceof DiscordApiError &&
+    err.status >= 400 &&
+    err.status < 500 &&
+    err.status !== 404 &&
+    err.status !== 429 &&
+    err.discordCode !== DISCORD_THREAD_ARCHIVED_CODE
+  );
+}
+
+function normalizeRoomState(raw: RoomState): RoomState {
+  const renderedRev =
+    typeof raw.lastRenderedVisualRevision === "number" &&
+    Number.isFinite(raw.lastRenderedVisualRevision)
+      ? raw.lastRenderedVisualRevision
+      : 0;
+  return {
+    ...raw,
+    lastAttachmentId: raw.lastAttachmentId ?? null,
+    lastAttachmentFilename: raw.lastAttachmentFilename ?? null,
+    lastRenderedVisualRevision: renderedRev
+  };
+}
 
 export class MapRoomDO extends DurableObject<Env> {
   private syncInFlight = false;
@@ -150,9 +205,18 @@ export class MapRoomDO extends DurableObject<Env> {
           channel_id TEXT NOT NULL,
           room_id TEXT NOT NULL,
           revision INTEGER NOT NULL,
-          payload_json TEXT NOT NULL,
+          state_json TEXT,
+          legacy_payload_json TEXT,
           next_retry_at INTEGER NOT NULL,
           attempts INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS message_attachments (
+          message_id TEXT PRIMARY KEY,
+          attachment_id TEXT,
+          attachment_filename TEXT,
+          rendered_visual_revision INTEGER NOT NULL,
+          image_retry_after INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS pending_pings (
           id TEXT PRIMARY KEY,
@@ -173,7 +237,64 @@ export class MapRoomDO extends DurableObject<Env> {
           blocked_until INTEGER NOT NULL
         );
       `);
-      // Re-arm recovery alarm on DO restart if any pending sync work survived eviction
+
+      // Migrate PR 1 pending_edits schema (payload_json -> state_json + legacy_payload_json)
+      // while preserving ALL historical pending rows (including older rooms' close retries)
+      // and without re-enqueuing dormant closed rooms.
+      const cols = ctx.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(pending_edits)")
+        .toArray();
+      if (cols.length > 0 && !cols.some((c) => c.name === "state_json")) {
+        ctx.storage.transactionSync(() => {
+          const legacyRows = ctx.storage.sql
+            .exec<LegacyPendingEditRow>(
+              "SELECT message_id, channel_id, room_id, revision, payload_json, next_retry_at, attempts FROM pending_edits"
+            )
+            .toArray();
+          ctx.storage.sql.exec("DROP TABLE pending_edits");
+          ctx.storage.sql.exec(`
+            CREATE TABLE pending_edits (
+              message_id TEXT PRIMARY KEY,
+              channel_id TEXT NOT NULL,
+              room_id TEXT NOT NULL,
+              revision INTEGER NOT NULL,
+              state_json TEXT,
+              legacy_payload_json TEXT,
+              next_retry_at INTEGER NOT NULL,
+              attempts INTEGER NOT NULL
+            )
+          `);
+          for (const row of legacyRows) {
+            ctx.storage.sql.exec(
+              `INSERT INTO pending_edits (message_id, channel_id, room_id, revision, state_json, legacy_payload_json, next_retry_at, attempts)
+               VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`,
+              row.message_id,
+              row.channel_id,
+              row.room_id,
+              row.revision,
+              row.payload_json,
+              row.next_retry_at,
+              row.attempts
+            );
+          }
+          const existing = this.loadState();
+          if (existing && existing.status === "active" && existing.messageId) {
+            this.enqueueBoardEdit(existing, Date.now());
+          }
+        });
+      } else if (cols.length > 0 && !cols.some((c) => c.name === "legacy_payload_json")) {
+        ctx.storage.sql.exec("ALTER TABLE pending_edits ADD COLUMN legacy_payload_json TEXT");
+      }
+
+      const attCols = ctx.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(message_attachments)")
+        .toArray();
+      if (attCols.length > 0 && !attCols.some((c) => c.name === "image_retry_after")) {
+        ctx.storage.sql.exec(
+          "ALTER TABLE message_attachments ADD COLUMN image_retry_after INTEGER NOT NULL DEFAULT 0"
+        );
+      }
+
       if (this.hasPendingWork()) {
         await this.rescheduleAlarm(Date.now() + 1000);
       }
@@ -185,14 +306,56 @@ export class MapRoomDO extends DurableObject<Env> {
       .exec<{ state_json: string }>("SELECT state_json FROM room WHERE id = 1")
       .toArray();
     const row = rows[0];
-    return row ? (JSON.parse(row.state_json) as RoomState) : null;
+    return row ? normalizeRoomState(JSON.parse(row.state_json) as RoomState) : null;
   }
 
   private saveState(state: RoomState): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO room (id, state_json) VALUES (1, ?)
        ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json`,
-      JSON.stringify(state)
+      JSON.stringify(normalizeRoomState(state))
+    );
+  }
+
+  private getMessageAttachment(messageId: string): MessageAttachmentRow | null {
+    const rows = this.ctx.storage.sql
+      .exec<MessageAttachmentRow>(
+        "SELECT message_id, attachment_id, attachment_filename, rendered_visual_revision, image_retry_after FROM message_attachments WHERE message_id = ?",
+        messageId
+      )
+      .toArray();
+    return rows[0] ?? null;
+  }
+
+  private saveMessageAttachment(
+    messageId: string,
+    attachmentId: string | null,
+    attachmentFilename: string | null,
+    renderedVisualRevision: number,
+    now: number,
+    imageRetryAfter = 0
+  ): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO message_attachments (message_id, attachment_id, attachment_filename, rendered_visual_revision, image_retry_after, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(message_id) DO UPDATE SET
+         attachment_id = excluded.attachment_id,
+         attachment_filename = excluded.attachment_filename,
+         rendered_visual_revision = excluded.rendered_visual_revision,
+         image_retry_after = excluded.image_retry_after,
+         updated_at = excluded.updated_at`,
+      messageId,
+      attachmentId,
+      attachmentFilename,
+      renderedVisualRevision,
+      imageRetryAfter,
+      now
+    );
+    this.ctx.storage.sql.exec(
+      `DELETE FROM message_attachments WHERE message_id NOT IN (
+         SELECT message_id FROM message_attachments ORDER BY updated_at DESC LIMIT ?
+       )`,
+      MAX_MESSAGE_ATTACHMENT_ROWS
     );
   }
 
@@ -238,31 +401,36 @@ export class MapRoomDO extends DurableObject<Env> {
 
   private enqueueBoardEdit(state: RoomState, now: number): void {
     if (!state.messageId) return;
-    const payload = buildBoardPayload(state, {
-      keepAttachmentId: state.lastAttachmentId ?? undefined,
-      keepAttachmentFilename: state.lastAttachmentFilename ?? undefined
-    });
+    const normalized = normalizeRoomState(state);
     const earliest = Math.max(now, this.getBlockedUntil());
     this.ctx.storage.sql.exec(
-      `INSERT INTO pending_edits (message_id, channel_id, room_id, revision, payload_json, next_retry_at, attempts)
-       VALUES (?, ?, ?, ?, ?, ?, 0)
+      `INSERT INTO pending_edits (message_id, channel_id, room_id, revision, state_json, legacy_payload_json, next_retry_at, attempts)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, 0)
        ON CONFLICT(message_id) DO UPDATE SET
          channel_id = excluded.channel_id,
          room_id = excluded.room_id,
          revision = excluded.revision,
-         payload_json = excluded.payload_json,
+         state_json = excluded.state_json,
+         legacy_payload_json = NULL,
          next_retry_at = MAX(pending_edits.next_retry_at, excluded.next_retry_at),
          attempts = CASE
            WHEN pending_edits.next_retry_at > excluded.next_retry_at THEN pending_edits.attempts
            ELSE 0
          END`,
-      state.messageId,
-      state.channelId,
-      state.roomId,
-      state.revision,
-      JSON.stringify(payload),
+      normalized.messageId,
+      normalized.channelId,
+      normalized.roomId,
+      normalized.revision,
+      JSON.stringify(normalized),
       earliest
     );
+  }
+
+  private getPendingEditRevision(messageId: string): number | null {
+    const rows = this.ctx.storage.sql
+      .exec<{ revision: number }>("SELECT revision FROM pending_edits WHERE message_id = ?", messageId)
+      .toArray();
+    return rows[0]?.revision ?? null;
   }
 
   private enqueuePromotionPing(
@@ -294,7 +462,7 @@ export class MapRoomDO extends DurableObject<Env> {
   private getDuePendingEdits(now: number): PendingEditRow[] {
     return this.ctx.storage.sql
       .exec<PendingEditRow>(
-        "SELECT message_id, channel_id, room_id, revision, payload_json, next_retry_at, attempts FROM pending_edits WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
+        "SELECT message_id, channel_id, room_id, revision, state_json, legacy_payload_json, next_retry_at, attempts FROM pending_edits WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
         now
       )
       .toArray();
@@ -339,7 +507,6 @@ export class MapRoomDO extends DurableObject<Env> {
     }
     const nextRetry = this.getEarliestPendingRetry();
     if (nextRetry !== null) {
-      // Treat minPendingAt as a floor so an in-flight recovery alarm doesn't fire immediately at now
       deadlines.push(minPendingAt !== undefined ? Math.max(nextRetry, minPendingAt) : nextRetry);
     }
     if (deadlines.length === 0) {
@@ -391,8 +558,22 @@ export class MapRoomDO extends DurableObject<Env> {
     return null;
   }
 
+  private async tryRenderBoardImage(state: RoomState): Promise<FileUpload | undefined> {
+    try {
+      const avatars = await fetchRoomAvatars(state);
+      const bytes = await renderTacticalCardPng(state, avatars);
+      return {
+        filename: `map-r${state.visualRevision}.png`,
+        bytes,
+        contentType: "image/png"
+      };
+    } catch (err) {
+      console.error("Minimap render failed; falling back to text-only board:", err);
+      return undefined;
+    }
+  }
+
   private async armRecoveryAndSync(now: number): Promise<void> {
-    // Arm a near-term recovery alarm BEFORE starting external I/O so eviction/crash recovers quickly
     await this.rescheduleAlarm(now + SYNC_RECOVERY_ALARM_MS);
     await this.triggerSync();
   }
@@ -409,10 +590,11 @@ export class MapRoomDO extends DurableObject<Env> {
 
   private async editWithArchivedRecovery(
     entry: PendingEditRow,
-    payload: DiscordMessagePayload
-  ): Promise<void> {
+    payload: DiscordMessagePayload,
+    file?: FileUpload
+  ): Promise<DiscordMessageResult> {
     try {
-      await this.discord.editChannelMessage(entry.channel_id, entry.message_id, payload);
+      return await this.discord.editChannelMessage(entry.channel_id, entry.message_id, payload, file);
     } catch (err) {
       if (
         err instanceof DiscordApiError &&
@@ -421,15 +603,43 @@ export class MapRoomDO extends DurableObject<Env> {
       ) {
         const unarchived = await this.discord.unarchiveThread(entry.channel_id);
         if (unarchived) {
-          await this.discord.editChannelMessage(entry.channel_id, entry.message_id, payload);
-          return;
+          return await this.discord.editChannelMessage(
+            entry.channel_id,
+            entry.message_id,
+            payload,
+            file
+          );
         }
       }
       throw err;
     }
   }
 
+  private async editWithImageFallback(
+    entry: PendingEditRow,
+    snapshot: RoomState,
+    payload: DiscordMessagePayload,
+    file: FileUpload | undefined,
+    hasImagePayload: boolean
+  ): Promise<{ result: DiscordMessageResult; fellBackToTextOnly: boolean }> {
+    try {
+      const result = await this.editWithArchivedRecovery(entry, payload, file);
+      return { result, fellBackToTextOnly: false };
+    } catch (err) {
+      // If a non-404/429 4xx occurred with a file or kept attachment (e.g. lost Attach Files or stale attachment ID),
+      // retry once with text-only + attachments: [] so queue state is never dropped.
+      if (hasImagePayload && isRecoverableImage4xx(err)) {
+        const textOnly = buildBoardPayload(snapshot, { clearAttachments: true });
+        const result = await this.editWithArchivedRecovery(entry, textOnly);
+        return { result, fellBackToTextOnly: true };
+      }
+      throw err;
+    }
+  }
+
   private async runSyncLoop(): Promise<void> {
+    // Hoisted across drain iterations so each message skips a superseded render at most once before sending
+    const skippedOnce = new Set<string>();
     try {
       do {
         while (this.syncDirty) {
@@ -447,14 +657,186 @@ export class MapRoomDO extends DurableObject<Env> {
               hitRateLimit = true;
               break;
             }
-            const payload = JSON.parse(entry.payload_json) as DiscordMessagePayload;
-            try {
-              await this.editWithArchivedRecovery(entry, payload);
+
+            // Backward-compatible drain for preserved PR 1 legacy pending_edits rows
+            if (!entry.state_json && entry.legacy_payload_json) {
+              const legacyPayload = JSON.parse(entry.legacy_payload_json) as DiscordMessagePayload;
+              try {
+                await this.editWithArchivedRecovery(entry, legacyPayload);
+                this.ctx.storage.sql.exec(
+                  "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
+                  entry.message_id,
+                  entry.revision
+                );
+              } catch (err) {
+                if (err instanceof DiscordApiError && err.status === 404) {
+                  this.ctx.storage.sql.exec(
+                    "DELETE FROM pending_edits WHERE message_id = ?",
+                    entry.message_id
+                  );
+                  continue;
+                }
+                if (isRecoverableImage4xx(err)) {
+                  this.ctx.storage.sql.exec(
+                    "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
+                    entry.message_id,
+                    entry.revision
+                  );
+                  continue;
+                }
+                if (err instanceof DiscordApiError && err.status === 429) {
+                  const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
+                  this.ctx.storage.transactionSync(() => {
+                    this.setBlockedUntil(retryAt);
+                    this.ctx.storage.sql.exec(
+                      "UPDATE pending_edits SET next_retry_at = MAX(next_retry_at, ?) WHERE message_id = ?",
+                      retryAt,
+                      entry.message_id
+                    );
+                  });
+                  hitRateLimit = true;
+                  break;
+                }
+                const nextAttempts = entry.attempts + 1;
+                const delayMs = BACKOFF_MS[Math.min(entry.attempts, BACKOFF_MS.length - 1)] ?? 300000;
+                this.ctx.storage.sql.exec(
+                  "UPDATE pending_edits SET next_retry_at = ?, attempts = ? WHERE message_id = ? AND revision = ?",
+                  Date.now() + delayMs,
+                  nextAttempts,
+                  entry.message_id,
+                  entry.revision
+                );
+              }
+              continue;
+            }
+
+            if (!entry.state_json) {
               this.ctx.storage.sql.exec(
                 "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
                 entry.message_id,
                 entry.revision
               );
+              continue;
+            }
+
+            const snapshot = normalizeRoomState(JSON.parse(entry.state_json) as RoomState);
+            const msgMeta = this.getMessageAttachment(entry.message_id);
+            const lastRenderedRev =
+              msgMeta?.rendered_visual_revision ?? snapshot.lastRenderedVisualRevision;
+            const keepId = msgMeta ? msgMeta.attachment_id : snapshot.lastAttachmentId;
+            const keepFilename = msgMeta
+              ? msgMeta.attachment_filename
+              : snapshot.lastAttachmentFilename;
+            const imageRetryAfter = msgMeta?.image_retry_after ?? 0;
+            const imageOnCooldown = Date.now() < imageRetryAfter;
+
+            // Render when active visual state advanced (or missing attachment) and image uploads aren't on cooldown
+            const needsRender =
+              snapshot.status === "active" &&
+              !imageOnCooldown &&
+              (snapshot.visualRevision > lastRenderedRev || !keepId || !keepFilename);
+
+            let file: FileUpload | undefined;
+            if (needsRender) {
+              file = await this.tryRenderBoardImage(snapshot);
+              const currentPendingRev = this.getPendingEditRevision(entry.message_id);
+              if (currentPendingRev === null) {
+                // Pending edit was deleted mid-render (e.g. deleted board detected by /map open)
+                continue;
+              }
+              if (currentPendingRev !== entry.revision && !skippedOnce.has(entry.message_id)) {
+                // Coalesce at most once per message so steady clicking can never starve board updates
+                skippedOnce.add(entry.message_id);
+                this.syncDirty = true;
+                continue;
+              }
+            }
+
+            let payload: DiscordMessagePayload;
+            let clearedImage = false;
+            let hasImagePayload = false;
+
+            if (file) {
+              payload = buildBoardPayload(snapshot, { attachmentFilename: file.filename });
+              hasImagePayload = true;
+            } else if (needsRender) {
+              // Render failed: explicitly clear stale image rather than leaving outdated seats visible
+              payload = buildBoardPayload(snapshot, { clearAttachments: true });
+              clearedImage = true;
+            } else if (
+              keepId &&
+              keepFilename &&
+              (snapshot.status === "active" || snapshot.visualRevision === lastRenderedRev)
+            ) {
+              payload = buildBoardPayload(snapshot, {
+                keepAttachmentId: keepId,
+                keepAttachmentFilename: keepFilename
+              });
+              hasImagePayload = true;
+            } else {
+              payload = buildBoardPayload(snapshot, { clearAttachments: true });
+              clearedImage = true;
+            }
+
+            try {
+              const { result: edited, fellBackToTextOnly } = await this.editWithImageFallback(
+                entry,
+                snapshot,
+                payload,
+                file,
+                hasImagePayload
+              );
+              const finishedAt = Date.now();
+              this.ctx.storage.transactionSync(() => {
+                this.ctx.storage.sql.exec(
+                  "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
+                  entry.message_id,
+                  entry.revision
+                );
+
+                const uploadedOk = Boolean(file) && !fellBackToTextOnly && Boolean(edited.attachmentId);
+                let nextAttId = keepId;
+                let nextAttFilename = keepFilename;
+                let nextRenderedRev = lastRenderedRev;
+                let nextImageRetryAfter = imageRetryAfter;
+
+                if (fellBackToTextOnly) {
+                  nextAttId = null;
+                  nextAttFilename = null;
+                  // Pause image upload attempts for 10m after a 4xx upload/permission fallback
+                  nextImageRetryAfter = finishedAt + IMAGE_RETRY_COOLDOWN_MS;
+                } else if (clearedImage) {
+                  nextAttId = null;
+                  nextAttFilename = null;
+                } else if (uploadedOk) {
+                  nextAttId = edited.attachmentId;
+                  nextAttFilename = edited.attachmentFilename ?? file!.filename;
+                  nextRenderedRev = Math.max(lastRenderedRev, snapshot.visualRevision);
+                  nextImageRetryAfter = 0;
+                } else if (file && !edited.attachmentId) {
+                  nextAttId = null;
+                  nextAttFilename = null;
+                }
+
+                // Always persist attachment metadata per message_id (survives close->reopen races!)
+                this.saveMessageAttachment(
+                  entry.message_id,
+                  nextAttId,
+                  nextAttFilename,
+                  nextRenderedRev,
+                  finishedAt,
+                  nextImageRetryAfter
+                );
+
+                const current = this.loadState();
+                if (current && current.roomId === entry.room_id && current.messageId === entry.message_id) {
+                  current.lastAttachmentId = nextAttId;
+                  current.lastAttachmentFilename = nextAttFilename;
+                  current.lastRenderedVisualRevision = nextRenderedRev;
+                  this.saveState(current);
+                }
+              });
+              skippedOnce.delete(entry.message_id);
             } catch (err) {
               if (err instanceof DiscordApiError && err.status === 404) {
                 this.ctx.storage.transactionSync(() => {
@@ -469,8 +851,12 @@ export class MapRoomDO extends DurableObject<Env> {
                 });
                 continue;
               }
-              if (err instanceof DiscordApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
-                // Permanent 4xx client/permission error: drop edit to avoid infinite retries
+              if (
+                err instanceof DiscordApiError &&
+                err.status >= 400 &&
+                err.status < 500 &&
+                err.status !== 429
+              ) {
                 this.ctx.storage.sql.exec(
                   "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
                   entry.message_id,
@@ -481,7 +867,6 @@ export class MapRoomDO extends DurableObject<Env> {
               }
               if (err instanceof DiscordApiError && err.status === 429) {
                 const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-                // Persist DO-level cooldown; do NOT count 429 toward MAX_SYNC_ATTEMPTS
                 this.ctx.storage.transactionSync(() => {
                   this.setBlockedUntil(retryAt);
                   this.ctx.storage.sql.exec(
@@ -494,7 +879,6 @@ export class MapRoomDO extends DurableObject<Env> {
                 break;
               }
 
-              // Keep transient 5xx/network edits durable with capped backoff (up to 5m)
               const nextAttempts = entry.attempts + 1;
               const delayMs = BACKOFF_MS[Math.min(entry.attempts, BACKOFF_MS.length - 1)] ?? 300000;
               this.ctx.storage.sql.exec(
@@ -511,7 +895,7 @@ export class MapRoomDO extends DurableObject<Env> {
             break;
           }
 
-          // 2. Drain due promotion pings (with live state revalidation)
+          // 2. Drain due promotion pings
           const duePings = this.getDuePendingPings(Date.now());
           for (const ping of duePings) {
             if (Date.now() < this.getBlockedUntil()) break;
@@ -630,13 +1014,13 @@ export class MapRoomDO extends DurableObject<Env> {
 
   private async postBoardWithAmbiguousRetry(
     channelId: string,
-    payload: DiscordMessagePayload
-  ): Promise<{ id: string; attachmentId: string | null; attachmentFilename: string | null }> {
+    payload: DiscordMessagePayload,
+    file?: FileUpload
+  ): Promise<DiscordMessageResult> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        return await this.discord.createChannelMessage(channelId, payload);
+        return await this.discord.createChannelMessage(channelId, payload, file);
       } catch (err) {
-        // Retry once with the SAME nonce on ambiguous network/timeout/5xx failures
         const isClientError =
           err instanceof DiscordApiError && err.status >= 400 && err.status < 500;
         if (attempt === 0 && !isClientError) {
@@ -665,7 +1049,6 @@ export class MapRoomDO extends DurableObject<Env> {
     if (existing && existing.status === "active") {
       if (existing.messageId) {
         const exists = await this.discord.checkMessageExists(existing.channelId, existing.messageId);
-        // Reload state after await in case room closed while checking message existence
         existing = this.reconcileExpiry(Date.now());
         if (existing && existing.status === "active") {
           if (exists === "missing") {
@@ -703,7 +1086,6 @@ export class MapRoomDO extends DurableObject<Env> {
       }
     }
 
-    // Reserve the slot synchronously in SQLite before awaiting Discord POST
     const reservation = createRoom({
       roomId: cmd.roomId,
       guildId: cmd.guildId,
@@ -721,25 +1103,58 @@ export class MapRoomDO extends DurableObject<Env> {
     this.saveState(reservation);
 
     const activeView: RoomState = { ...reservation, status: "active" };
-    const payload = buildBoardPayload(activeView);
+    const file =
+      cmd.canAttachFiles === false ? undefined : await this.tryRenderBoardImage(activeView);
+    const payload = buildBoardPayload(activeView, {
+      attachmentFilename: file?.filename
+    });
     payload.nonce = cmd.interactionId;
     payload.enforce_nonce = true;
 
-    let posted: { id: string; attachmentId: string | null; attachmentFilename: string | null };
+    let posted: DiscordMessageResult;
+    let postedWithImage = Boolean(file);
     try {
-      posted = await this.postBoardWithAmbiguousRetry(activeView.channelId, payload);
+      posted = await this.postBoardWithAmbiguousRetry(activeView.channelId, payload, file);
     } catch (err) {
-      this.saveState(expireRoom(reservation, Date.now()));
-      const msg =
-        err instanceof DiscordApiError && err.status === 403
-          ? "Missing permission to post in this channel (need View Channel, Send Messages / Send Messages in Threads, Read Message History, and Attach Files)."
-          : "Failed to post the map board to Discord. Please try again.";
-      return { ok: false, reply: msg };
+      // Share the same non-404/429 4xx image fallback predicate as PATCH (covers 400, 403, 413, etc.)
+      if (file && isRecoverableImage4xx(err)) {
+        try {
+          const textPayload = buildBoardPayload(activeView);
+          textPayload.nonce = cmd.interactionId;
+          textPayload.enforce_nonce = true;
+          posted = await this.postBoardWithAmbiguousRetry(activeView.channelId, textPayload);
+          postedWithImage = false;
+        } catch (err2) {
+          this.saveState(expireRoom(reservation, Date.now()));
+          const msg =
+            err2 instanceof DiscordApiError && err2.status === 403
+              ? "Missing permission to post in this channel (need View Channel and Send Messages / Send Messages in Threads)."
+              : "Failed to post the map board to Discord. Please try again.";
+          return { ok: false, reply: msg };
+        }
+      } else {
+        this.saveState(expireRoom(reservation, Date.now()));
+        const msg =
+          err instanceof DiscordApiError && err.status === 403
+            ? "Missing permission to post in this channel (need View Channel and Send Messages / Send Messages in Threads)."
+            : "Failed to post the map board to Discord. Please try again.";
+        return { ok: false, reply: msg };
+      }
     }
 
+    const finishedAt = Date.now();
+    const initialImageRetryAfter =
+      cmd.canAttachFiles === false || (file && !postedWithImage)
+        ? finishedAt + IMAGE_RETRY_COOLDOWN_MS
+        : 0;
     activeView.messageId = posted.id;
-    activeView.lastAttachmentId = posted.attachmentId;
-    activeView.lastAttachmentFilename = posted.attachmentFilename;
+    activeView.lastAttachmentId = postedWithImage ? posted.attachmentId : null;
+    activeView.lastAttachmentFilename =
+      postedWithImage && posted.attachmentId
+        ? (posted.attachmentFilename ?? file?.filename ?? null)
+        : null;
+    activeView.lastRenderedVisualRevision =
+      postedWithImage && posted.attachmentId ? activeView.visualRevision : 0;
 
     const res: RoomCommandResponse = {
       ok: true,
@@ -747,7 +1162,15 @@ export class MapRoomDO extends DurableObject<Env> {
     };
     this.ctx.storage.transactionSync(() => {
       this.saveState(activeView);
-      this.recordSeen(cmd.interactionId, res, Date.now());
+      this.saveMessageAttachment(
+        posted.id,
+        activeView.lastAttachmentId,
+        activeView.lastAttachmentFilename,
+        activeView.lastRenderedVisualRevision,
+        finishedAt,
+        initialImageRetryAfter
+      );
+      this.recordSeen(cmd.interactionId, res, finishedAt);
     });
     await this.rescheduleAlarm();
     return res;
@@ -766,7 +1189,6 @@ export class MapRoomDO extends DurableObject<Env> {
     const sourceMessageId = "sourceMessageId" in cmd ? cmd.sourceMessageId : undefined;
     const invalid = this.validateRoomContext(current, cmd.roomId, sourceMessageId);
     if (invalid || !current) {
-      // If a user clicks a stale button on a closed board, re-queue closed edit (even if messageId was orphaned)
       if (
         current &&
         current.status === "closed" &&
@@ -828,7 +1250,6 @@ export class MapRoomDO extends DurableObject<Env> {
 
     const res: RoomCommandResponse = { ok: true, reply: outcome.reply };
 
-    // Commit state, pending edit, durable promotion ping, and dedupe record atomically
     this.ctx.storage.transactionSync(() => {
       this.saveState(outcome.state);
       this.enqueueBoardEdit(outcome.state, now);
@@ -838,7 +1259,6 @@ export class MapRoomDO extends DurableObject<Env> {
       this.recordSeen(cmd.interactionId, res, now);
     });
 
-    // Arm recovery alarm BEFORE external I/O and drain edits/pings in background
     this.ctx.waitUntil(
       this.armRecoveryAndSync(now).catch((err) => {
         console.error("Post-commit sync failed:", err);
@@ -858,7 +1278,6 @@ export class MapRoomDO extends DurableObject<Env> {
         this.enqueueBoardEdit(closed, now);
       });
     }
-    // Always drain due pending edits & pings (including closed-board retries) and reschedule
     await this.triggerSync();
   }
 }

@@ -62,6 +62,8 @@ describe("format and Discord limits", () => {
     expect(countComponents(payload.components)).toBeLessThanOrEqual(40);
     expect(countTextChars(payload.components)).toBeLessThanOrEqual(4000);
     expect(payload.attachments).toEqual([{ id: 0, filename: "map-r42.png" }]);
+    // Active waitlist entries include live Discord relative timestamps (<t:sec:R>)
+    expect(JSON.stringify(payload.components)).toContain("<t:2:R>");
 
     // Keeping an existing attachment also emits the MediaGallery referencing that filename
     const kept = buildBoardPayload(room, {
@@ -74,17 +76,17 @@ describe("format and Discord limits", () => {
   });
 
   it("formats MapleStory ASCII chat <= 88 chars and distinguishes Mid-Left from Mid-Right", () => {
-    const pd3 = resolvePreset("pd3")!;
+    const ant1 = resolvePreset("ant1")!;
     let room = createRoom({
       roomId: "r1",
       guildId: "g1",
       channelId: "c1",
-      mapSlug: pd3.slug,
-      mapName: pd3.name,
-      shortName: pd3.shortName,
+      mapSlug: ant1.slug,
+      mapName: ant1.name,
+      shortName: ant1.shortName,
       ch: 14,
       world: "Windia",
-      spots: pd3.spots,
+      spots: ant1.spots,
       creator: u("1", "Milo👑日本語"),
       now: 1000
     });
@@ -93,7 +95,7 @@ describe("format and Discord limits", () => {
     const line = formatMapleChat(room);
     expect(line.length).toBeLessThanOrEqual(88);
     expect(/^[\x20-\x7e]+$/.test(line)).toBe(true);
-    expect(line).toContain("Ch14 PD3 |");
+    expect(line).toContain("Ch14 Ant1 |");
     expect(line).toContain("MidR:OPEN");
     expect(line).toContain("MidL:Aimie");
   });
@@ -136,5 +138,11 @@ describe("format and Discord limits", () => {
 
     const choices = autocompletePresets("rotting");
     expect(choices[0]?.value).toBe("rotting2");
+
+    // Active occupied spots include seated relative timestamps; closed boards omit timers
+    const activeBoard = buildBoardPayload(room);
+    expect(JSON.stringify(activeBoard.components)).toContain("<t:1:R>");
+    const closedBoard = buildBoardPayload({ ...room, status: "closed" });
+    expect(JSON.stringify(closedBoard.components)).not.toContain(":R>");
   });
 });

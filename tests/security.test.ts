@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCustomId,
+  hasBotAttachPermission,
   hasBotPostPermission,
   hasModPermission,
   parseCustomId,
@@ -53,13 +54,15 @@ describe("discord-security", () => {
     expect(hasModPermission("not-a-number")).toBe(false);
     expect(hasModPermission(undefined)).toBe(false);
 
-    // Regular text channel requires VIEW_CHANNEL + SEND_MESSAGES + ATTACH_FILES
-    const textPerms = (1n << 10n) | (1n << 11n) | (1n << 15n);
+    // Regular text channel requires VIEW_CHANNEL + SEND_MESSAGES (Attach Files checked separately for text fallback)
+    const textPerms = (1n << 10n) | (1n << 11n);
     expect(hasBotPostPermission(String(textPerms), 0)).toBe(true);
+    expect(hasBotAttachPermission(String(textPerms))).toBe(false);
+    expect(hasBotAttachPermission(String(textPerms | (1n << 15n)))).toBe(true);
     expect(hasBotPostPermission(String(textPerms), 11)).toBe(false); // Public thread lacks SEND_MESSAGES_IN_THREADS
 
-    // Public/private thread requires VIEW_CHANNEL + SEND_MESSAGES_IN_THREADS + ATTACH_FILES
-    const threadPerms = (1n << 10n) | (1n << 38n) | (1n << 15n);
+    // Public/private thread requires VIEW_CHANNEL + SEND_MESSAGES_IN_THREADS
+    const threadPerms = (1n << 10n) | (1n << 38n);
     expect(hasBotPostPermission(String(threadPerms), 11)).toBe(true);
     expect(hasBotPostPermission(String(threadPerms), 12)).toBe(true);
     expect(hasBotPostPermission(String(threadPerms), 0)).toBe(false);

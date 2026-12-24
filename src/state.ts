@@ -1,5 +1,5 @@
 import type { PresetSpot, RoomState, UserRef, World } from "./types.ts";
-import { MAX_QUEUE, MAX_SPOTS, ROOM_TTL_MS } from "./types.ts";
+import { MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, ROOM_TTL_MS } from "./types.ts";
 import { sanitizeLabel, validateAvatarHash } from "./discord-security.ts";
 
 export interface MutationResult {
@@ -60,6 +60,15 @@ function bumpRevision(state: RoomState, now: number, visualChanged: boolean): Ro
   state.updatedAt = now;
   state.expiresAt = now + ROOM_TTL_MS;
   return state;
+}
+
+function visibleQueueSignature(state: RoomState): string {
+  const top = state.queue
+    .slice(0, MAX_VISUAL_QUEUE)
+    .map((q) => `${q.user.id}:${q.user.avatar ?? ""}`)
+    .join(",");
+  const hasOverflow = state.queue.length > MAX_VISUAL_QUEUE ? "1" : "0";
+  return `${top}|${hasOverflow}`;
 }
 
 export function isRoomLeader(state: RoomState, userId: string): boolean {
@@ -130,6 +139,7 @@ export function createRoom(input: CreateRoomInput): RoomState {
     visualRevision: 1,
     lastAttachmentId: null,
     lastAttachmentFilename: null,
+    lastRenderedVisualRevision: 0,
     createdAt: input.now,
     updatedAt: input.now,
     expiresAt: input.now + ROOM_TTL_MS
@@ -169,12 +179,14 @@ export function joinQueue(state: RoomState, rawUser: UserRef, now: number): Stat
     return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
   }
 
+  const beforeVis = visibleQueueSignature(next);
   next.queue.push({ user, joinedAt: now });
-  bumpRevision(next, now, false);
+  const visualChanged = beforeVis !== visibleQueueSignature(next);
+  bumpRevision(next, now, visualChanged);
   return {
     ok: true,
     state: next,
-    visualChanged: false,
+    visualChanged,
     reply: `Joined waitlist at **#${next.queue.length}**.`
   };
 }
@@ -291,13 +303,15 @@ export function leaveRoom(state: RoomState, userId: string, now: number): StateO
 
   const qIdx = next.queue.findIndex((q) => q.user.id === userId);
   if (qIdx !== -1) {
+    const beforeVis = visibleQueueSignature(next);
     next.queue.splice(qIdx, 1);
     const newLeader = reconcileLeaderOnDeparture(next, userId);
-    bumpRevision(next, now, false);
+    const visualChanged = beforeVis !== visibleQueueSignature(next) || newLeader !== null;
+    bumpRevision(next, now, visualChanged);
     return {
       ok: true,
       state: next,
-      visualChanged: false,
+      visualChanged,
       reply: newLeader
         ? `Removed you from the waitlist. Leadership passed to <@${newLeader}>.`
         : "Removed you from the waitlist."
@@ -346,13 +360,15 @@ export function removeUser(
 
   const qIdx = next.queue.findIndex((q) => q.user.id === targetUserId);
   if (qIdx !== -1) {
+    const beforeVis = visibleQueueSignature(next);
     next.queue.splice(qIdx, 1);
     const newLeader = reconcileLeaderOnDeparture(next, targetUserId);
-    bumpRevision(next, now, false);
+    const visualChanged = beforeVis !== visibleQueueSignature(next) || newLeader !== null;
+    bumpRevision(next, now, visualChanged);
     return {
       ok: true,
       state: next,
-      visualChanged: false,
+      visualChanged,
       reply: newLeader
         ? `Removed <@${targetUserId}> from the waitlist. Leadership passed to <@${newLeader}>.`
         : `Removed <@${targetUserId}> from the waitlist.`
@@ -416,11 +432,12 @@ export function editChannel(
   }
   const next = cloneState(state);
   next.ch = newCh;
-  bumpRevision(next, now, true);
+  // Channel number is shown in the Components V2 header text, not on the PNG
+  bumpRevision(next, now, false);
   return {
     ok: true,
     state: next,
-    visualChanged: true,
+    visualChanged: false,
     reply: `Updated channel to **Ch. ${newCh}**.`
   };
 }

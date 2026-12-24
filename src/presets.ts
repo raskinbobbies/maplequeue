@@ -5,30 +5,128 @@ import { sanitizeLabel } from "./discord-security.ts";
 export const MAP_PRESETS: readonly MapPreset[] = [
   {
     slug: "pd3",
+    mapId: "010006110",
+    aspect: 0.8,
     name: "Perilous Descent III",
     shortName: "PD3",
     aliases: ["perilous descent 3", "perilous", "pd3"],
     spots: [
-      { label: "Top", x: 0.5, y: 0.22 },
-      { label: "Mid-Left", x: 0.27, y: 0.5 },
-      { label: "Mid-Right", x: 0.73, y: 0.5 },
-      { label: "Bot", x: 0.5, y: 0.8 }
+      { label: "Top", x: 0.36, y: 0.21 },
+      { label: "Mid-Right", x: 0.82, y: 0.39 },
+      { label: "Lower", x: 0.66, y: 0.74 },
+      { label: "Bot", x: 0.46, y: 0.89 }
     ]
   },
   {
     slug: "rotting2",
+    mapId: "010006142",
+    aspect: 0.41,
     name: "Rotting Shaft II",
     shortName: "Rot2",
     aliases: ["rotting shaft 2", "rotting2", "rot2", "rs2"],
     spots: [
+      { label: "Top", x: 0.5, y: 0.16 },
+      { label: "Upper", x: 0.5, y: 0.39 },
+      { label: "Lower", x: 0.5, y: 0.62 },
+      { label: "Bot", x: 0.5, y: 0.86 }
+    ]
+  },
+  {
+    slug: "rotting1",
+    mapId: "010006141",
+    aspect: 0.41,
+    name: "Rotting Shaft I",
+    shortName: "Rot1",
+    aliases: ["rotting shaft 1", "rotting1", "rot1", "rs1"],
+    spots: [
+      { label: "Top", x: 0.5, y: 0.16 },
+      { label: "Upper", x: 0.5, y: 0.39 },
+      { label: "Lower", x: 0.5, y: 0.62 },
+      { label: "Bot", x: 0.5, y: 0.86 }
+    ]
+  },
+  {
+    slug: "pd2",
+    mapId: "010006100",
+    aspect: 0.56,
+    name: "Perilous Descent II",
+    shortName: "PD2",
+    aliases: ["perilous descent 2", "pd2"],
+    spots: [
+      { label: "Top", x: 0.48, y: 0.2 },
+      { label: "Upper", x: 0.52, y: 0.45 },
+      { label: "Lower", x: 0.45, y: 0.68 },
+      { label: "Bot", x: 0.52, y: 0.88 }
+    ]
+  },
+  {
+    slug: "golems3",
+    mapId: "010001105",
+    aspect: 1.62,
+    name: "Golem's Temple III",
+    shortName: "GT3",
+    aliases: ["golems", "golem temple 3", "gt3"],
+    spots: [
+      { label: "Top", x: 0.62, y: 0.34 },
+      { label: "Mid", x: 0.42, y: 0.6 },
+      { label: "Bot", x: 0.64, y: 0.84 }
+    ]
+  },
+  {
+    slug: "fog",
+    aspect: 1.0,
+    name: "The Forest of Golem",
+    shortName: "FoG",
+    aliases: ["fog", "forest of golem"],
+    spots: [
+      { label: "Top", x: 0.5, y: 0.28 },
+      { label: "Mid", x: 0.5, y: 0.56 },
+      { label: "Bot", x: 0.5, y: 0.84 }
+    ]
+  },
+  {
+    slug: "ant1",
+    mapId: "010005060",
+    aspect: 1.32,
+    name: "Ant Tunnel I",
+    shortName: "Ant1",
+    aliases: ["ant tunnel", "ant1", "horny mushrooms"],
+    spots: [
+      { label: "Top", x: 0.5, y: 0.28 },
+      { label: "Mid-Left", x: 0.28, y: 0.56 },
+      { label: "Mid-Right", x: 0.72, y: 0.56 },
+      { label: "Bot", x: 0.5, y: 0.84 }
+    ]
+  },
+  {
+    slug: "wildboar2",
+    mapId: "010004091",
+    aspect: 0.93,
+    name: "The Land of Wild Boar II",
+    shortName: "Boar2",
+    aliases: ["wild boar", "boars", "boar2"],
+    spots: [
+      { label: "Top", x: 0.5, y: 0.26 },
+      { label: "Mid", x: 0.5, y: 0.56 },
+      { label: "Bot", x: 0.5, y: 0.84 }
+    ]
+  },
+  {
+    slug: "monkey1",
+    mapId: "010002022",
+    aspect: 0.38,
+    name: "Tree Dungeon, Monkey Forest I",
+    shortName: "Monkey1",
+    aliases: ["monkey forest", "monkeys", "mf1"],
+    spots: [
       { label: "Top", x: 0.5, y: 0.2 },
-      { label: "Upper", x: 0.34, y: 0.44 },
-      { label: "Lower", x: 0.66, y: 0.64 },
-      { label: "Bot", x: 0.5, y: 0.85 }
+      { label: "Mid", x: 0.5, y: 0.52 },
+      { label: "Bot", x: 0.5, y: 0.84 }
     ]
   },
   {
     slug: "himes",
+    aspect: 3.5,
     name: "Encounter with the Buddha (Himes)",
     shortName: "Himes",
     aliases: ["himes", "buddha", "dreamy ghost"],
@@ -40,18 +138,8 @@ export const MAP_PRESETS: readonly MapPreset[] = [
     ]
   },
   {
-    slug: "fog",
-    name: "The Forest of Golem",
-    shortName: "FoG",
-    aliases: ["fog", "golems", "forest of golem"],
-    spots: [
-      { label: "Top", x: 0.5, y: 0.28 },
-      { label: "Mid", x: 0.5, y: 0.56 },
-      { label: "Bot", x: 0.5, y: 0.84 }
-    ]
-  },
-  {
     slug: "gs2",
+    aspect: 2.28,
     name: "Ghost Ship 2",
     shortName: "GS2",
     aliases: ["gs2", "ghost ship"],
@@ -63,6 +151,7 @@ export const MAP_PRESETS: readonly MapPreset[] = [
   },
   {
     slug: "coolies",
+    aspect: 1.4,
     name: "Forest of Dead Trees IV",
     shortName: "Coolies",
     aliases: ["coolies", "fodt4", "dead trees", "zombies"],
@@ -75,6 +164,7 @@ export const MAP_PRESETS: readonly MapPreset[] = [
   },
   {
     slug: "gobies",
+    aspect: 1.7,
     name: "Deep Sea Gorge II",
     shortName: "Gobies",
     aliases: ["gobies", "dsg2", "goby"],
@@ -86,6 +176,7 @@ export const MAP_PRESETS: readonly MapPreset[] = [
   },
   {
     slug: "skeles",
+    aspect: 1.35,
     name: "The Dragon Nest Left Behind",
     shortName: "Skeles",
     aliases: ["skeles", "dnlb", "skelegons", "dragon nest"],

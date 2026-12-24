@@ -9,6 +9,7 @@ import type {
 import { DISCORD_EPHEMERAL } from "./types.ts";
 import { autocompletePresets, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import {
+  hasBotAttachPermission,
   hasBotPostPermission,
   hasModPermission,
   isThreadChannel,
@@ -155,9 +156,10 @@ async function handleSlashCommand(
     if (!hasBotPostPermission(interaction.app_permissions, channelType)) {
       const sendPerm = isThreadChannel(channelType) ? "Send Messages in Threads" : "Send Messages";
       return ephemeralReply(
-        `I need **View Channel**, **${sendPerm}**, and **Attach Files** permissions in this channel.`
+        `I need **View Channel** and **${sendPerm}** permissions in this channel.`
       );
     }
+    const canAttachFiles = hasBotAttachPermission(interaction.app_permissions);
     const rawMap = String(getOptionValue(sub.options, "map") ?? "").trim();
     const rawCh = Number(getOptionValue(sub.options, "ch"));
     const rawWorld = String(getOptionValue(sub.options, "world") ?? "Windia");
@@ -169,7 +171,8 @@ async function handleSlashCommand(
     const world: World = rawWorld === "Zenith" ? "Zenith" : "Windia";
     const preset = resolvePreset(rawMap);
     const customSpots = rawPlatforms ? parseCustomPlatforms(rawPlatforms) : [];
-    const spots = customSpots.length > 0 ? customSpots : preset?.spots ?? [];
+    const usingCustomSpots = customSpots.length > 0;
+    const spots = usingCustomSpots ? customSpots : preset?.spots ?? [];
 
     if (spots.length === 0) {
       return ephemeralReply(
@@ -185,13 +188,15 @@ async function handleSlashCommand(
       roomId: interaction.id,
       guildId: interaction.guild_id,
       channelId: interaction.channel_id,
-      mapSlug: preset ? preset.slug : "custom",
+      // Use schematic renderer when custom platforms override preset coordinates
+      mapSlug: preset && !usingCustomSpots ? preset.slug : "custom",
       mapName,
       shortName,
       ch: rawCh,
       world,
       spots,
-      creator: actor
+      creator: actor,
+      canAttachFiles
     };
 
     // Defer immediately so Discord REST POST never risks the 3-second interaction deadline

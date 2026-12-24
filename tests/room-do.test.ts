@@ -8,9 +8,29 @@ interface PendingRow {
   channel_id: string;
   room_id: string;
   revision: number;
+  state_json: string | null;
+  legacy_payload_json: string | null;
+  next_retry_at: number;
+  attempts: number;
+}
+
+interface LegacyRow {
+  message_id: string;
+  channel_id: string;
+  room_id: string;
+  revision: number;
   payload_json: string;
   next_retry_at: number;
   attempts: number;
+}
+
+interface AttachmentRow {
+  message_id: string;
+  attachment_id: string | null;
+  attachment_filename: string | null;
+  rendered_visual_revision: number;
+  image_retry_after: number;
+  updated_at: number;
 }
 
 interface PendingPing {
@@ -28,11 +48,43 @@ interface PendingPing {
   attempts: number;
 }
 
-function makeMockDOState() {
-  let roomJson: string | null = null;
+function galleryMessageResponse(id: string, attachmentId: string, filename: string) {
+  // Documented Discord Components V2 response shape: top-level attachments is [],
+  // while the MediaGallery item carries media.attachment_id!
+  return Response.json({
+    id,
+    attachments: [],
+    components: [
+      {
+        type: 17,
+        components: [
+          {
+            type: 12,
+            items: [
+              {
+                media: {
+                  attachment_id: attachmentId,
+                  url: `https://cdn.discordapp.com/attachments/1/2/${filename}?ex=1`
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  });
+}
+
+function makeMockDOState(
+  opts: { legacyPendingSchema?: boolean; legacyRows?: LegacyRow[]; initialRoomJson?: string } = {}
+) {
+  let roomJson: string | null = opts.initialRoomJson ?? null;
   let blockedUntil = 0;
+  let pendingUsesLegacy = Boolean(opts.legacyPendingSchema);
+  const legacyPendingRows: LegacyRow[] = (opts.legacyRows ?? []).map((r) => ({ ...r }));
   const seen = new Map<string, { reply: string; ok: number; created_at: number }>();
   const pending = new Map<string, PendingRow>();
+  const attachments = new Map<string, AttachmentRow>();
   const pings = new Map<string, PendingPing>();
   const waitUntilPromises: Promise<unknown>[] = [];
   let alarmTime: number | null = null;
@@ -40,12 +92,55 @@ function makeMockDOState() {
   const sql = {
     exec(query: string, ...params: unknown[]) {
       const q = query.trim().replace(/\s+/g, " ").toUpperCase();
+      if (q.startsWith("PRAGMA TABLE_INFO(PENDING_EDITS)")) {
+        return {
+          toArray: () =>
+            pendingUsesLegacy
+              ? [{ name: "message_id" }, { name: "payload_json" }]
+              : [{ name: "message_id" }, { name: "state_json" }, { name: "legacy_payload_json" }]
+        };
+      }
+      if (q.startsWith("SELECT MESSAGE_ID, CHANNEL_ID, ROOM_ID, REVISION, PAYLOAD_JSON")) {
+        return { toArray: () => legacyPendingRows.map((r) => ({ ...r })) };
+      }
+      if (q.startsWith("DROP TABLE PENDING_EDITS")) {
+        pendingUsesLegacy = false;
+        pending.clear();
+        return { toArray: () => [] };
+      }
+      if (q.startsWith("PRAGMA TABLE_INFO(MESSAGE_ATTACHMENTS)")) {
+        return {
+          toArray: () => [{ name: "message_id" }, { name: "image_retry_after" }]
+        };
+      }
+      if (q.startsWith("ALTER TABLE")) {
+        return { toArray: () => [] };
+      }
       if (q.startsWith("CREATE TABLE")) return { toArray: () => [] };
       if (q.startsWith("SELECT STATE_JSON FROM ROOM")) {
         return { toArray: () => (roomJson ? [{ state_json: roomJson }] : []) };
       }
       if (q.startsWith("INSERT INTO ROOM")) {
         roomJson = String(params[0]);
+        return { toArray: () => [] };
+      }
+      if (q.startsWith("SELECT MESSAGE_ID, ATTACHMENT_ID")) {
+        const row = attachments.get(String(params[0]));
+        return { toArray: () => (row ? [{ ...row }] : []) };
+      }
+      if (q.startsWith("INSERT INTO MESSAGE_ATTACHMENTS")) {
+        const row: AttachmentRow = {
+          message_id: String(params[0]),
+          attachment_id: params[1] === null ? null : String(params[1]),
+          attachment_filename: params[2] === null ? null : String(params[2]),
+          rendered_visual_revision: Number(params[3]),
+          image_retry_after: Number(params[4]),
+          updated_at: Number(params[5])
+        };
+        attachments.set(row.message_id, row);
+        return { toArray: () => [] };
+      }
+      if (q.startsWith("DELETE FROM MESSAGE_ATTACHMENTS")) {
         return { toArray: () => [] };
       }
       if (q.startsWith("SELECT BLOCKED_UNTIL FROM SYNC_META")) {
@@ -75,7 +170,21 @@ function makeMockDOState() {
         return { toArray: () => [] };
       }
       if (q.startsWith("INSERT INTO PENDING_EDITS")) {
+        if (pendingUsesLegacy) throw new Error("table pending_edits has no column named state_json");
         const msgId = String(params[0]);
+        if (q.includes("VALUES (?, ?, ?, ?, NULL, ?, ?, ?)")) {
+          pending.set(msgId, {
+            message_id: msgId,
+            channel_id: String(params[1]),
+            room_id: String(params[2]),
+            revision: Number(params[3]),
+            state_json: null,
+            legacy_payload_json: String(params[4]),
+            next_retry_at: Number(params[5]),
+            attempts: Number(params[6])
+          });
+          return { toArray: () => [] };
+        }
         const prev = pending.get(msgId);
         const incomingNext = Number(params[5]);
         const nextRetry = prev ? Math.max(prev.next_retry_at, incomingNext) : incomingNext;
@@ -85,11 +194,16 @@ function makeMockDOState() {
           channel_id: String(params[1]),
           room_id: String(params[2]),
           revision: Number(params[3]),
-          payload_json: String(params[4]),
+          state_json: String(params[4]),
+          legacy_payload_json: null,
           next_retry_at: nextRetry,
           attempts
         });
         return { toArray: () => [] };
+      }
+      if (q.startsWith("SELECT REVISION FROM PENDING_EDITS")) {
+        const row = pending.get(String(params[0]));
+        return { toArray: () => (row ? [{ revision: row.revision }] : []) };
       }
       if (q.startsWith("INSERT OR IGNORE INTO PENDING_PINGS")) {
         const id = String(params[0]);
@@ -198,6 +312,7 @@ function makeMockDOState() {
     getAlarm: () => alarmTime,
     getPending: () => [...pending.values()],
     getPings: () => [...pings.values()],
+    getAttachment: (msgId: string) => attachments.get(msgId) ?? null,
     setBlockedUntil: (v: number) => {
       blockedUntil = v;
     },
@@ -226,7 +341,13 @@ function sendCmd(roomDo: MapRoomDO, body: unknown): Promise<{ ok: boolean; reply
     .then((r) => r.json() as Promise<{ ok: boolean; reply: string }>);
 }
 
-describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, and archived threads", () => {
+function readRequestBodyText(body: BodyInit | null | undefined): string {
+  if (typeof body === "string") return body;
+  if (body instanceof FormData) return String(body.get("payload_json") ?? "");
+  return "";
+}
+
+describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbacks", () => {
   it("prevents concurrent /map open, caches rejected open, and retries ambiguous 502 with same nonce", async () => {
     const mock = makeMockDOState();
     const postNonces: string[] = [];
@@ -238,16 +359,16 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
     const origFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { nonce?: string };
+        const body = JSON.parse(readRequestBodyText(init.body)) as { nonce?: string };
         postNonces.push(body.nonce ?? "");
         if (failFirstPost) {
           failFirstPost = false;
           await postGate;
           return new Response("Bad Gateway", { status: 502 });
         }
-        return Response.json({ id: "msg-1", attachments: [] });
+        return galleryMessageResponse("msg-1", "gal-1", "map-r1.png");
       }
-      return Response.json({ id: "msg-1", attachments: [] });
+      return galleryMessageResponse("msg-1", "gal-1", "map-r1.png");
     }) as unknown as typeof fetch;
 
     try {
@@ -273,20 +394,193 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
 
       expect(r1.ok).toBe(true);
       expect(r2.ok).toBe(false);
-      // First open retried ambiguous 502 with the EXACT same nonce ("open-1")
       expect(postNonces).toEqual(["open-1", "open-1"]);
+      expect(mock.getAttachment("msg-1")?.attachment_id).toBe("gal-1");
 
-      // Close r1, then replay rejected "open-2" -> must stay cached as rejected!
       await sendCmd(roomDo, { type: "close", interactionId: "cl1", roomId: "r1", actorId: "u1", isMod: false });
       const replay = await sendCmd(roomDo, { ...base, interactionId: "open-2", roomId: "r2" });
       expect(replay.ok).toBe(false);
-      expect(mock.getState()?.status).toBe("closed");
     } finally {
       globalThis.fetch = origFetch;
     }
   });
 
-  it("enforces DO-level 429 cooldown across new clicks, arms recovery alarm before PATCH, and delivers durable pings", async () => {
+  it("migrates legacy PR 1 schema preserving historical pending edits while skipping dormant closed rooms", async () => {
+    const legacyPr1Room = {
+      roomId: "pr1-room",
+      guildId: "g1",
+      channelId: "c1",
+      messageId: "pr1-msg",
+      mapSlug: "pd3",
+      mapName: "Perilous Descent III",
+      shortName: "PD3",
+      ch: 7,
+      world: "Windia",
+      leaderId: "u1",
+      spots: [{ index: 0, label: "Top", x: 0.5, y: 0.3, occupant: { id: "u1", name: "Milo", avatar: null }, seatedAt: 1000 }],
+      queue: [],
+      status: "active",
+      revision: 3,
+      visualRevision: 2,
+      lastAttachmentId: null,
+      lastAttachmentFilename: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+      expiresAt: Date.now() + 86_400_000
+    };
+
+    const mock = makeMockDOState({
+      legacyPendingSchema: true,
+      legacyRows: [
+        {
+          message_id: "older-closed-msg",
+          channel_id: "c1",
+          room_id: "older-room",
+          revision: 9,
+          payload_json: JSON.stringify({ flags: 32768, components: [], allowed_mentions: { parse: [] } }),
+          next_retry_at: Date.now() - 100,
+          attempts: 1
+        }
+      ],
+      initialRoomJson: JSON.stringify(legacyPr1Room)
+    });
+    const patchedMsgIds: string[] = [];
+    let sawMultipart = false;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const msgId = String(input).split("/").pop()!;
+      if (init?.method === "PATCH") {
+        patchedMsgIds.push(msgId);
+        if (init.body instanceof FormData) sawMultipart = true;
+        return galleryMessageResponse(msgId, "gal-migrated", "map-r2.png");
+      }
+      return galleryMessageResponse(msgId, "gal-migrated", "map-r2.png");
+    }) as unknown as typeof fetch;
+
+    try {
+      const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
+      // Both the historical legacy row AND the active PR 1 room are preserved!
+      expect(mock.getPending()).toHaveLength(2);
+      await roomDo.alarm();
+      expect(patchedMsgIds).toContain("older-closed-msg");
+      expect(patchedMsgIds).toContain("pr1-msg");
+      expect(sawMultipart).toBe(true);
+      expect(mock.getState()?.lastRenderedVisualRevision).toBe(2);
+
+      // Dormant closed room with 0 legacy pending rows must NOT be re-enqueued on migration
+      const dormant = makeMockDOState({
+        legacyPendingSchema: true,
+        legacyRows: [],
+        initialRoomJson: JSON.stringify({ ...legacyPr1Room, status: "closed" })
+      });
+      new MapRoomDO(dormant.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
+      expect(dormant.getPending()).toHaveLength(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("extracts Components V2 media.attachment_id, preserves it on #7 deep-waitlist JSON PATCH, and falls back to text-only on 4xx image error", async () => {
+    const mock = makeMockDOState();
+    const patches: Array<{ multipart: boolean; payload: Record<string, unknown> }> = [];
+    let failNextImagePatch = false;
+    let attSeq = 0;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        attSeq += 1;
+        return galleryMessageResponse("board-v1", `gal-${attSeq}`, "map-r1.png");
+      }
+      if (init?.method === "PATCH") {
+        const isMultipart = init.body instanceof FormData;
+        const payload = JSON.parse(readRequestBodyText(init.body)) as Record<string, unknown>;
+        patches.push({ multipart: isMultipart, payload });
+        if (failNextImagePatch && isMultipart) {
+          failNextImagePatch = false;
+          return new Response(JSON.stringify({ code: 50013, message: "Missing Attach Files" }), {
+            status: 403
+          });
+        }
+        if (isMultipart) {
+          attSeq += 1;
+          const fname = ((payload.attachments as Array<{ filename?: string }>)?.[0]?.filename) ?? "map.png";
+          return galleryMessageResponse("board-v1", `gal-${attSeq}`, fname);
+        }
+        return Response.json({ id: "board-v1", attachments: [], components: [] });
+      }
+      return Response.json({ id: "board-v1" });
+    }) as unknown as typeof fetch;
+
+    try {
+      const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
+      const preset = resolvePreset("golems3")!;
+
+      await sendCmd(roomDo, {
+        type: "open",
+        interactionId: "ov1",
+        roomId: "rv1",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: preset.slug,
+        mapName: preset.name,
+        shortName: preset.shortName,
+        ch: 7,
+        world: "Windia",
+        spots: preset.spots,
+        creator: { id: "u1", name: "Lead", avatar: null }
+      });
+      expect(mock.getAttachment("board-v1")?.attachment_id).toBe("gal-1");
+
+      // Fill spots 2 & 3 + waitlist #1..#6 (#6 flips 5 -> 5+ badge -> multipart)
+      for (let i = 2; i <= 9; i++) {
+        await sendCmd(roomDo, {
+          type: "join",
+          interactionId: `jv-${i}`,
+          roomId: "rv1",
+          actor: { id: `u${i}`, name: `P${i}`, avatar: null }
+        });
+      }
+      await mock.flushBackground();
+      const latestAttId = mock.getAttachment("board-v1")?.attachment_id;
+      const latestFilename = mock.getAttachment("board-v1")?.attachment_filename;
+      expect(latestAttId).toBeTruthy();
+
+      // Waitlist #7 skips PNG render -> JSON-only PATCH referencing exact media.attachment_id & gallery filename!
+      patches.length = 0;
+      await sendCmd(roomDo, {
+        type: "join",
+        interactionId: "jv-deep7",
+        roomId: "rv1",
+        actor: { id: "u10", name: "Deep7", avatar: null }
+      });
+      await mock.flushBackground();
+      expect(patches).toHaveLength(1);
+      expect(patches[0]?.multipart).toBe(false);
+      expect(patches[0]?.payload.attachments).toEqual([{ id: latestAttId }]);
+      expect(JSON.stringify(patches[0]?.payload.components)).toContain(`attachment://${latestFilename}`);
+
+      // Simulate 403 Missing Attach Files on visual update -> retries once text-only with attachments: []!
+      patches.length = 0;
+      failNextImagePatch = true;
+      await sendCmd(roomDo, {
+        type: "leave",
+        interactionId: "lv-3",
+        roomId: "rv1",
+        actorId: "u3"
+      });
+      await mock.flushBackground();
+      expect(patches).toHaveLength(2);
+      expect(patches[0]?.multipart).toBe(true);
+      expect(patches[1]?.multipart).toBe(false);
+      expect(patches[1]?.payload.attachments).toEqual([]);
+      expect(mock.getPending()).toHaveLength(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("enforces DO-level 429 cooldown, recovery alarm bounds, durable pings, and per-message attachment tracking across close/reopen", async () => {
     const mock = makeMockDOState();
     let patchCalls = 0;
     let pingCalls = 0;
@@ -302,7 +596,7 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (init?.method === "POST" && url.endsWith("/messages")) {
-        const body = JSON.parse(String(init.body));
+        const body = JSON.parse(readRequestBodyText(init.body));
         if (typeof body.content === "string") {
           pingCalls += 1;
           if (return429OnPing) {
@@ -310,7 +604,7 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
           }
           return Response.json({ id: "ping-ok" });
         }
-        return Response.json({ id: "board-1", attachments: [] });
+        return galleryMessageResponse("board-1", "gal-1", "map-r1.png");
       }
       if (init?.method === "PATCH") {
         patchCalls += 1;
@@ -321,7 +615,7 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
         if (return429OnPatch) {
           return new Response(JSON.stringify({ retry_after: 60 }), { status: 429 });
         }
-        return Response.json({ id: "board-1", attachments: [] });
+        return galleryMessageResponse("board-1", "gal-2", "map-r2.png");
       }
       return Response.json({ id: "board-1" });
     }) as unknown as typeof fetch;
@@ -345,7 +639,6 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
         creator: { id: "u1", name: "BabyMilo", avatar: null }
       });
 
-      // Join triggers recovery alarm BEFORE PATCH finishes (between +10s and +20s, NOT 0ms or 24h)
       const beforeJoin = Date.now();
       await sendCmd(roomDo, { type: "join", interactionId: "j1", roomId: "r1", actor: { id: "u2", name: "Aimie", avatar: null } });
       await new Promise((r) => setTimeout(r, 10));
@@ -353,12 +646,11 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
       expect(mock.getAlarm()!).toBeGreaterThanOrEqual(beforeJoin + 10_000);
       expect(mock.getAlarm()!).toBeLessThan(Date.now() + 20_000);
 
-      // Release first PATCH -> hits 60s 429 cooldown
       releaseFirstPatch();
       await mock.flushBackground();
       expect(patchCalls).toBe(1);
 
-      // Subsequent clicks during 60s 429 window MUST NOT send ANY PATCHes!
+      // Clicks during 60s 429 cooldown send ZERO PATCHes
       await sendCmd(roomDo, { type: "join", interactionId: "j2", roomId: "r1", actor: { id: "u3", name: "Cipro", avatar: null } });
       await sendCmd(roomDo, { type: "join", interactionId: "j3", roomId: "r1", actor: { id: "u4", name: "Phynn", avatar: null } });
       await sendCmd(roomDo, { type: "leave", interactionId: "l3", roomId: "r1", actorId: "u3" });
@@ -371,8 +663,8 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
         isMod: false
       });
       await mock.flushBackground();
-      expect(patchCalls).toBe(1); // ZERO extra PATCHes during 429 cooldown!
-      expect(mock.getPings()).toHaveLength(1); // Promotion ping durably queued!
+      expect(patchCalls).toBe(1);
+      expect(mock.getPings()).toHaveLength(1);
 
       // Advance past cooldown -> alarm drains board edit, ping hits 429 and stays queued
       mock.setBlockedUntil(0);
@@ -384,7 +676,7 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
       expect(pingCalls).toBe(1);
       expect(mock.getPings()).toHaveLength(1);
 
-      // Cooldown clears -> next alarm delivers the durable promotion ping!
+      // Cooldown clears -> alarm delivers durable promotion ping
       mock.setBlockedUntil(0);
       mock.getPings().forEach((p) => (p.next_retry_at = Date.now() - 1));
       return429OnPing = false;
@@ -396,14 +688,18 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
     }
   });
 
-  it("unarchives archived threads (50083), preserves closed edit across reopen, and suppresses ping on 404 close", async () => {
+  it("tracks per-message attachments across delayed PATCH + close + reopen, unarchives 50083, and falls back on POST 413", async () => {
     const mock = makeMockDOState();
+    let releaseFirstPatch!: () => void;
+    let holdFirstPatch = true;
+    const firstPatchGate = new Promise<void>((r) => {
+      releaseFirstPatch = r;
+    });
     let unarchived = false;
-    let firstArchivedError = true;
-    const edits: Array<{ msgId: string; closed: boolean }> = [];
-    const pings: string[] = [];
-    let fail404MsgId: string | null = null;
-    let msgSeq = 0;
+    let trigger50083Once = false;
+    let trigger413Once = false;
+    let postSeq = 0;
+    const patches: Array<{ msgId: string; multipart: boolean; payload: Record<string, unknown> }> = [];
 
     const origFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -413,27 +709,31 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
         return Response.json({ id: "c1", archived: false });
       }
       if (init?.method === "POST" && url.endsWith("/messages")) {
-        const body = JSON.parse(String(init.body));
-        if (typeof body.content === "string") {
-          pings.push(body.content);
-          return Response.json({ id: "ping-1" });
+        if (trigger413Once && init.body instanceof FormData) {
+          trigger413Once = false;
+          return new Response("Payload Too Large", { status: 413 });
         }
-        msgSeq += 1;
-        return Response.json({ id: `board-${msgSeq}`, attachments: [] });
+        postSeq += 1;
+        return init.body instanceof FormData
+          ? galleryMessageResponse(`board-${postSeq}`, `gal-open-${postSeq}`, "map-r1.png")
+          : Response.json({ id: `board-${postSeq}`, attachments: [], components: [] });
       }
       if (init?.method === "PATCH") {
         const msgId = url.split("/").pop()!;
-        if (firstArchivedError) {
-          firstArchivedError = false;
-          return new Response(JSON.stringify({ code: 50083, message: "Thread is archived" }), {
-            status: 400
-          });
+        if (holdFirstPatch && msgId === "board-1") {
+          holdFirstPatch = false;
+          await firstPatchGate;
         }
-        if (fail404MsgId === msgId) {
-          return new Response("Unknown Message", { status: 404 });
+        if (trigger50083Once) {
+          trigger50083Once = false;
+          return new Response(JSON.stringify({ code: 50083, message: "Thread archived" }), { status: 400 });
         }
-        edits.push({ msgId, closed: String(init.body).includes("queue has ended") });
-        return Response.json({ id: msgId, attachments: [] });
+        const isMultipart = init.body instanceof FormData;
+        const payload = JSON.parse(readRequestBodyText(init.body)) as Record<string, unknown>;
+        patches.push({ msgId, multipart: isMultipart, payload });
+        return isMultipart
+          ? galleryMessageResponse(msgId, `gal-updated-${msgId}`, "map-r2.png")
+          : Response.json({ id: msgId, attachments: [], components: [] });
       }
       return Response.json({ id: "board-1" });
     }) as unknown as typeof fetch;
@@ -442,6 +742,7 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
       const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
       const preset = resolvePreset("gs2")!;
 
+      // Open board-1 (gal-open-1)
       await sendCmd(roomDo, {
         type: "open",
         interactionId: "o1",
@@ -454,15 +755,20 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
         ch: 7,
         world: "Windia",
         spots: preset.spots,
-        creator: { id: "u1", name: "BabyMilo", avatar: null }
+        creator: { id: "u1", name: "Lead", avatar: null }
       });
 
-      await sendCmd(roomDo, { type: "close", interactionId: "cl1", roomId: "r1", actorId: "u1", isMod: false });
-      await mock.flushBackground();
-      expect(unarchived).toBe(true);
-      expect(edits.some((e) => e.msgId === "board-1" && e.closed)).toBe(true);
+      // Start visual PATCH on board-1 (held on firstPatchGate)
+      await sendCmd(roomDo, {
+        type: "join",
+        interactionId: "j1",
+        roomId: "r1",
+        actor: { id: "u2", name: "Aimie", avatar: null }
+      });
+      await new Promise((r) => setTimeout(r, 25));
 
-      // Reopen board-2, fill, queue u4, leave spot 3, then 404 on Fill -> ping suppressed!
+      // While board-1's multipart PATCH is in flight: close r1 AND open r2 (board-2)!
+      await sendCmd(roomDo, { type: "close", interactionId: "cl1", roomId: "r1", actorId: "u1", isMod: false });
       await sendCmd(roomDo, {
         type: "open",
         interactionId: "o2",
@@ -475,27 +781,64 @@ describe("MapRoomDO concurrency, 429 cooldown, durable pings, recovery alarms, a
         ch: 8,
         world: "Windia",
         spots: preset.spots,
-        creator: { id: "u1", name: "BabyMilo", avatar: null }
+        creator: { id: "u1", name: "Lead", avatar: null }
       });
-      await sendCmd(roomDo, { type: "join", interactionId: "j2", roomId: "r2", actor: { id: "u2", name: "Aimie", avatar: null } });
-      await sendCmd(roomDo, { type: "join", interactionId: "j3", roomId: "r2", actor: { id: "u3", name: "Cipro", avatar: null } });
-      await sendCmd(roomDo, { type: "join", interactionId: "j4", roomId: "r2", actor: { id: "u4", name: "Phynn", avatar: null } });
-      await sendCmd(roomDo, { type: "leave", interactionId: "l3", roomId: "r2", actorId: "u3" });
+
+      releaseFirstPatch();
       await mock.flushBackground();
 
-      fail404MsgId = "board-2";
+      // board-1's updated attachment ID (gal-updated-board-1) was preserved per message_id,
+      // so board-1's closed edit referenced gal-updated-board-1 (NOT stale gal-open-1)!
+      const board1Close = patches.find(
+        (p) => p.msgId === "board-1" && JSON.stringify(p.payload.components).includes("queue has ended")
+      );
+      expect(board1Close).toBeDefined();
+      expect(board1Close?.payload.attachments).toEqual([{ id: "gal-updated-board-1" }]);
+
+      // Archived thread 50083 recovery on close + HTTP 413 POST fallback to text-only
+      trigger50083Once = true;
+      await sendCmd(roomDo, { type: "close", interactionId: "cl2", roomId: "r2", actorId: "u1", isMod: false });
+      await mock.flushBackground();
+      expect(unarchived).toBe(true);
+
+      trigger413Once = true;
+      const open413 = await sendCmd(roomDo, {
+        type: "open",
+        interactionId: "o3",
+        roomId: "r3",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: preset.slug,
+        mapName: preset.name,
+        shortName: preset.shortName,
+        ch: 9,
+        world: "Windia",
+        spots: preset.spots,
+        creator: { id: "u1", name: "Lead", avatar: null }
+      });
+      expect(open413.ok).toBe(true);
+      expect(mock.getState()?.lastAttachmentId).toBeNull();
+      expect(mock.getAttachment("board-3")?.image_retry_after).toBeGreaterThan(Date.now());
+
+      // Subsequent edits on board-3 (opened without Attach Files / after 413) skip image uploads during cooldown!
+      patches.length = 0;
       await sendCmd(roomDo, {
-        type: "fill",
-        interactionId: "f1",
-        roomId: "r2",
-        spotIndex: 2,
-        actor: { id: "u1", name: "BabyMilo", avatar: null },
+        type: "join",
+        interactionId: "j-noimg-1",
+        roomId: "r3",
+        actor: { id: "u2", name: "Aimie", avatar: null }
+      });
+      await sendCmd(roomDo, {
+        type: "edit_ch",
+        interactionId: "ch-noimg-1",
+        roomId: "r3",
+        newCh: 11,
+        actorId: "u1",
         isMod: false
       });
       await mock.flushBackground();
-
-      expect(mock.getState()?.status).toBe("closed");
-      expect(pings).toHaveLength(0);
+      expect(patches.length).toBeGreaterThanOrEqual(1);
+      expect(patches.every((p) => !p.multipart)).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }

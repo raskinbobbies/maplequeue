@@ -15,6 +15,7 @@ export interface BoardPayloadOptions {
   attachmentFilename?: string;
   keepAttachmentId?: string;
   keepAttachmentFilename?: string;
+  clearAttachments?: boolean;
 }
 
 export interface DiscordMessagePayload {
@@ -179,7 +180,13 @@ export function buildBoardPayload(
   for (const spot of state.spots) {
     if (spot.occupant) {
       const crown = spot.occupant.id === state.leaderId ? " 👑" : "";
-      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — <@${spot.occupant.id}>${crown}`);
+      const since =
+        spot.seatedAt !== null && state.status === "active"
+          ? ` · <t:${Math.floor(spot.seatedAt / 1000)}:R>`
+          : "";
+      occupiedBuffer.push(
+        `**${spot.index + 1} · ${spot.label}** — <@${spot.occupant.id}>${crown}${since}`
+      );
     } else if (state.status === "active") {
       flushOccupied();
       const hasQueue = state.queue.length > 0;
@@ -210,8 +217,13 @@ export function buildBoardPayload(
   const overflow = state.queue.length - visibleQueue.length;
   const queueLines =
     visibleQueue.length > 0
-      ? visibleQueue.map((q, i) => `**#${i + 1}** <@${q.user.id}>`).join("\n") +
-        (overflow > 0 ? `\n_+${overflow} more_` : "")
+      ? visibleQueue
+          .map((q, i) => {
+            const since =
+              state.status === "active" ? ` · <t:${Math.floor(q.joinedAt / 1000)}:R>` : "";
+            return `**#${i + 1}** <@${q.user.id}>${since}`;
+          })
+          .join("\n") + (overflow > 0 ? `\n_+${overflow} more_` : "")
       : state.status === "active"
         ? "_Empty — click Join Queue below_"
         : "_None_";
@@ -270,7 +282,9 @@ export function buildBoardPayload(
     ]
   };
 
-  if (attachments.length > 0) {
+  if (opts.clearAttachments) {
+    payload.attachments = [];
+  } else if (attachments.length > 0) {
     payload.attachments = attachments;
   }
 

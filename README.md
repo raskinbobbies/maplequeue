@@ -12,6 +12,19 @@ Runs serverless on **Cloudflare Workers + SQLite Durable Objects** using Discord
 - **Maple Chat** — Ephemeral `<= 88`-character ASCII summary ready to paste in-game.
 - **Manage (Leader / Mod)** — Remove no-shows, pass leadership, edit channel (Discord Modal), or end the map.
 - **24h sliding expiry** — Durable Object alarm closes stale boards automatically.
+- **Live Minimap PNG + Visual Waitlist Rail** — Renders a `640×360` Tactical Card PNG via `@resvg/resvg-wasm` with circular Discord avatars, Leader crown, auto-selected 2-column layout for tall shafts (`Rotting Shaft II`, `Perilous Descent III`), and a bottom Waitlist avatar rail (`#1`–`#5` + `5+`). Falls back cleanly to text-only if rendering fails.
+
+## Bundling Real Minimap PNGs (Optional, Private)
+
+By default, presets render clean built-in vector schematics so no extracted game binaries live in git. To bundle your private Classic World minimap PNGs before deploying:
+
+```bash
+npm run sync-assets -- /path/to/extracted/minimaps
+# Reset back to clean schematic defaults before committing:
+npm run sync-assets -- --reset
+```
+
+*(Note: `@resvg/resvg-wasm` renders inside the Durable Object — ~21–38 ms per card locally, well within Durable Objects' 30 s default CPU allowance, rather than the ingress HTTP Worker's 10 ms Free limit.)*
 
 ## Local Development
 

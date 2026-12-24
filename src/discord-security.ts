@@ -90,11 +90,14 @@ export function hasBotPostPermission(appPermissions?: string, channelType?: numb
   const sendBit = isThreadChannel(channelType)
     ? PERM_SEND_MESSAGES_IN_THREADS
     : PERM_SEND_MESSAGES;
-  return (
-    (bits & PERM_VIEW_CHANNEL) !== 0n &&
-    (bits & sendBit) !== 0n &&
-    (bits & PERM_ATTACH_FILES) !== 0n
-  );
+  return (bits & PERM_VIEW_CHANNEL) !== 0n && (bits & sendBit) !== 0n;
+}
+
+export function hasBotAttachPermission(appPermissions?: string): boolean {
+  if (!appPermissions) return true;
+  const bits = parsePermissions(appPermissions);
+  if ((bits & PERM_ADMINISTRATOR) !== 0n) return true;
+  return (bits & PERM_ATTACH_FILES) !== 0n;
 }
 
 export function truncateCodePoints(input: string, maxLen: number): string {
