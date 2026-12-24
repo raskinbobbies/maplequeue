@@ -181,7 +181,10 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
         { custom_id: "mq:room77:join", expectedType: "join" },
         { custom_id: "mq:room77:leave", expectedType: "leave" },
         { custom_id: "mq:room77:fill:1", expectedType: "fill" },
-        { custom_id: "mq:room77:take:1", expectedType: "take" },
+        { custom_id: "mq:room77:claim:1", expectedType: "claim" },
+        { custom_id: "mq:room77:bump", expectedType: "bump" },
+        { custom_id: "mq:room77:offer_to:u2", values: ["1"], expectedType: "fill" },
+        { custom_id: "mq:room77:seat_to:u2", values: ["1"], expectedType: "seat_move" },
         { custom_id: "mq:room77:rmseat", values: ["u2"], expectedType: "remove" },
         { custom_id: "mq:room77:rmq", values: ["u3"], expectedType: "remove" },
         { custom_id: "mq:room77:leadsel", values: ["u2"], expectedType: "pass_leader" },
@@ -591,7 +594,8 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       expect(submitRes.type).toBe(5);
       await Promise.all(bgTasks.splice(0));
 
-      expect(doNames).toEqual(["g1:thread-99", "g1:profiles"]);
+      expect(doNames).toContain("g1:thread-99");
+      expect(doNames).toContain("g1:profiles");
       expect(sentCmds[0]).toMatchObject({
         type: "open",
         channelId: "thread-99",

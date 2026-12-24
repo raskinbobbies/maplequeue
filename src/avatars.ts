@@ -215,6 +215,9 @@ export async function fetchRoomAvatars(
     if (spot.occupant && !unique.has(spot.occupant.id)) {
       unique.set(spot.occupant.id, spot.occupant);
     }
+    if (spot.pendingOffer && !unique.has(spot.pendingOffer.user.id)) {
+      unique.set(spot.pendingOffer.user.id, spot.pendingOffer.user);
+    }
   }
   for (const entry of state.queue.slice(0, MAX_VISUAL_QUEUE)) {
     if (!unique.has(entry.user.id)) {

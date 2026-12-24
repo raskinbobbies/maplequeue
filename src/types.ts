@@ -18,6 +18,12 @@ export interface UserProfile {
   updatedAt: number;
 }
 
+export interface PendingOffer {
+  user: UserRef;
+  offeredAt: number;
+  expiresAt: number;
+}
+
 export interface Spot {
   index: number;
   label: string;
@@ -25,6 +31,7 @@ export interface Spot {
   y: number;
   occupant: UserRef | null;
   seatedAt: number | null;
+  pendingOffer?: PendingOffer | null;
 }
 
 export interface QueueEntry {
@@ -84,6 +91,7 @@ export const MAX_QUEUE = 25;
 export const MAX_VISIBLE_QUEUE = 10;
 export const MAX_VISUAL_QUEUE = 5;
 export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
+export const OFFER_TTL_MS = 3 * 60 * 1000;
 export const OPENING_TIMEOUT_MS = 45 * 1000;
 export const PING_TTL_MS = 10 * 60 * 1000;
 export const SYNC_RECOVERY_ALARM_MS = 15 * 1000;

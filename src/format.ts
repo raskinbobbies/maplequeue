@@ -188,9 +188,25 @@ export function buildBoardPayload(
       occupiedBuffer.push(
         `**${spot.index + 1} · ${spot.label}** — <@${spot.occupant.id}>${crown}${since}`
       );
-    } else if (state.status === "active") {
+    } else if (spot.pendingOffer && state.status === "active") {
       flushOccupied();
-      const hasQueue = state.queue.length > 0;
+      containerChildren.push({
+        type: 9, // Section
+        components: [
+          {
+            type: 10,
+            content: `**${spot.index + 1} · ${spot.label}** — ⏳ <@${spot.pendingOffer.user.id}> · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>`
+          }
+        ],
+        accessory: {
+          type: 2, // Button
+          style: 3, // Success (green)
+          label: "✓ Claim Spot",
+          custom_id: buildCustomId(state.roomId, "claim", spot.index)
+        }
+      });
+    } else if (state.status === "active" && state.queue.length > 0) {
+      flushOccupied();
       containerChildren.push({
         type: 9, // Section
         components: [
@@ -201,11 +217,13 @@ export function buildBoardPayload(
         ],
         accessory: {
           type: 2, // Button
-          style: 3, // Success (green)
-          label: hasQueue ? "↑ Fill #1" : "Take Spot",
-          custom_id: buildCustomId(state.roomId, hasQueue ? "fill" : "take", spot.index)
+          style: 1, // Primary (Leader-only offer #1)
+          label: "↑ Offer #1",
+          custom_id: buildCustomId(state.roomId, "fill", spot.index)
         }
       });
+    } else if (state.status === "active") {
+      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — 🟢 Open`);
     } else {
       occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — _Open_`);
     }
@@ -306,32 +324,80 @@ export function buildManagePanelPayload(state: RoomState): {
 } {
   const rows: DiscordComponent[] = [];
 
-  // Select 1: Remove seated player (max 8 spots <= 25)
-  const seatedOptions = state.spots
-    .filter((s) => s.occupant !== null)
-    .map((s) => ({
-      label: truncateCodePoints(s.occupant!.name, 100),
-      value: s.occupant!.id,
-      description: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100)
-    }));
+  // Select 1: Assign / Offer / Move / Swap player (max 25 options)
+  const assignOptions: Array<{ label: string; value: string; description: string }> = [];
+  for (const s of state.spots) {
+    if (s.occupant) {
+      assignOptions.push({
+        label: truncateCodePoints(s.occupant.ign || s.occupant.name, 100),
+        value: s.occupant.id,
+        description: truncateCodePoints(`Seated: Spot ${s.index + 1} · ${s.label}`, 100)
+      });
+    } else if (s.pendingOffer) {
+      assignOptions.push({
+        label: truncateCodePoints(s.pendingOffer.user.ign || s.pendingOffer.user.name, 100),
+        value: s.pendingOffer.user.id,
+        description: truncateCodePoints(`Claiming: Spot ${s.index + 1} · ${s.label}`, 100)
+      });
+    }
+  }
+  for (let i = 0; i < state.queue.length && assignOptions.length < 25; i++) {
+    const q = state.queue[i]!;
+    assignOptions.push({
+      label: truncateCodePoints(q.user.ign || q.user.name, 100),
+      value: q.user.id,
+      description: `Waitlist #${i + 1}`
+    });
+  }
+  if (assignOptions.length > 0) {
+    rows.push({
+      type: 1,
+      components: [
+        {
+          type: 3, // StringSelect
+          custom_id: buildCustomId(state.roomId, "assign_user"),
+          placeholder: "Assign / Move / Offer player...",
+          options: assignOptions
+        }
+      ]
+    });
+  }
 
-  if (seatedOptions.length > 0) {
+  // Select 2: Remove seated player or cancel pending offer (max 8 spots <= 25)
+  const seatedOrOfferedOptions: Array<{ label: string; value: string; description: string }> = [];
+  for (const s of state.spots) {
+    if (s.occupant) {
+      seatedOrOfferedOptions.push({
+        label: truncateCodePoints(s.occupant.ign || s.occupant.name, 100),
+        value: s.occupant.id,
+        description: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100)
+      });
+    } else if (s.pendingOffer) {
+      seatedOrOfferedOptions.push({
+        label: truncateCodePoints(s.pendingOffer.user.ign || s.pendingOffer.user.name, 100),
+        value: s.pendingOffer.user.id,
+        description: truncateCodePoints(`Cancel offer · Spot ${s.index + 1} · ${s.label}`, 100)
+      });
+    }
+  }
+
+  if (seatedOrOfferedOptions.length > 0) {
     rows.push({
       type: 1,
       components: [
         {
           type: 3, // StringSelect
           custom_id: buildCustomId(state.roomId, "rmseat"),
-          placeholder: "Remove seated player / no-show...",
-          options: seatedOptions
+          placeholder: "Remove seated player / cancel offer...",
+          options: seatedOrOfferedOptions
         }
       ]
     });
   }
 
-  // Select 2: Remove waitlist player (max 25 queue <= 25)
+  // Select 3: Remove waitlist player (max 25 queue <= 25)
   const queueOptions = state.queue.slice(0, 25).map((q, i) => ({
-    label: truncateCodePoints(q.user.name, 100),
+    label: truncateCodePoints(q.user.ign || q.user.name, 100),
     value: q.user.id,
     description: `Waitlist #${i + 1}`
   }));
@@ -350,12 +416,12 @@ export function buildManagePanelPayload(state: RoomState): {
     });
   }
 
-  // Select 3: Pass Leader (other seated members)
+  // Select 4: Pass Leader (other seated members)
   const leadOptions = state.spots
     .filter((s) => s.occupant !== null && s.occupant.id !== state.leaderId)
     .slice(0, 25)
     .map((s) => ({
-      label: truncateCodePoints(s.occupant!.name, 100),
+      label: truncateCodePoints(s.occupant!.ign || s.occupant!.name, 100),
       value: s.occupant!.id,
       description: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100)
     }));
@@ -385,6 +451,12 @@ export function buildManagePanelPayload(state: RoomState): {
       },
       {
         type: 2,
+        style: 2, // Secondary
+        label: "↓ Bump Board",
+        custom_id: buildCustomId(state.roomId, "bump")
+      },
+      {
+        type: 2,
         style: 4, // Danger
         label: "End Map",
         custom_id: buildCustomId(state.roomId, "close")
@@ -395,6 +467,135 @@ export function buildManagePanelPayload(state: RoomState): {
   return {
     flags: DISCORD_EPHEMERAL,
     content: `**Manage ${state.mapName} (Ch. ${state.ch})**`,
+    allowed_mentions: { parse: [] },
+    components: rows
+  };
+}
+
+export function buildManageAssignTargetPayload(
+  state: RoomState,
+  targetUserId: string
+): {
+  flags: number;
+  content: string;
+  allowed_mentions: { parse: string[] };
+  components: DiscordComponent[];
+} | null {
+  const seatedSpot = state.spots.find((s) => s.occupant?.id === targetUserId);
+  const offeredSpot = state.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
+  const queuedIdx = state.queue.findIndex((q) => q.user.id === targetUserId);
+  const targetUser =
+    seatedSpot?.occupant ??
+    offeredSpot?.pendingOffer?.user ??
+    (queuedIdx !== -1 ? state.queue[queuedIdx]!.user : null);
+
+  if (!targetUser) return null;
+
+  const displayName = targetUser.ign || targetUser.name;
+  const rows: DiscordComponent[] = [];
+
+  if (seatedSpot) {
+    const moveOptions = state.spots
+      .filter((s) => s.index !== seatedSpot.index && !s.pendingOffer)
+      .map((s) => ({
+        label: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100),
+        value: String(s.index),
+        description: truncateCodePoints(
+          s.occupant
+            ? `Swap with ${s.occupant.ign || s.occupant.name}`
+            : "Move to open spot",
+          100
+        )
+      }));
+    if (moveOptions.length > 0) {
+      rows.push({
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildCustomId(state.roomId, "seat_to", targetUserId),
+            placeholder: `Move or swap ${truncateCodePoints(displayName, 40)} to...`,
+            options: moveOptions
+          }
+        ]
+      });
+    }
+  } else if (offeredSpot) {
+    const openOptions = state.spots
+      .filter((s) => !s.occupant && (!s.pendingOffer || s.index === offeredSpot.index))
+      .map((s) => ({
+        label: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100),
+        value: String(s.index),
+        description: s.index === offeredSpot.index ? "Force-seat on offered spot" : "Force-seat on open spot"
+      }));
+    if (openOptions.length > 0) {
+      rows.push({
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildCustomId(state.roomId, "seat_to", targetUserId),
+            placeholder: `Force-seat ${truncateCodePoints(displayName, 40)} (skip claim)...`,
+            options: openOptions
+          }
+        ]
+      });
+    }
+  } else {
+    const openOptions = state.spots
+      .filter((s) => !s.occupant && !s.pendingOffer)
+      .map((s) => ({
+        label: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100),
+        value: String(s.index),
+        description: "Open platform"
+      }));
+    if (openOptions.length > 0) {
+      rows.push({
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildCustomId(state.roomId, "offer_to", targetUserId),
+            placeholder: `⏳ Offer spot (3m claim) to ${truncateCodePoints(displayName, 30)}...`,
+            options: openOptions
+          }
+        ]
+      });
+      rows.push({
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildCustomId(state.roomId, "seat_to", targetUserId),
+            placeholder: `⚡ Seat ${truncateCodePoints(displayName, 30)} immediately...`,
+            options: openOptions
+          }
+        ]
+      });
+    }
+  }
+
+  rows.push({
+    type: 1,
+    components: [
+      {
+        type: 2,
+        style: 2,
+        label: "← Back to Manage",
+        custom_id: buildCustomId(state.roomId, "manage_back")
+      }
+    ]
+  });
+
+  const where = seatedSpot
+    ? `currently on **${seatedSpot.index + 1} · ${seatedSpot.label}**`
+    : offeredSpot
+      ? `currently claiming **${offeredSpot.index + 1} · ${offeredSpot.label}**`
+      : `Waitlist **#${queuedIdx + 1}**`;
+
+  return {
+    flags: DISCORD_EPHEMERAL,
+    content: `**Assign / Move <@${targetUserId}>** (${where})${rows.length === 1 ? "\n_No open spots available right now._" : ""}`,
     allowed_mentions: { parse: [] },
     components: rows
   };

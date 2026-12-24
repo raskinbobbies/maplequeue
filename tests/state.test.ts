@@ -1,18 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   canManageRoom,
+  claimSpot,
   closeRoom,
   createRoom,
   editChannel,
+  expirePendingOffers,
   expireRoom,
-  fillOrTakeSpot,
   joinQueue,
   leaveRoom,
+  offerSpot,
   passLeader,
-  removeUser
+  removeUser,
+  seatOrMoveUser
 } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
-import { MAX_QUEUE, type RoomState, type UserRef } from "../src/types.ts";
+import { MAX_QUEUE, OFFER_TTL_MS, type RoomState, type UserRef } from "../src/types.ts";
 
 const u = (id: string, name: string): UserRef => ({ id, name, avatar: null });
 
@@ -39,138 +42,149 @@ function makeRoom(now = 1_000_000) {
   });
 }
 
-describe("room state machine", () => {
-  it("seats creator on spot 1, auto-fills vacant spots when queue is empty, then queues FIFO without cutting line", () => {
+describe("room state machine (leader-only + 3m soft claim)", () => {
+  it("seats creator as Leader, always queues regular players FIFO, and respects #6/#7 visual boundary", () => {
     let room = makeRoom(1000);
+    expect(room.spots).toHaveLength(5); // PD3 has 5 spots (Top, Mid-Right, Lower, Bot-Left, Bot-Right)
     expect(room.spots[0]?.occupant?.id).toBe("1");
     expect(room.leaderId).toBe("1");
 
-    for (const [id, name] of [
-      ["2", "Aimie"],
-      ["3", "Cipro"],
-      ["4", "Phynn"]
-    ] as const) {
-      const r = joinQueue(room, u(id, name), 2000);
+    // Regular players ALWAYS enter waitlist even when spots 2..5 are open
+    for (let i = 2; i <= 6; i++) {
+      const r = joinQueue(room, u(String(i), `Waiter${i}`), 2000 + i);
       expect(r.ok).toBe(true);
-      if (r.ok) expect(r.visualChanged).toBe(true);
+      if (r.ok) expect(r.visualChanged).toBe(true); // #1..#5 visible in waitlist rail
       room = mustOk(r);
     }
+    expect(room.spots[1]?.occupant).toBeNull();
+    expect(room.queue).toHaveLength(5);
 
-    expect(joinQueue(room, u("2", "Aimie"), 2500).ok).toBe(false);
+    // Duplicate join blocked
+    expect(joinQueue(room, u("2", "Waiter2"), 2500).ok).toBe(false);
 
-    const q1 = joinQueue(room, u("5", "Aelle"), 3000);
-    expect(q1.ok).toBe(true);
-    // Top-5 waitlist entry updates the visual Waitlist Avatar Rail
-    if (q1.ok) expect(q1.visualChanged).toBe(true);
-    room = mustOk(q1);
-
-    // Queue positions #1..#5 update the visual rail, #6 flips the 5+ overflow indicator, and #7+ skips re-render
-    for (let i = 6; i <= 9; i++) {
-      room = mustOk(joinQueue(room, u(String(i), `Q${i}`), 3000 + i));
-    }
-    const q6 = joinQueue(room, u("10", "SixthWaiter"), 3050);
+    // #6 flips 5 -> 5+ badge (visualChanged: true); #7+ skips re-render
+    const q6 = joinQueue(room, u("7", "SixthWaiter"), 3050);
     expect(q6.ok).toBe(true);
-    if (q6.ok) expect(q6.visualChanged).toBe(true); // 5 -> 5+ boundary
+    if (q6.ok) expect(q6.visualChanged).toBe(true);
     room = mustOk(q6);
 
-    const q7 = joinQueue(room, u("11", "DeepWaiter"), 3060);
+    const q7 = joinQueue(room, u("8", "DeepWaiter"), 3060);
     expect(q7.ok).toBe(true);
-    if (q7.ok) expect(q7.visualChanged).toBe(false); // #7+ skips render
+    if (q7.ok) expect(q7.visualChanged).toBe(false);
     room = mustOk(q7);
-
-    // Vacate spot 4 while queue is non-empty -> new joiner MUST go to FIFO tail, not cut in front of #1
-    room = mustOk(leaveRoom(room, "4", 3100));
-    room = mustOk(joinQueue(room, u("12", "Tora"), 3200));
-    expect(room.spots[3]?.occupant).toBeNull();
-    expect(room.queue[0]?.user.id).toBe("5");
-    expect(room.queue[room.queue.length - 1]?.user.id).toBe("12");
   });
 
   it("enforces waitlist cap of 25", () => {
     let room = makeRoom(1000);
-    for (let i = 2; i <= 4; i++) {
-      room = mustOk(joinQueue(room, u(String(i), `P${i}`), 1000 + i));
-    }
     for (let i = 0; i < MAX_QUEUE; i++) {
       room = mustOk(joinQueue(room, u(`q${i}`, `Q${i}`), 2000 + i));
     }
     expect(joinQueue(room, u("overflow", "Overflow"), 5000).ok).toBe(false);
   });
 
-  it("passes leadership to longest-seated member, then queue #1, then clears leader when room empties", () => {
+  it("enforces Leader-only offers, 3-min soft claim, outsider rejection, pass via leave, and auto-expiry", () => {
     let room = makeRoom(1000);
-    room = mustOk(fillOrTakeSpot(room, 2, u("3", "Earlier"), false, 2000, "take"));
-    room = mustOk(fillOrTakeSpot(room, 1, u("2", "Later"), false, 3000, "take"));
+    room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
+    room = mustOk(joinQueue(room, u("3", "Cipro"), 1200));
 
-    // Leader leaves -> longest-seated (Earlier) becomes Leader
-    room = mustOk(leaveRoom(room, "1", 4000));
-    expect(room.leaderId).toBe("3");
-    expect(room.queue).toHaveLength(0);
+    // Non-leader cannot offer spots
+    expect(offerSpot(room, 1, "2", false, 1300).ok).toBe(false);
+    expect(offerSpot(room, 1, "3", false, 1300).ok).toBe(false);
 
-    // Mod removes all remaining seated players -> departed leaders lose management privileges
-    room = mustOk(removeUser(room, "3", "mod1", true, 4100));
-    expect(room.leaderId).toBe("2");
-    room = mustOk(removeUser(room, "2", "mod1", true, 4200));
-    expect(room.leaderId).toBeNull();
-    expect(canManageRoom(room, "2", false)).toBe(false);
-    expect(editChannel(room, 9, "2", false, 4300).ok).toBe(false);
-    expect(closeRoom(room, "2", false, 4300).ok).toBe(false);
-    expect(canManageRoom(room, "mod1", true)).toBe(true);
+    // Leader offers Spot 2 to Waitlist #1 (Aimie) -> enters 3m pendingOffer
+    const offerRes = offerSpot(room, 1, "1", false, 2000);
+    expect(offerRes.ok).toBe(true);
+    if (!offerRes.ok) throw new Error("expected offer");
+    expect(offerRes.promoted?.user.id).toBe("2");
+    expect(offerRes.promoted?.offerExpiresAt).toBe(2000 + OFFER_TTL_MS);
+    room = offerRes.state;
+    expect(room.spots[1]?.occupant).toBeNull();
+    expect(room.spots[1]?.pendingOffer?.user.id).toBe("2");
+    expect(room.queue.map((q) => q.user.id)).toEqual(["3"]);
 
-    // Next person taking a spot becomes Leader automatically
-    room = mustOk(joinQueue(room, u("9", "NewLead"), 4400));
-    expect(room.leaderId).toBe("9");
+    // Outsider cannot claim Aimie's offer
+    expect(claimSpot(room, 1, u("3", "Cipro"), false, 2100).ok).toBe(false);
+    // Aimie cannot re-join queue while holding an active offer
+    expect(joinQueue(room, u("2", "Aimie"), 2150).ok).toBe(false);
+
+    // Aimie claims Spot 2 within 3 minutes -> seated!
+    room = mustOk(claimSpot(room, 1, u("2", "Aimie"), false, 2200));
+    expect(room.spots[1]?.pendingOffer).toBeNull();
+    expect(room.spots[1]?.occupant?.id).toBe("2");
+
+    // Leader offers Spot 3 to Cipro, then Cipro does not claim before 3m -> expires automatically
+    room = mustOk(offerSpot(room, 2, "1", false, 3000));
+    expect(room.spots[2]?.pendingOffer?.user.id).toBe("3");
+    expect(expirePendingOffers(room, 3000 + OFFER_TTL_MS - 1)).toBeNull();
+    const expired = expirePendingOffers(room, 3000 + OFFER_TTL_MS);
+    expect(expired).not.toBeNull();
+    expect(expired!.spots[2]?.pendingOffer).toBeNull();
+    expect(expired!.spots[2]?.occupant).toBeNull();
+
+    // Leader offers Spot 3 to a new waiter -> waiter passes via leaveRoom
+    room = mustOk(joinQueue(expired!, u("4", "Phynn"), 4000));
+    room = mustOk(offerSpot(room, 2, "1", false, 4100));
+    room = mustOk(leaveRoom(room, "4", 4200));
+    expect(room.spots[2]?.pendingOffer).toBeNull();
   });
 
-  it("enforces explicit fill vs take intent and allows any waitlisted user to unblock an empty party", () => {
+  it("supports Leader direct move/swap/force-seat and passes leadership cleanly on departure", () => {
     let room = makeRoom(1000);
-    // Stale "fill" click when queue is empty MUST NOT accidentally seat the clicker
-    expect(fillOrTakeSpot(room, 1, u("mod1", "Mod"), true, 1100, "fill").ok).toBe(false);
+    room = mustOk(joinQueue(room, u("2", "Earlier"), 1100));
+    room = mustOk(joinQueue(room, u("3", "Later"), 1200));
+
+    // Non-leader cannot move/assign
+    expect(seatOrMoveUser(room, "2", 2, "2", false, 1300).ok).toBe(false);
+
+    // Leader force-seats Earlier on Spot 3 (t=2000) and Later on Spot 2 (t=3000)
+    room = mustOk(seatOrMoveUser(room, "2", 2, "1", false, 2000));
+    room = mustOk(seatOrMoveUser(room, "3", 1, "1", false, 3000));
+    expect(room.spots[2]?.occupant?.id).toBe("2");
+    expect(room.spots[1]?.occupant?.id).toBe("3");
+
+    // Leader swaps Spot 3 (Earlier) and Spot 2 (Later) — seatedAt timestamps preserved!
+    room = mustOk(seatOrMoveUser(room, "2", 1, "1", false, 3500));
+    expect(room.spots[1]?.occupant?.id).toBe("2");
+    expect(room.spots[1]?.seatedAt).toBe(2000);
+    expect(room.spots[2]?.occupant?.id).toBe("3");
+    expect(room.spots[2]?.seatedAt).toBe(3000);
+
+    // Leader moves Earlier to empty Spot 4
+    room = mustOk(seatOrMoveUser(room, "2", 3, "1", false, 3600));
     expect(room.spots[1]?.occupant).toBeNull();
+    expect(room.spots[3]?.occupant?.id).toBe("2");
 
-    for (const [id, name] of [
-      ["2", "Aimie"],
-      ["3", "Cipro"],
-      ["4", "Phynn"],
-      ["5", "Aelle"],
-      ["6", "Tora"]
-    ] as const) {
-      room = mustOk(joinQueue(room, u(id, name), 1200));
-    }
-    room = mustOk(leaveRoom(room, "4", 1300));
+    // Leader leaves -> longest-seated (Earlier, seatedAt=2000) becomes Leader
+    room = mustOk(leaveRoom(room, "1", 4000));
+    expect(room.leaderId).toBe("2");
 
-    // Stale "take" click when queue is non-empty is rejected
-    expect(fillOrTakeSpot(room, 3, u("99", "Cutter"), false, 1350, "take").ok).toBe(false);
+    // Mod removes all remaining seated players -> departed leaders lose management privileges
+    room = mustOk(removeUser(room, "2", "mod1", true, 4100));
+    expect(room.leaderId).toBe("3");
+    room = mustOk(removeUser(room, "3", "mod1", true, 4200));
+    expect(room.leaderId).toBeNull();
+    expect(canManageRoom(room, "3", false)).toBe(false);
+    expect(editChannel(room, 9, "3", false, 4300).ok).toBe(false);
+    expect(closeRoom(room, "3", false, 4300).ok).toBe(false);
+    expect(canManageRoom(room, "mod1", true)).toBe(true);
 
-    // Outsider #2 in queue cannot trigger Fill while others are seated
-    expect(fillOrTakeSpot(room, 3, u("6", "Tora"), false, 1400, "fill").ok).toBe(false);
-
-    // Vacate everyone else so party is completely empty -> #1 becomes leader AND #2 can unblock Fill
-    room = mustOk(leaveRoom(room, "1", 1500));
-    room = mustOk(leaveRoom(room, "2", 1510));
-    room = mustOk(leaveRoom(room, "3", 1520));
-    expect(room.leaderId).toBe("5");
-
-    const unblocked = fillOrTakeSpot(room, 0, u("6", "Tora"), false, 1600, "fill");
-    expect(unblocked.ok).toBe(true);
-    if (unblocked.ok) {
-      expect(unblocked.promoted?.user.id).toBe("5");
-      expect(unblocked.state.spots[0]?.occupant?.id).toBe("5");
-      // Stale waitlist removal (scope: "queue") MUST NOT kick newly seated player #5
-      expect(removeUser(unblocked.state, "5", "mod1", true, 1650, "queue").ok).toBe(false);
-      // Seated removal (scope: "seat") succeeds
-      expect(removeUser(unblocked.state, "5", "mod1", true, 1660, "seat").ok).toBe(true);
-    }
+    // Next person joining an empty room becomes Leader automatically
+    room = mustOk(joinQueue(room, u("9", "NewLead"), 4400));
+    expect(room.leaderId).toBe("9");
   });
 
   it("enforces permissions on remove, passLeader, editChannel, closeRoom, and blocks closed mutations", () => {
     let room = makeRoom(1000);
     room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
+    room = mustOk(seatOrMoveUser(room, "2", 1, "1", false, 1150));
 
     expect(editChannel(room, 9, "2", false, 1200).ok).toBe(false);
     expect(removeUser(room, "1", "2", false, 1200).ok).toBe(false);
     expect(passLeader(room, "2", "2", false, 1200).ok).toBe(false);
     expect(closeRoom(room, "2", false, 1200).ok).toBe(false);
+
+    // Stale waitlist removal (scope: "queue") MUST NOT kick newly seated player
+    expect(removeUser(room, "2", "1", false, 1250, "queue").ok).toBe(false);
 
     const chRes = editChannel(room, 12, "999", true, 1300);
     expect(chRes.ok).toBe(true);

@@ -666,23 +666,25 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       expect(patchCalls).toBe(1);
       expect(mock.getPings()).toHaveLength(1);
 
-      // Advance past cooldown -> alarm drains board edit, ping hits 429 and stays queued
+      // Advance past cooldown -> ping runs first, hits 429 and sets cooldown; board edit waits cleanly
       mock.setBlockedUntil(0);
       mock.getPending().forEach((e) => (e.next_retry_at = Date.now() - 1));
       mock.getPings().forEach((p) => (p.next_retry_at = Date.now() - 1));
       return429OnPatch = false;
       await roomDo.alarm();
-      expect(mock.getPending()).toHaveLength(0);
       expect(pingCalls).toBe(1);
       expect(mock.getPings()).toHaveLength(1);
+      expect(mock.getPending()).toHaveLength(1);
 
-      // Cooldown clears -> alarm delivers durable promotion ping
+      // Cooldown clears -> alarm delivers durable offer ping AND sticky-reposts board below it
       mock.setBlockedUntil(0);
+      mock.getPending().forEach((e) => (e.next_retry_at = Date.now() - 1));
       mock.getPings().forEach((p) => (p.next_retry_at = Date.now() - 1));
       return429OnPing = false;
       await roomDo.alarm();
       expect(pingCalls).toBe(2);
       expect(mock.getPings()).toHaveLength(0);
+      expect(mock.getPending()).toHaveLength(0);
     } finally {
       globalThis.fetch = origFetch;
     }

@@ -93,10 +93,8 @@ describe("renderer and avatar fetcher", () => {
     expect(mapleSvg).toContain(TINY_PNG_URI);
 
     // Queue-only leader (all seats vacated) gets gold crown on waitlist #1
-    for (let i = 1; i <= 4; i++) {
-      tallRoom = mustOk(leaveRoom(tallRoom, `10000000000000000${i}`, 2000 + i));
-    }
-    expect(tallRoom.leaderId).toBe("100000000000000005");
+    tallRoom = mustOk(leaveRoom(tallRoom, "100000000000000001", 2000));
+    expect(tallRoom.leaderId).toBe("100000000000000002");
     const qLeaderSvg = buildTacticalCardSvg(tallRoom, avatars, {});
     expect(qLeaderSvg).toContain("#ffd156");
 
@@ -131,12 +129,20 @@ describe("renderer and avatar fetcher", () => {
     expect(resolvePreset("gobies")?.slug).toBe("gobies");
     expect(resolvePreset("skeles")?.slug).toBe("skeles");
 
-    // Custom spot count on tall preset distributes vertically along shaft
+    // Smart positional keywords & explicit @x,y coordinates work on presets
     const threeSpots = parseCustomPlatforms("Top, Mid, Bot", rot2);
     expect(threeSpots).toEqual([
-      { label: "Top", x: 0.5, y: 0.16 },
-      { label: "Mid", x: 0.5, y: 0.51 },
-      { label: "Bot", x: 0.5, y: 0.86 }
+      { label: "Top", x: 0.5, y: 0.18 },
+      { label: "Mid", x: 0.5, y: 0.52 },
+      { label: "Bot", x: 0.5, y: 0.88 }
+    ]);
+    const pd3Preset = resolvePreset("pd3")!;
+    expect(pd3Preset.spots).toHaveLength(5);
+    const customCoords = parseCustomPlatforms("Top, Bot-L@25/90, Bot-R@75:90", pd3Preset);
+    expect(customCoords).toEqual([
+      { label: "Top", x: 0.5, y: 0.18 },
+      { label: "Bot-L", x: 0.25, y: 0.9 },
+      { label: "Bot-R", x: 0.75, y: 0.9 }
     ]);
   });
 

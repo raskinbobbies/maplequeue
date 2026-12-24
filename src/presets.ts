@@ -12,9 +12,10 @@ export const MAP_PRESETS: readonly MapPreset[] = [
     aliases: ["perilous descent 3", "perilous", "pd3"],
     spots: [
       { label: "Top", x: 0.36, y: 0.21 },
-      { label: "Mid-Right", x: 0.82, y: 0.39 },
-      { label: "Lower", x: 0.66, y: 0.74 },
-      { label: "Bot", x: 0.46, y: 0.89 }
+      { label: "Mid-Right", x: 0.8, y: 0.42 },
+      { label: "Lower", x: 0.56, y: 0.68 },
+      { label: "Bot-Left", x: 0.3, y: 0.89 },
+      { label: "Bot-Right", x: 0.72, y: 0.89 }
     ]
   },
   {
@@ -218,49 +219,124 @@ export function autocompletePresets(query: string): Array<{ name: string; value:
   }));
 }
 
+const EXPLICIT_COORD_RE = /^(.*?)@(\d{1,3})\s*[/:]\s*(\d{1,3})$/;
+
+function inferCoordFromLabel(
+  label: string
+): { x?: number; y?: number; hasHint: boolean } {
+  const lower = label.toLowerCase();
+  let y: number | undefined;
+  if (/\b(top|high|upper\s*top|roof)\b/.test(lower)) y = 0.18;
+  else if (/\b(upper|up)\b/.test(lower)) y = 0.36;
+  else if (/\b(mid|middle|center|centre|hs)\b/.test(lower)) y = 0.52;
+  else if (/\b(lower|low)\b/.test(lower)) y = 0.72;
+  else if (/\b(bot|bottom|floor|lane)\b/.test(lower)) y = 0.88;
+
+  let x: number | undefined;
+  if (/\b(left|l)\b|[-/]l$/i.test(lower)) x = 0.28;
+  else if (/\b(right|r)\b|[-/]r$/i.test(lower)) x = 0.72;
+  else if (/\b(center|centre|mid)\b/.test(lower) && y !== undefined && y !== 0.52) x = 0.5;
+
+  return { x, y, hasHint: x !== undefined || y !== undefined };
+}
+
 export function parseCustomPlatforms(raw: string, preset?: MapPreset | null): PresetSpot[] {
   const seen = new Set<string>();
-  const labels: string[] = [];
+  const entries: Array<{ label: string; explicitX?: number; explicitY?: number }> = [];
   for (const part of raw.split(",")) {
-    const clean = sanitizeLabel(part, 24);
+    const trimmed = part.trim();
+    const coordMatch = EXPLICIT_COORD_RE.exec(trimmed);
+    let rawLabel = trimmed;
+    let explicitX: number | undefined;
+    let explicitY: number | undefined;
+    if (coordMatch) {
+      rawLabel = coordMatch[1]!.trim();
+      const px = Number(coordMatch[2]);
+      const py = Number(coordMatch[3]);
+      if (px >= 5 && px <= 95 && py >= 5 && py <= 95) {
+        explicitX = Number((px / 100).toFixed(3));
+        explicitY = Number((py / 100).toFixed(3));
+      }
+    }
+    const clean = sanitizeLabel(rawLabel, 24);
     if (!clean) continue;
     const key = clean.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    labels.push(clean);
-    if (labels.length >= MAX_SPOTS) break;
+    entries.push({ label: clean, explicitX, explicitY });
+    if (entries.length >= MAX_SPOTS) break;
   }
 
-  // When renaming spots on a known preset, preserve its real minimap coordinates
-  if (preset && labels.length > 0) {
-    if (labels.length === preset.spots.length) {
-      return labels.map((label, i) => ({
-        label,
-        x: preset.spots[i]!.x,
-        y: preset.spots[i]!.y
-      }));
-    }
-    if (preset.aspect < 0.85) {
-      return labels.map((label, i) => ({
-        label,
-        x: 0.5,
-        y:
-          labels.length === 1
-            ? 0.5
-            : Number((0.16 + (i / (labels.length - 1)) * 0.7).toFixed(3))
-      }));
-    }
+  if (entries.length === 0) return [];
+
+  const hasExplicitOrHint = entries.some(
+    (e) => e.explicitX !== undefined || inferCoordFromLabel(e.label).hasHint
+  );
+
+  // If user didn't pass explicit @x/y coords and count matches preset, reuse preset coordinates verbatim
+  if (preset && entries.length === preset.spots.length && !entries.some((e) => e.explicitX !== undefined)) {
+    return entries.map((e, i) => ({
+      label: e.label,
+      x: preset.spots[i]!.x,
+      y: preset.spots[i]!.y
+    }));
   }
 
-  const cols = labels.length <= 4 ? labels.length : Math.ceil(labels.length / 2);
-  const rows = labels.length <= 4 ? 1 : 2;
-  return labels.map((label, i) => {
+  // Smart positional placement from keywords (Top/Mid/Bot + Left/Right) or explicit Label@x/y
+  if (preset && hasExplicitOrHint) {
+    const rawSpots = entries.map((e, i) => {
+      const hint = inferCoordFromLabel(e.label);
+      const fallbackY =
+        entries.length === 1 ? 0.5 : Number((0.18 + (i / (entries.length - 1)) * 0.7).toFixed(3));
+      return {
+        label: e.label,
+        x: e.explicitX ?? hint.x ?? 0.5,
+        y: e.explicitY ?? hint.y ?? fallbackY,
+        lockedX: e.explicitX !== undefined || hint.x !== undefined
+      };
+    });
+
+    // Spread multiple unlocked spots that land on the same vertical band (e.g., "Bot 1, Bot 2")
+    const byBand = new Map<number, typeof rawSpots>();
+    for (const s of rawSpots) {
+      const band = Math.round(s.y * 10);
+      const list = byBand.get(band) ?? [];
+      list.push(s);
+      byBand.set(band, list);
+    }
+    for (const group of byBand.values()) {
+      if (group.length > 1) {
+        group.forEach((s, idx) => {
+          if (!s.lockedX) {
+            s.x = Number((0.26 + (idx / (group.length - 1)) * 0.48).toFixed(3));
+          }
+        });
+      }
+    }
+    return rawSpots.map(({ label, x, y }) => ({ label, x, y }));
+  }
+
+  // Tall shaft fallback when spot count differs from preset and no hints were used
+  if (preset && preset.aspect < 0.85) {
+    return entries.map((e, i) => ({
+      label: e.label,
+      x: 0.5,
+      y:
+        entries.length === 1
+          ? 0.5
+          : Number((0.16 + (i / (entries.length - 1)) * 0.7).toFixed(3))
+    }));
+  }
+
+  const cols = entries.length <= 4 ? entries.length : Math.ceil(entries.length / 2);
+  const rows = entries.length <= 4 ? 1 : 2;
+  return entries.map((e, i) => {
     const col = i % cols;
     const row = Math.floor(i / cols);
     return {
-      label,
-      x: Number(((col + 0.5) / cols).toFixed(3)),
-      y: rows === 1 ? 0.56 : row === 0 ? 0.34 : 0.76
+      label: e.label,
+      x: e.explicitX ?? Number(((col + 0.5) / cols).toFixed(3)),
+      y: e.explicitY ?? (rows === 1 ? 0.56 : row === 0 ? 0.34 : 0.76)
     };
   });
 }

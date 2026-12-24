@@ -4,12 +4,13 @@ import {
   buildEditChannelModal,
   buildLauncherOpenModal,
   buildLauncherPayload,
+  buildManageAssignTargetPayload,
   buildManagePanelPayload,
   countComponents,
   countTextChars,
   formatMapleChat
 } from "../src/format.ts";
-import { createRoom, joinQueue, leaveRoom } from "../src/state.ts";
+import { createRoom, joinQueue, leaveRoom, offerSpot, seatOrMoveUser } from "../src/state.ts";
 import { autocompletePresets, MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
 import { DISCORD_IS_COMPONENTS_V2, MAX_QUEUE, type RoomState, type UserRef } from "../src/types.ts";
 
@@ -42,19 +43,14 @@ describe("format and Discord limits", () => {
       now: 1000
     });
 
-    for (let i = 2; i <= 8; i++) {
-      room = mustOk(joinQueue(room, u(`10000000000000000${i}`, `Player${i}`), 1000 + i));
-    }
     for (let i = 0; i < MAX_QUEUE; i++) {
       room = mustOk(
         joinQueue(room, u(`2000000000000000${String(i).padStart(2, "0")}`, `Queuer${i}`), 2000 + i)
       );
     }
-    for (let i = 1; i <= 8; i++) {
-      room = mustOk(leaveRoom(room, `10000000000000000${i}`, 3000 + i));
-    }
+    room = mustOk(leaveRoom(room, "100000000000000001", 3000));
 
-    // Explicitly assert we actually reached worst-case 8 open spots + 25 queued
+    // Explicitly assert we actually reached worst-case 8 open spots + 25 queued (all 8 rows have Offer #1 button!)
     expect(room.spots.every((s) => s.occupant === null)).toBe(true);
     expect(room.queue).toHaveLength(MAX_QUEUE);
 
@@ -64,8 +60,14 @@ describe("format and Discord limits", () => {
     expect(countComponents(payload.components)).toBeLessThanOrEqual(40);
     expect(countTextChars(payload.components)).toBeLessThanOrEqual(4000);
     expect(payload.attachments).toEqual([{ id: 0, filename: "map-r42.png" }]);
-    // Active waitlist entries include live Discord relative timestamps (<t:sec:R>)
     expect(JSON.stringify(payload.components)).toContain("<t:2:R>");
+    expect(JSON.stringify(payload.components)).toContain("↑ Offer #1");
+
+    // Offering a spot renders the 3-min pending offer + ✓ Claim Spot button
+    const offered = mustOk(offerSpot(room, 0, "mod", true, 4000));
+    const offeredPayload = buildBoardPayload(offered);
+    expect(JSON.stringify(offeredPayload.components)).toContain("✓ Claim Spot");
+    expect(countComponents(offeredPayload.components)).toBeLessThanOrEqual(40);
 
     // Keeping an existing attachment also emits the MediaGallery referencing that filename
     const kept = buildBoardPayload(room, {
@@ -93,6 +95,7 @@ describe("format and Discord limits", () => {
       now: 1000
     });
     room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
+    room = mustOk(seatOrMoveUser(room, "2", 1, "1", false, 1150));
 
     const line = formatMapleChat(room);
     expect(line.length).toBeLessThanOrEqual(88);
@@ -119,6 +122,7 @@ describe("format and Discord limits", () => {
     });
     for (let i = 2; i <= 8; i++) {
       room = mustOk(joinQueue(room, u(`s${i}`, `Seated${i}`), 1000 + i));
+      room = mustOk(seatOrMoveUser(room, `s${i}`, i - 1, "s1", false, 1050 + i));
     }
     for (let i = 1; i <= MAX_QUEUE; i++) {
       room = mustOk(joinQueue(room, u(`q${i}`, `Queued${i}`), 2000 + i));
@@ -126,13 +130,21 @@ describe("format and Discord limits", () => {
 
     const panel = buildManagePanelPayload(room);
     expect(panel.allowed_mentions).toEqual({ parse: [] });
-    expect(panel.components.length).toBe(4); // rmseat, rmq, leadsel, buttons
-    const rmSeat = (panel.components[0]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
-    const rmQ = (panel.components[1]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
+    expect(panel.components.length).toBe(5); // assign_user, rmseat, rmq, leadsel, buttons
+    const assignSel = (panel.components[0]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
+    const rmSeat = (panel.components[1]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
+    const rmQ = (panel.components[2]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
+    expect(assignSel.custom_id).toBe("mq:r9:assign_user");
+    expect(assignSel.options).toHaveLength(25);
     expect(rmSeat.custom_id).toBe("mq:r9:rmseat");
     expect(rmSeat.options).toHaveLength(8);
     expect(rmQ.custom_id).toBe("mq:r9:rmq");
     expect(rmQ.options).toHaveLength(25);
+
+    // Step-2 Assign/Swap panel for a seated player offers swapping with the other 7 spots
+    const moveSub = buildManageAssignTargetPayload(room, "s1");
+    expect(moveSub).not.toBeNull();
+    expect(JSON.stringify(moveSub!.components)).toContain("mq:r9:seat_to:s1");
 
     const modal = buildEditChannelModal(room.roomId, room.ch);
     expect(modal.type).toBe(9);

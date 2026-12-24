@@ -379,7 +379,11 @@ export function buildTacticalCardSvg(
     if (aspect < 0.6 && isVerticallyStacked) {
       const bandH = mapH / state.spots.length;
       state.spots.forEach((spot, i) => {
-        const col = spot.occupant ? SPOT_COLORS[i % SPOT_COLORS.length]! : "#23a55a";
+        const col = spot.occupant
+          ? SPOT_COLORS[i % SPOT_COLORS.length]!
+          : spot.pendingOffer
+            ? "#f0b232"
+            : "#23a55a";
         const by = mapY + i * bandH + 2;
         layers.push(
           `<rect x="${mapX + 2}" y="${by.toFixed(1)}" width="${mapW - 4}" height="${Math.max(12, bandH - 4).toFixed(1)}" rx="4" fill="${col}" fill-opacity="0.14" stroke="${col}" stroke-opacity="0.7" stroke-width="1.2"/>`
@@ -387,31 +391,39 @@ export function buildTacticalCardSvg(
       });
     }
 
-    // Spot avatars (when occupied) or numbered open pins directly on the tall minimap
+    // Spot avatars (occupied or pending offer) or numbered open pins directly on the tall minimap
     state.spots.forEach((spot, i) => {
       const col = SPOT_COLORS[i % SPOT_COLORS.length]!;
       const px = mapX + spot.x * mapW;
       const py = mapY + spot.y * mapH;
+      const shownUser = spot.occupant ?? spot.pendingOffer?.user ?? null;
+      const isPending = !spot.occupant && Boolean(spot.pendingOffer);
       const isLead = spot.occupant !== null && spot.occupant.id === state.leaderId;
-      if (spot.occupant) {
+      if (shownUser) {
         const avR = state.spots.length > 5 ? 12 : 16;
+        const ringColor = isPending ? "#f0b232" : col;
         const av = drawCircularAvatar(
           `tav-${i}`,
           px,
           py,
           avR,
-          spot.occupant,
-          avatars.get(spot.occupant.id),
-          col,
+          shownUser,
+          avatars.get(shownUser.id),
+          ringColor,
           isLead
         );
         if (av.defs) defs.push(av.defs);
         layers.push(av.body);
+        if (isPending) {
+          layers.push(
+            `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${(avR + 2).toFixed(1)}" fill="none" stroke="#ffd156" stroke-width="1.8" stroke-dasharray="4 3"/>`
+          );
+        }
         // Compact spot number badge tucked at bottom-right of avatar
         const bx = px + avR - 3;
         const by = py + avR - 3;
         layers.push(
-          `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="7.5" fill="${col}" stroke="#141822" stroke-width="1.6"/>`,
+          `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="7.5" fill="${ringColor}" stroke="#141822" stroke-width="1.6"/>`,
           drawVectorText(String(i + 1), bx, by, 0.56, "#ffffff", 2)
         );
       } else {
@@ -439,11 +451,19 @@ export function buildTacticalCardSvg(
       const rowIdx = Math.floor(i / cols);
       const cx = rightX + colIdx * (cellW + gap);
       const cy = gridStartY + rowIdx * (cellH + gap);
-      const accent = spot.occupant ? SPOT_COLORS[i % SPOT_COLORS.length]! : "#23a55a";
+      const shownUser = spot.occupant ?? spot.pendingOffer?.user ?? null;
+      const isPending = !spot.occupant && Boolean(spot.pendingOffer);
+      const accent = spot.occupant
+        ? SPOT_COLORS[i % SPOT_COLORS.length]!
+        : isPending
+          ? "#f0b232"
+          : "#23a55a";
       const isLead = spot.occupant !== null && spot.occupant.id === state.leaderId;
+      const cardFill = spot.occupant ? "#262b38" : isPending ? "#322918" : "#15302a";
+      const cardStroke = spot.occupant ? "#383f52" : isPending ? "#f0b232" : "#2f7a5c";
 
       layers.push(
-        `<rect x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" width="${cellW.toFixed(1)}" height="${cellH.toFixed(1)}" rx="8" fill="${spot.occupant ? "#262b38" : "#15302a"}" stroke="${spot.occupant ? "#383f52" : "#2f7a5c"}" stroke-width="1.2" ${spot.occupant ? "" : 'stroke-dasharray="4 3"'}/>`,
+        `<rect x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" width="${cellW.toFixed(1)}" height="${cellH.toFixed(1)}" rx="8" fill="${cardFill}" stroke="${cardStroke}" stroke-width="1.2" ${spot.occupant ? "" : 'stroke-dasharray="4 3"'}/>`,
         `<rect x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" width="5" height="${cellH.toFixed(1)}" rx="2.5" fill="${accent}"/>`
       );
 
@@ -454,7 +474,7 @@ export function buildTacticalCardSvg(
         drawVectorText(String(i + 1), cx + 22, midY, 0.7, "#ffffff", 2)
       );
 
-      // Circular Discord avatar
+      // Circular Discord / ClassicRank avatar
       const avR = Math.min(18, cellH * 0.34);
       const avX = cx + 56;
       const av = drawCircularAvatar(
@@ -462,11 +482,11 @@ export function buildTacticalCardSvg(
         avX,
         midY,
         avR,
-        spot.occupant,
-        spot.occupant ? avatars.get(spot.occupant.id) : undefined,
+        shownUser,
+        shownUser ? avatars.get(shownUser.id) : undefined,
         accent,
         isLead,
-        !spot.occupant
+        !shownUser
       );
       if (av.defs) defs.push(av.defs);
       layers.push(av.body);
@@ -477,7 +497,9 @@ export function buildTacticalCardSvg(
       const spotText = toGlyphText(spot.label, maxChars, `SPOT ${i + 1}`);
       const whoText = spot.occupant
         ? toGlyphText(spot.occupant.ign || spot.occupant.name, maxChars, `P${i + 1}`)
-        : "OPEN SPOT";
+        : isPending && shownUser
+          ? toGlyphText(`CLAIM ${shownUser.ign || shownUser.name}`, maxChars, "CLAIMING")
+          : "OPEN SPOT";
       layers.push(
         drawVectorText(spotText, textX, midY - 7, 0.68, "#f2f3f5", 1.85, "left"),
         drawVectorText(
@@ -485,7 +507,7 @@ export function buildTacticalCardSvg(
           textX,
           midY + 8,
           0.62,
-          spot.occupant ? (isLead ? "#ffd156" : "#b5c2ff") : "#57f287",
+          spot.occupant ? (isLead ? "#ffd156" : "#b5c2ff") : isPending ? "#ffd156" : "#57f287",
           1.75,
           "left"
         )
@@ -536,6 +558,9 @@ export function buildTacticalCardSvg(
       const px = mapX + spot.x * mapW;
       const py = mapY + spot.y * mapH;
       const avCy = Math.max(stageY + 26, py - 24);
+      const shownUser = spot.occupant ?? spot.pendingOffer?.user ?? null;
+      const isPending = !spot.occupant && Boolean(spot.pendingOffer);
+      const ringColor = isPending ? "#f0b232" : col;
       const isLead = spot.occupant !== null && spot.occupant.id === state.leaderId;
 
       const av = drawCircularAvatar(
@@ -543,19 +568,24 @@ export function buildTacticalCardSvg(
         px,
         avCy,
         17,
-        spot.occupant,
-        spot.occupant ? avatars.get(spot.occupant.id) : undefined,
-        col,
+        shownUser,
+        shownUser ? avatars.get(shownUser.id) : undefined,
+        ringColor,
         isLead,
-        !spot.occupant
+        !shownUser
       );
       if (av.defs) defs.push(av.defs);
       layers.push(av.body);
+      if (isPending) {
+        layers.push(
+          `<circle cx="${px.toFixed(1)}" cy="${avCy.toFixed(1)}" r="19" fill="none" stroke="#ffd156" stroke-width="1.8" stroke-dasharray="4 3"/>`
+        );
+      }
 
       // Numbered spot pin at foot of avatar
       const badgeY = avCy + 19;
       layers.push(
-        `<circle cx="${px.toFixed(1)}" cy="${badgeY.toFixed(1)}" r="9.5" fill="${spot.occupant ? col : "#17825e"}" stroke="#141822" stroke-width="1.8"/>`,
+        `<circle cx="${px.toFixed(1)}" cy="${badgeY.toFixed(1)}" r="9.5" fill="${shownUser ? ringColor : "#17825e"}" stroke="#141822" stroke-width="1.8"/>`,
         drawVectorText(String(i + 1), px, badgeY, 0.64, "#ffffff", 2)
       );
     });

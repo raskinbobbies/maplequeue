@@ -55,6 +55,8 @@ export interface DiscordClient {
     channelId: string,
     messageId: string
   ): Promise<"exists" | "missing" | "forbidden" | "unknown">;
+  getLatestChannelMessageId(channelId: string): Promise<string | null>;
+  deleteChannelMessage(channelId: string, messageId: string): Promise<void>;
   createPublicThread(
     channelId: string,
     name: string,
@@ -70,7 +72,8 @@ export interface DiscordClient {
     mapName: string,
     ch: number,
     nonce?: string,
-    allowInlineRetry?: boolean
+    allowInlineRetry?: boolean,
+    offerExpiresAt?: number | null
   ): Promise<void>;
   editInteractionOriginal(
     applicationId: string,
@@ -280,6 +283,49 @@ export function createDiscordClient(
       }
     },
 
+    async getLatestChannelMessageId(channelId) {
+      try {
+        const res = await fetchImpl(
+          `${DISCORD_API_BASE}/channels/${channelId}/messages?limit=1`,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bot ${botToken}`,
+              "User-Agent": USER_AGENT
+            },
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+          }
+        );
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return null;
+        }
+        const msgs = (await res.json()) as Array<{ id?: string }>;
+        return typeof msgs?.[0]?.id === "string" ? msgs[0].id : null;
+      } catch {
+        return null;
+      }
+    },
+
+    async deleteChannelMessage(channelId, messageId) {
+      try {
+        const res = await fetchImpl(
+          `${DISCORD_API_BASE}/channels/${channelId}/messages/${messageId}`,
+          {
+            method: "DELETE",
+            headers: {
+              Authorization: `Bot ${botToken}`,
+              "User-Agent": USER_AGENT
+            },
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+          }
+        );
+        await res.body?.cancel().catch(() => {});
+      } catch {
+        // Best-effort cleanup
+      }
+    },
+
     async createPublicThread(channelId, name, autoArchiveDuration = 1440) {
       const thread = await requestJson("POST", `/channels/${channelId}/threads`, {
         name: Array.from(name).slice(0, 100).join(""),
@@ -349,12 +395,25 @@ export function createDiscordClient(
       throw new DiscordApiError(res.status, text, null, parseDiscordCode(text));
     },
 
-    async sendPromotionPing(channelId, userId, spotLabel, mapName, ch, nonce, allowInlineRetry = false) {
+    async sendPromotionPing(
+      channelId,
+      userId,
+      spotLabel,
+      mapName,
+      ch,
+      nonce,
+      allowInlineRetry = false,
+      offerExpiresAt = null
+    ) {
+      const content =
+        offerExpiresAt !== null
+          ? `<@${userId}> your spot is up on **${spotLabel}** at **${mapName} (Ch. ${ch})**! Click **✓ Claim Spot** below (expires <t:${Math.floor(offerExpiresAt / 1000)}:R>), or click **Leave** to pass.`
+          : `<@${userId}> your spot is up! You're on **${spotLabel}** at **${mapName} (Ch. ${ch})**.`;
       await requestJson(
         "POST",
         `/channels/${channelId}/messages`,
         {
-          content: `<@${userId}> your spot is up! You're on **${spotLabel}** at **${mapName} (Ch. ${ch})**.`,
+          content,
           allowed_mentions: { parse: [], users: [userId] },
           ...(nonce ? { nonce, enforce_nonce: true } : {})
         },

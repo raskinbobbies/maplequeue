@@ -162,13 +162,16 @@ export function buildCustomId(
   return id;
 }
 
-const ACTIONS_WITH_INDEX = new Set(["fill", "take"]);
-const ACTIONS_WITH_SLUG = new Set(["open_modal"]);
+const ACTIONS_WITH_INDEX = new Set(["fill", "take", "claim"]);
+const ACTIONS_WITH_SLUG = new Set(["open_modal", "offer_to", "seat_to"]);
 const ACTIONS_NO_ARG = new Set([
   "join",
   "leave",
   "maple",
   "manage",
+  "manage_back",
+  "assign_user",
+  "bump",
   "editch",
   "editch_modal",
   "rmseat",

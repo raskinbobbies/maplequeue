@@ -2,16 +2,19 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserProfile, UserRef, World } from "./types.ts";
 import { OPENING_TIMEOUT_MS, PING_TTL_MS, SYNC_RECOVERY_ALARM_MS } from "./types.ts";
 import {
+  claimSpot,
   closeRoom,
   createRoom,
   editChannel,
+  expirePendingOffers,
   expireRoom,
-  fillOrTakeSpot,
   joinQueue,
   leaveRoom,
+  offerSpot,
   passLeader,
   refreshUserInRoom,
   removeUser,
+  seatOrMoveUser,
   type StateOutcome
 } from "./state.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
@@ -57,12 +60,38 @@ export type RoomCommand =
       actorId: string;
     }
   | {
-      type: "fill" | "take";
+      type: "fill";
+      interactionId: string;
+      roomId: string;
+      sourceMessageId?: string;
+      spotIndex: number;
+      targetUserId?: string;
+      actor: UserRef;
+      isMod: boolean;
+    }
+  | {
+      type: "claim";
       interactionId: string;
       roomId: string;
       sourceMessageId?: string;
       spotIndex: number;
       actor: UserRef;
+      isMod: boolean;
+    }
+  | {
+      type: "seat_move";
+      interactionId: string;
+      roomId: string;
+      spotIndex: number;
+      targetUserId: string;
+      actorId: string;
+      isMod: boolean;
+    }
+  | {
+      type: "bump";
+      interactionId: string;
+      roomId: string;
+      actorId: string;
       isMod: boolean;
     }
   | {
@@ -187,6 +216,7 @@ function normalizeRoomState(raw: RoomState): RoomState {
 export class MapRoomDO extends DurableObject<Env> {
   private syncInFlight = false;
   private syncDirty = false;
+  private stickyBumpRequested = false;
   private syncPromise: Promise<void> | null = null;
   private openingInteractionId: string | null = null;
   private openingPromise: Promise<RoomCommandResponse> | null = null;
@@ -250,6 +280,11 @@ export class MapRoomDO extends DurableObject<Env> {
           job TEXT,
           level INTEGER,
           photo_url TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS channel_meta (
+          channel_id TEXT PRIMARY KEY,
+          launcher_message_id TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         );
       `);
@@ -452,11 +487,12 @@ export class MapRoomDO extends DurableObject<Env> {
   private enqueuePromotionPing(
     id: string,
     state: RoomState,
-    promoted: { user: UserRef; spotIndex: number; spotLabel: string },
+    promoted: { user: UserRef; spotIndex: number; spotLabel: string; offerExpiresAt?: number },
     now: number
   ): void {
     const earliest = Math.max(now, this.getBlockedUntil());
-    const seatedAt = state.spots[promoted.spotIndex]?.seatedAt ?? now;
+    const spot = state.spots[promoted.spotIndex];
+    const markerTs = spot?.pendingOffer?.offeredAt ?? spot?.seatedAt ?? now;
     this.ctx.storage.sql.exec(
       `INSERT OR IGNORE INTO pending_pings
        (id, channel_id, room_id, spot_index, user_id, seated_at, spot_label, map_name, ch, expires_at, next_retry_at, attempts)
@@ -466,11 +502,11 @@ export class MapRoomDO extends DurableObject<Env> {
       state.roomId,
       promoted.spotIndex,
       promoted.user.id,
-      seatedAt,
+      markerTs,
       promoted.spotLabel,
       state.mapName,
       state.ch,
-      now + PING_TTL_MS,
+      promoted.offerExpiresAt ?? now + PING_TTL_MS,
       earliest
     );
   }
@@ -520,6 +556,11 @@ export class MapRoomDO extends DurableObject<Env> {
     const deadlines: number[] = [];
     if (state && state.status === "active") {
       deadlines.push(state.expiresAt);
+      for (const spot of state.spots) {
+        if (spot.pendingOffer) {
+          deadlines.push(spot.pendingOffer.expiresAt);
+        }
+      }
     }
     const nextRetry = this.getEarliestPendingRetry();
     if (nextRetry !== null) {
@@ -552,6 +593,20 @@ export class MapRoomDO extends DurableObject<Env> {
         this.armRecoveryAndSync(now).catch((err) => console.error("Expiry sync failed:", err))
       );
       return closed;
+    }
+
+    if (state.status === "active") {
+      const afterOffers = expirePendingOffers(state, now);
+      if (afterOffers) {
+        this.ctx.storage.transactionSync(() => {
+          this.saveState(afterOffers);
+          this.enqueueBoardEdit(afterOffers, now);
+        });
+        this.ctx.waitUntil(
+          this.armRecoveryAndSync(now).catch((err) => console.error("Offer expiry sync failed:", err))
+        );
+        return afterOffers;
+      }
     }
 
     return state;
@@ -656,6 +711,7 @@ export class MapRoomDO extends DurableObject<Env> {
   private async runSyncLoop(): Promise<void> {
     // Hoisted across drain iterations so each message skips a superseded render at most once before sending
     const skippedOnce = new Set<string>();
+    const stickyRepostRooms = new Set<string>();
     try {
       do {
         while (this.syncDirty) {
@@ -665,9 +721,93 @@ export class MapRoomDO extends DurableObject<Env> {
             break;
           }
 
-          // 1. Drain due board edits
-          const dueEdits = this.getDuePendingEdits(now);
           let hitRateLimit = false;
+
+          // 1. Drain due promotion / soft-claim offer pings FIRST so sticky board repost lands directly below the ping
+          const duePings = this.getDuePendingPings(now);
+          for (const ping of duePings) {
+            if (Date.now() < this.getBlockedUntil()) {
+              hitRateLimit = true;
+              break;
+            }
+            const latest = this.loadState();
+            const spot = latest?.spots[ping.spot_index];
+            const matchesSeated =
+              spot?.occupant?.id === ping.user_id && spot?.seatedAt === ping.seated_at;
+            const matchesOffer =
+              spot?.pendingOffer?.user.id === ping.user_id &&
+              spot?.pendingOffer?.offeredAt === ping.seated_at &&
+              Date.now() < spot.pendingOffer.expiresAt;
+            const stillValid =
+              Date.now() < ping.expires_at &&
+              latest !== null &&
+              latest.roomId === ping.room_id &&
+              latest.status === "active" &&
+              (matchesSeated || matchesOffer);
+
+            if (!stillValid) {
+              this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
+              continue;
+            }
+
+            try {
+              await this.discord.sendPromotionPing(
+                ping.channel_id,
+                ping.user_id,
+                ping.spot_label,
+                latest.mapName,
+                latest.ch,
+                ping.id,
+                false,
+                matchesOffer ? spot!.pendingOffer!.expiresAt : null
+              );
+              this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
+              stickyRepostRooms.add(ping.room_id);
+            } catch (err) {
+              if (
+                err instanceof DiscordApiError &&
+                err.status >= 400 &&
+                err.status < 500 &&
+                err.status !== 429
+              ) {
+                this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
+                continue;
+              }
+              if (err instanceof DiscordApiError && err.status === 429) {
+                const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
+                this.ctx.storage.transactionSync(() => {
+                  this.setBlockedUntil(retryAt);
+                  this.ctx.storage.sql.exec(
+                    "UPDATE pending_pings SET next_retry_at = MAX(next_retry_at, ?) WHERE id = ?",
+                    retryAt,
+                    ping.id
+                  );
+                });
+                hitRateLimit = true;
+                break;
+              }
+              const nextAttempts = ping.attempts + 1;
+              if (nextAttempts >= MAX_SYNC_ATTEMPTS) {
+                this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
+                console.error("Exhausted retries sending promotion ping:", err);
+                continue;
+              }
+              const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
+              this.ctx.storage.sql.exec(
+                "UPDATE pending_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
+                Date.now() + delayMs,
+                nextAttempts,
+                ping.id
+              );
+            }
+          }
+
+          if (hitRateLimit || Date.now() < this.getBlockedUntil()) {
+            break;
+          }
+
+          // 2. Drain due board edits (with sticky-at-bottom repost when pinged, bumped, or scrolled past)
+          const dueEdits = this.getDuePendingEdits(Date.now());
           for (const entry of dueEdits) {
             if (Date.now() < this.getBlockedUntil()) {
               hitRateLimit = true;
@@ -746,25 +886,136 @@ export class MapRoomDO extends DurableObject<Env> {
             const imageRetryAfter = msgMeta?.image_retry_after ?? 0;
             const imageOnCooldown = Date.now() < imageRetryAfter;
 
-            // Render when active visual state advanced (or missing attachment) and image uploads aren't on cooldown
+            const liveBefore = this.loadState();
+            const isCurrentActiveBoard =
+              snapshot.status === "active" &&
+              liveBefore !== null &&
+              liveBefore.status === "active" &&
+              liveBefore.roomId === entry.room_id &&
+              liveBefore.messageId === entry.message_id;
+
+            let shouldStickyRepost = false;
+            if (isCurrentActiveBoard) {
+              if (this.stickyBumpRequested || stickyRepostRooms.has(entry.room_id)) {
+                shouldStickyRepost = true;
+              } else {
+                const latestMsgId = await this.discord.getLatestChannelMessageId(entry.channel_id);
+                if (latestMsgId !== null && latestMsgId !== entry.message_id) {
+                  shouldStickyRepost = true;
+                }
+              }
+            }
+
+            // Render when reposting fresh board, or when visual state advanced (or missing attachment)
             const needsRender =
               snapshot.status === "active" &&
               !imageOnCooldown &&
-              (snapshot.visualRevision > lastRenderedRev || !keepId || !keepFilename);
+              (shouldStickyRepost ||
+                snapshot.visualRevision > lastRenderedRev ||
+                !keepId ||
+                !keepFilename);
 
             let file: FileUpload | undefined;
             if (needsRender) {
               file = await this.tryRenderBoardImage(snapshot);
               const currentPendingRev = this.getPendingEditRevision(entry.message_id);
               if (currentPendingRev === null) {
-                // Pending edit was deleted mid-render (e.g. deleted board detected by /map open)
                 continue;
               }
               if (currentPendingRev !== entry.revision && !skippedOnce.has(entry.message_id)) {
-                // Coalesce at most once per message so steady clicking can never starve board updates
                 skippedOnce.add(entry.message_id);
                 this.syncDirty = true;
                 continue;
+              }
+            }
+
+            if (shouldStickyRepost) {
+              const postNonce = `${entry.room_id}-b${entry.revision}`;
+              const postPayload: DiscordMessagePayload = {
+                ...(file
+                  ? buildBoardPayload(snapshot, { attachmentFilename: file.filename })
+                  : buildBoardPayload(snapshot)),
+                nonce: postNonce,
+                enforce_nonce: true
+              };
+              try {
+                let posted: DiscordMessageResult;
+                let fellBackToTextOnly = false;
+                try {
+                  posted = await this.postBoardWithAmbiguousRetry(entry.channel_id, postPayload, file);
+                } catch (err) {
+                  if (file && isRecoverableImage4xx(err)) {
+                    const textOnly: DiscordMessagePayload = {
+                      ...buildBoardPayload(snapshot),
+                      nonce: postNonce,
+                      enforce_nonce: true
+                    };
+                    posted = await this.postBoardWithAmbiguousRetry(entry.channel_id, textOnly);
+                    fellBackToTextOnly = true;
+                  } else {
+                    throw err;
+                  }
+                }
+
+                const finishedAt = Date.now();
+                const oldMessageId = entry.message_id;
+                const uploadedOk = Boolean(file) && !fellBackToTextOnly && Boolean(posted.attachmentId);
+                const nextAttId = uploadedOk ? posted.attachmentId : null;
+                const nextAttFilename = uploadedOk ? (posted.attachmentFilename ?? file!.filename) : null;
+                const nextRenderedRev = uploadedOk ? snapshot.visualRevision : 0;
+                const nextImageRetryAfter = fellBackToTextOnly
+                  ? finishedAt + IMAGE_RETRY_COOLDOWN_MS
+                  : 0;
+
+                this.ctx.storage.transactionSync(() => {
+                  this.ctx.storage.sql.exec(
+                    "DELETE FROM pending_edits WHERE message_id = ?",
+                    oldMessageId
+                  );
+                  this.saveMessageAttachment(
+                    posted.id,
+                    nextAttId,
+                    nextAttFilename,
+                    nextRenderedRev,
+                    finishedAt,
+                    nextImageRetryAfter
+                  );
+                  const current = this.loadState();
+                  if (current && current.roomId === entry.room_id && current.messageId === oldMessageId) {
+                    current.messageId = posted.id;
+                    current.lastAttachmentId = nextAttId;
+                    current.lastAttachmentFilename = nextAttFilename;
+                    current.lastRenderedVisualRevision = nextRenderedRev;
+                    this.saveState(current);
+                    if (current.revision > entry.revision) {
+                      this.enqueueBoardEdit(current, finishedAt);
+                      this.syncDirty = true;
+                    }
+                  }
+                });
+
+                this.stickyBumpRequested = false;
+                stickyRepostRooms.delete(entry.room_id);
+                skippedOnce.delete(oldMessageId);
+                if (posted.id !== oldMessageId) {
+                  await this.discord.deleteChannelMessage(entry.channel_id, oldMessageId);
+                }
+                continue;
+              } catch (err) {
+                if (err instanceof DiscordApiError && err.status === 429) {
+                  const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
+                  this.ctx.storage.transactionSync(() => {
+                    this.setBlockedUntil(retryAt);
+                    this.ctx.storage.sql.exec(
+                      "UPDATE pending_edits SET next_retry_at = MAX(next_retry_at, ?) WHERE message_id = ?",
+                      retryAt,
+                      entry.message_id
+                    );
+                  });
+                  hitRateLimit = true;
+                  break;
+                }
+                console.warn("Sticky repost failed; falling back to in-place PATCH:", err);
               }
             }
 
@@ -776,7 +1027,6 @@ export class MapRoomDO extends DurableObject<Env> {
               payload = buildBoardPayload(snapshot, { attachmentFilename: file.filename });
               hasImagePayload = true;
             } else if (needsRender) {
-              // Render failed: explicitly clear stale image rather than leaving outdated seats visible
               payload = buildBoardPayload(snapshot, { clearAttachments: true });
               clearedImage = true;
             } else if (
@@ -819,7 +1069,6 @@ export class MapRoomDO extends DurableObject<Env> {
                 if (fellBackToTextOnly) {
                   nextAttId = null;
                   nextAttFilename = null;
-                  // Pause image upload attempts for 10m after a 4xx upload/permission fallback
                   nextImageRetryAfter = finishedAt + IMAGE_RETRY_COOLDOWN_MS;
                 } else if (clearedImage) {
                   nextAttId = null;
@@ -834,7 +1083,6 @@ export class MapRoomDO extends DurableObject<Env> {
                   nextAttFilename = null;
                 }
 
-                // Always persist attachment metadata per message_id (survives close->reopen races!)
                 this.saveMessageAttachment(
                   entry.message_id,
                   nextAttId,
@@ -903,78 +1151,6 @@ export class MapRoomDO extends DurableObject<Env> {
                 nextAttempts,
                 entry.message_id,
                 entry.revision
-              );
-            }
-          }
-
-          if (hitRateLimit || Date.now() < this.getBlockedUntil()) {
-            break;
-          }
-
-          // 2. Drain due promotion pings
-          const duePings = this.getDuePendingPings(Date.now());
-          for (const ping of duePings) {
-            if (Date.now() < this.getBlockedUntil()) break;
-            const latest = this.loadState();
-            const spot = latest?.spots[ping.spot_index];
-            const stillValid =
-              Date.now() < ping.expires_at &&
-              latest !== null &&
-              latest.roomId === ping.room_id &&
-              latest.status === "active" &&
-              spot?.occupant?.id === ping.user_id &&
-              spot?.seatedAt === ping.seated_at;
-
-            if (!stillValid) {
-              this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
-              continue;
-            }
-
-            try {
-              await this.discord.sendPromotionPing(
-                ping.channel_id,
-                ping.user_id,
-                ping.spot_label,
-                latest.mapName,
-                latest.ch,
-                ping.id,
-                false
-              );
-              this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
-            } catch (err) {
-              if (
-                err instanceof DiscordApiError &&
-                err.status >= 400 &&
-                err.status < 500 &&
-                err.status !== 429
-              ) {
-                this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
-                continue;
-              }
-              if (err instanceof DiscordApiError && err.status === 429) {
-                const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-                this.ctx.storage.transactionSync(() => {
-                  this.setBlockedUntil(retryAt);
-                  this.ctx.storage.sql.exec(
-                    "UPDATE pending_pings SET next_retry_at = MAX(next_retry_at, ?) WHERE id = ?",
-                    retryAt,
-                    ping.id
-                  );
-                });
-                break;
-              }
-              const nextAttempts = ping.attempts + 1;
-              if (nextAttempts >= MAX_SYNC_ATTEMPTS) {
-                this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
-                console.error("Exhausted retries sending promotion ping:", err);
-                continue;
-              }
-              const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
-              this.ctx.storage.sql.exec(
-                "UPDATE pending_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
-                Date.now() + delayMs,
-                nextAttempts,
-                ping.id
               );
             }
           }
@@ -1060,6 +1236,34 @@ export class MapRoomDO extends DurableObject<Env> {
       if (userId) {
         this.ctx.storage.sql.exec("DELETE FROM user_profiles WHERE user_id = ?", userId);
       }
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/launcher" && request.method === "GET") {
+      const channelId = url.searchParams.get("channelId") ?? "";
+      if (!channelId) return Response.json({ messageId: null });
+      const rows = this.ctx.storage.sql
+        .exec<{ launcher_message_id: string }>(
+          "SELECT launcher_message_id FROM channel_meta WHERE channel_id = ? LIMIT 1",
+          channelId
+        )
+        .toArray();
+      return Response.json({ messageId: rows[0]?.launcher_message_id ?? null });
+    }
+    if (url.pathname === "/launcher" && request.method === "PUT") {
+      const body = (await request.json()) as { channelId?: string; messageId?: string };
+      if (!body?.channelId || !body.messageId) {
+        return new Response("Invalid launcher meta", { status: 400 });
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO channel_meta (channel_id, launcher_message_id, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(channel_id) DO UPDATE SET
+           launcher_message_id = excluded.launcher_message_id,
+           updated_at = excluded.updated_at`,
+        body.channelId,
+        body.messageId,
+        Date.now()
+      );
       return Response.json({ ok: true });
     }
     return new Response("Not Found", { status: 404 });
@@ -1316,6 +1520,30 @@ export class MapRoomDO extends DurableObject<Env> {
       return res;
     }
 
+    if (cmd.type === "bump") {
+      const canBump = cmd.isMod || (current.leaderId !== null && current.leaderId === cmd.actorId);
+      if (!canBump) {
+        const res: RoomCommandResponse = {
+          ok: false,
+          reply: "Only the Party Leader or a Mod can bump the board."
+        };
+        this.recordSeen(cmd.interactionId, res, now);
+        return res;
+      }
+      const res: RoomCommandResponse = { ok: true, reply: "Moved the live board to the bottom." };
+      this.stickyBumpRequested = true;
+      this.ctx.storage.transactionSync(() => {
+        this.enqueueBoardEdit(current, now);
+        this.recordSeen(cmd.interactionId, res, now);
+      });
+      this.ctx.waitUntil(
+        this.armRecoveryAndSync(now).catch((err) => {
+          console.error("Sticky bump sync failed:", err);
+        })
+      );
+      return res;
+    }
+
     let outcome: StateOutcome;
     switch (cmd.type) {
       case "join":
@@ -1325,10 +1553,20 @@ export class MapRoomDO extends DurableObject<Env> {
         outcome = leaveRoom(current, cmd.actorId, now);
         break;
       case "fill":
-        outcome = fillOrTakeSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now, "fill");
+        outcome = offerSpot(current, cmd.spotIndex, cmd.actor.id, cmd.isMod, now, cmd.targetUserId);
         break;
-      case "take":
-        outcome = fillOrTakeSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now, "take");
+      case "claim":
+        outcome = claimSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now);
+        break;
+      case "seat_move":
+        outcome = seatOrMoveUser(
+          current,
+          cmd.targetUserId,
+          cmd.spotIndex,
+          cmd.actorId,
+          cmd.isMod,
+          now
+        );
         break;
       case "remove":
         outcome = removeUser(current, cmd.targetUserId, cmd.actorId, cmd.isMod, now, cmd.scope);
@@ -1372,14 +1610,7 @@ export class MapRoomDO extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     const now = Date.now();
-    const current = this.loadState();
-    if (current && current.status === "active" && now >= current.expiresAt) {
-      const closed = expireRoom(current, now);
-      this.ctx.storage.transactionSync(() => {
-        this.saveState(closed);
-        this.enqueueBoardEdit(closed, now);
-      });
-    }
+    this.reconcileExpiry(now);
     await this.triggerSync();
   }
 }

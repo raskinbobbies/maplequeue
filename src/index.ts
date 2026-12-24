@@ -25,6 +25,7 @@ import {
   buildLauncherOpenModal,
   buildLauncherPayload,
   buildLinkIgnModal,
+  buildManageAssignTargetPayload,
   buildManagePanelPayload,
   formatMapleChat
 } from "./format.ts";
@@ -140,6 +141,57 @@ async function deleteUserProfile(env: Env, guildId: string, userId: string): Pro
     { method: "DELETE" }
   );
   if (!res.ok) throw new Error(`Profile delete failed: ${res.status}`);
+}
+
+async function fetchLauncherMessageId(
+  env: Env,
+  guildId: string,
+  channelId: string
+): Promise<string | null> {
+  try {
+    const stub = getProfileStub(env, guildId);
+    const res = await stub.fetch(
+      `https://room.internal/launcher?channelId=${encodeURIComponent(channelId)}`
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { messageId?: string | null };
+    return data.messageId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveLauncherMessageId(
+  env: Env,
+  guildId: string,
+  channelId: string,
+  messageId: string
+): Promise<void> {
+  try {
+    const stub = getProfileStub(env, guildId);
+    await stub.fetch("https://room.internal/launcher", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channelId, messageId })
+    });
+  } catch {
+    // Best-effort sticky launcher tracking
+  }
+}
+
+async function repostStickyLauncher(
+  env: Env,
+  guildId: string,
+  channelId: string,
+  discord: ReturnType<typeof createDiscordClient>
+): Promise<string> {
+  const prevId = await fetchLauncherMessageId(env, guildId, channelId);
+  const posted = await discord.createChannelMessage(channelId, buildLauncherPayload());
+  await saveLauncherMessageId(env, guildId, channelId, posted.id);
+  if (prevId && prevId !== posted.id) {
+    await discord.deleteChannelMessage(channelId, prevId);
+  }
+  return posted.id;
 }
 
 async function enrichActorWithProfile(
@@ -339,10 +391,12 @@ async function handleSlashCommand(
     }
 
     const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+    const guildId = interaction.guild_id;
+    const channelId = interaction.channel_id;
     const postPanel = async (): Promise<string> => {
       try {
-        await discord.createChannelMessage(interaction.channel_id!, buildLauncherPayload());
-        return "Posted the **MapleQueue Party Launcher** in this channel. Members can now pick a map to spawn a queue thread.";
+        await repostStickyLauncher(env, guildId, channelId, discord);
+        return "Posted the **MapleQueue Party Launcher** at the bottom of this channel. It will stay sticky at the bottom whenever threads are opened.";
       } catch (err) {
         if (err instanceof DiscordApiError && err.status === 403) {
           return "Missing Discord permissions to post the Party Launcher in this channel.";
@@ -497,13 +551,13 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
     return ephemeralReply(`MapleStory Chat (${line.length}/88 chars):\n\`\`\`\n${line}\n\`\`\``);
   }
 
-  if (parsed.action === "manage") {
+  if (parsed.action === "manage" || parsed.action === "manage_back") {
     const state = await fetchRoomState(stub);
     if (
       !state ||
       state.status !== "active" ||
       state.roomId !== parsed.roomId ||
-      (sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+      (parsed.action === "manage" && sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
     ) {
       return ephemeralReply("That map queue is no longer active.");
     }
@@ -511,9 +565,67 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
       return ephemeralReply("Only the current Leader or a Mod can open Manage.");
     }
     return Response.json({
-      type: 4,
+      type: parsed.action === "manage_back" ? 7 : 4,
       data: buildManagePanelPayload(state)
     });
+  }
+
+  if (parsed.action === "assign_user") {
+    const state = await fetchRoomState(stub);
+    if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, actor.id, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can move or assign players.");
+    }
+    const targetUserId = interaction.data?.values?.[0];
+    if (!targetUserId) return ephemeralReply("No player selected.");
+    const subPanel = buildManageAssignTargetPayload(state, targetUserId);
+    if (!subPanel) return ephemeralReply("That player is no longer in this room.");
+    return Response.json({
+      type: 7, // UPDATE_MESSAGE on the ephemeral Manage panel
+      data: subPanel
+    });
+  }
+
+  if (parsed.action === "offer_to" || parsed.action === "seat_to") {
+    const spotRaw = interaction.data?.values?.[0];
+    const spotIndex = spotRaw !== undefined && /^\d+$/.test(spotRaw) ? Number(spotRaw) : NaN;
+    if (!Number.isInteger(spotIndex) || !parsed.arg) {
+      return ephemeralReply("Invalid spot selection.");
+    }
+    const res =
+      parsed.action === "offer_to"
+        ? await sendRoomCommand(stub, {
+            type: "fill",
+            interactionId: interaction.id,
+            roomId: parsed.roomId,
+            spotIndex,
+            targetUserId: parsed.arg,
+            actor,
+            isMod
+          })
+        : await sendRoomCommand(stub, {
+            type: "seat_move",
+            interactionId: interaction.id,
+            roomId: parsed.roomId,
+            spotIndex,
+            targetUserId: parsed.arg,
+            actorId: actor.id,
+            isMod
+          });
+    return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "bump") {
+    const res = await sendRoomCommand(stub, {
+      type: "bump",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      actorId: actor.id,
+      isMod
+    });
+    return ephemeralReply(res.reply);
   }
 
   if (parsed.action === "editch") {
@@ -551,7 +663,7 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
     return ephemeralReply(res.reply);
   }
 
-  if (parsed.action === "fill" || parsed.action === "take") {
+  if (parsed.action === "fill" || parsed.action === "claim") {
     const spotIndex = Number(parsed.arg);
     const enriched = await enrichActorWithProfile(actor, env, interaction.guild_id);
     const res = await sendRoomCommand(stub, {
@@ -564,6 +676,10 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
       isMod
     });
     return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "take") {
+    return ephemeralReply("Click **+ Join Queue** — the Party Leader assigns players into spots.");
   }
 
   if (parsed.action === "rmseat" || parsed.action === "rmq") {
@@ -766,6 +882,10 @@ async function handleModalSubmit(
       }
 
       await discord.addThreadMember(threadId, actor.id);
+      // Keep the Party Launcher sticky at the bottom of the queue channel below the new thread notice
+      if (hasBotPostPermission(interaction.app_permissions, interaction.channel?.type)) {
+        await repostStickyLauncher(env, guildId, parentChannelId, discord).catch(() => {});
+      }
       return `Opened **${mapName} (Ch. ${ch} · ${world})** in <#${threadId}>`;
     };
 
