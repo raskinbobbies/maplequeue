@@ -3,6 +3,7 @@ import type {
   DiscordOption,
   Env,
   RoomState,
+  UserProfile,
   UserRef,
   World
 } from "./types.ts";
@@ -23,11 +24,13 @@ import {
   buildEditChannelModal,
   buildLauncherOpenModal,
   buildLauncherPayload,
+  buildLinkIgnModal,
   buildManagePanelPayload,
   formatMapleChat
 } from "./format.ts";
 import { canManageRoom } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
+import { lookupClassicRankCharacter } from "./classicrank.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export { MapRoomDO } from "./room-do.ts";
@@ -97,6 +100,129 @@ function getRoomStub(env: Env, guildId: string, channelId: string): DurableObjec
   return env.MAP_ROOMS.get(id);
 }
 
+function getProfileStub(env: Env, guildId: string): DurableObjectStub {
+  const id = env.MAP_ROOMS.idFromName(`${guildId}:profiles`);
+  return env.MAP_ROOMS.get(id);
+}
+
+async function fetchUserProfile(
+  env: Env,
+  guildId: string,
+  userId: string
+): Promise<UserProfile | null> {
+  try {
+    const stub = getProfileStub(env, guildId);
+    const res = await stub.fetch(
+      `https://room.internal/profile?userId=${encodeURIComponent(userId)}`
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { profile?: UserProfile | null };
+    return data.profile ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveUserProfile(env: Env, guildId: string, profile: UserProfile): Promise<void> {
+  const stub = getProfileStub(env, guildId);
+  const res = await stub.fetch("https://room.internal/profile", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(profile)
+  });
+  if (!res.ok) throw new Error(`Profile save failed: ${res.status}`);
+}
+
+async function deleteUserProfile(env: Env, guildId: string, userId: string): Promise<void> {
+  const stub = getProfileStub(env, guildId);
+  const res = await stub.fetch(
+    `https://room.internal/profile?userId=${encodeURIComponent(userId)}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) throw new Error(`Profile delete failed: ${res.status}`);
+}
+
+async function enrichActorWithProfile(
+  actor: UserRef,
+  env: Env,
+  guildId: string
+): Promise<UserRef> {
+  const profile = await fetchUserProfile(env, guildId, actor.id);
+  if (!profile) return actor;
+  return {
+    ...actor,
+    ign: profile.ign,
+    maplePhotoUrl: profile.photoUrl
+  };
+}
+
+async function handleIgnUpdate(
+  env: Env,
+  guildId: string,
+  channelId: string,
+  interactionId: string,
+  baseActor: UserRef,
+  rawIgn: string,
+  world: World
+): Promise<string> {
+  const trimmed = rawIgn.trim();
+  const roomStub = getRoomStub(env, guildId, channelId);
+
+  if (!trimmed) {
+    await deleteUserProfile(env, guildId, baseActor.id);
+    await sendRoomCommand(roomStub, {
+      type: "refresh_user",
+      interactionId: `${interactionId}:refresh`,
+      actor: baseActor
+    }).catch(() => {});
+    return "Unlinked your MapleStory IGN. Boards will now show your Discord avatar.";
+  }
+
+  const lookup = await lookupClassicRankCharacter(trimmed, world);
+  if (!lookup.ok) {
+    switch (lookup.reason) {
+      case "invalid_ign":
+        return "IGN must be 2–13 letters or numbers (no spaces or symbols).";
+      case "not_found":
+        return `Could not find **${sanitizeLabel(trimmed, 16)}** on **${world}** in ClassicRank. Check spelling/world and try again.`;
+      case "no_photo":
+        return `Found **${sanitizeLabel(trimmed, 16)}** on **${world}**, but ClassicRank doesn't have a character portrait for them yet.`;
+      case "rate_limited":
+        return "ClassicRank is temporarily rate-limiting lookups. Please try again in a minute.";
+      default:
+        return "Could not reach ClassicRank right now. Please try again shortly.";
+    }
+  }
+
+  const c = lookup.character;
+  await saveUserProfile(env, guildId, {
+    userId: baseActor.id,
+    ign: c.ign,
+    world: c.world,
+    job: c.job,
+    level: c.level,
+    photoUrl: c.photoUrl,
+    updatedAt: Date.now()
+  });
+
+  const enriched: UserRef = {
+    ...baseActor,
+    ign: c.ign,
+    maplePhotoUrl: c.photoUrl
+  };
+  await sendRoomCommand(roomStub, {
+    type: "refresh_user",
+    interactionId: `${interactionId}:refresh`,
+    actor: enriched
+  }).catch(() => {});
+
+  const metaParts: string[] = [];
+  if (c.level !== null) metaParts.push(`Lv.${c.level}`);
+  if (c.job) metaParts.push(c.job);
+  const meta = metaParts.length > 0 ? ` (${metaParts.join(" ")})` : "";
+  return `Linked **${c.ign}**${meta} · ${c.world}! Your MapleStory character avatar will now show on map boards.`;
+}
+
 async function fetchRoomState(stub: DurableObjectStub): Promise<RoomState | null> {
   const res = await stub.fetch("https://room.internal/state");
   if (!res.ok) throw new Error(`Room state fetch failed: ${res.status}`);
@@ -152,6 +278,47 @@ async function handleSlashCommand(
       isMod
     });
     return ephemeralReply(res.reply);
+  }
+
+  if (sub.name === "ign") {
+    const rawName = String(getOptionValue(sub.options, "name") ?? "").trim();
+    const rawWorld = String(getOptionValue(sub.options, "world") ?? "Windia");
+    const world = parseWorldInput(rawWorld) ?? "Windia";
+    const guildId = interaction.guild_id;
+    const channelId = interaction.channel_id;
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+
+    if (ctx && appId && interaction.token) {
+      const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+      ctx.waitUntil(
+        (async () => {
+          let replyText = "Something went wrong while linking your IGN. Please try again.";
+          try {
+            replyText = await handleIgnUpdate(
+              env,
+              guildId,
+              channelId,
+              interaction.id,
+              actor,
+              rawName,
+              world
+            );
+          } catch (err) {
+            console.error("Deferred /map ign failed:", err);
+          }
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred /map ign reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(
+      await handleIgnUpdate(env, guildId, channelId, interaction.id, actor, rawName, world)
+    );
   }
 
   if (sub.name === "panel") {
@@ -233,19 +400,20 @@ async function handleSlashCommand(
 
     const mapName = preset ? preset.name : sanitizeLabel(rawMap, 56) || "Custom Map";
     const shortName = preset ? preset.shortName : sanitizeLabel(rawMap, 14) || "Map";
-    const openCmd: RoomCommand = {
-      type: "open",
+    const guildId = interaction.guild_id;
+    const channelId = interaction.channel_id;
+    const openBase = {
+      type: "open" as const,
       interactionId: interaction.id,
       roomId: interaction.id,
-      guildId: interaction.guild_id,
-      channelId: interaction.channel_id,
+      guildId,
+      channelId,
       mapSlug: preset ? preset.slug : "custom",
       mapName,
       shortName,
       ch: rawCh,
       world,
       spots,
-      creator: actor,
       canAttachFiles
     };
 
@@ -257,7 +425,8 @@ async function handleSlashCommand(
         (async () => {
           let replyText = "Something went wrong while opening the map board. Please try again.";
           try {
-            const res = await sendRoomCommand(stub, openCmd);
+            const creator = await enrichActorWithProfile(actor, env, guildId);
+            const res = await sendRoomCommand(stub, { ...openBase, creator });
             replyText = res.reply;
           } catch (err) {
             console.error("Deferred /map open failed:", err);
@@ -272,7 +441,8 @@ async function handleSlashCommand(
       return deferredEphemeralReply();
     }
 
-    const res = await sendRoomCommand(stub, openCmd);
+    const creator = await enrichActorWithProfile(actor, env, guildId);
+    const res = await sendRoomCommand(stub, { ...openBase, creator });
     return ephemeralReply(res.reply);
   }
 
@@ -299,10 +469,13 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
     if (parsed.action === "custom") {
       return Response.json(buildLauncherOpenModal(null));
     }
+    if (parsed.action === "ign") {
+      return Response.json(buildLinkIgnModal());
+    }
     return ephemeralReply("Unknown action.");
   }
 
-  if (parsed.action === "pick" || parsed.action === "custom") {
+  if (parsed.action === "pick" || parsed.action === "custom" || parsed.action === "ign") {
     return ephemeralReply("Invalid button payload.");
   }
 
@@ -356,12 +529,13 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
   }
 
   if (parsed.action === "join") {
+    const enriched = await enrichActorWithProfile(actor, env, interaction.guild_id);
     const res = await sendRoomCommand(stub, {
       type: "join",
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
-      actor
+      actor: enriched
     });
     return ephemeralReply(res.reply);
   }
@@ -379,13 +553,14 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
 
   if (parsed.action === "fill" || parsed.action === "take") {
     const spotIndex = Number(parsed.arg);
+    const enriched = await enrichActorWithProfile(actor, env, interaction.guild_id);
     const res = await sendRoomCommand(stub, {
       type: parsed.action,
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
       spotIndex,
-      actor,
+      actor: enriched,
       isMod
     });
     return ephemeralReply(res.reply);
@@ -457,6 +632,49 @@ async function handleModalSubmit(
     return ephemeralReply("Unknown modal submission.");
   }
 
+  if (parsed.roomId === "launcher" && parsed.action === "ign_modal") {
+    const rawIgn = extractModalField(interaction, "ign").trim();
+    const world = parseWorldInput(extractModalField(interaction, "world"));
+    if (!world) {
+      return ephemeralReply("World must be **Windia** or **Zenith**.");
+    }
+    const guildId = interaction.guild_id;
+    const channelId = interaction.channel_id;
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+
+    if (ctx && appId && interaction.token) {
+      const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+      ctx.waitUntil(
+        (async () => {
+          let replyText = "Something went wrong while linking your IGN. Please try again.";
+          try {
+            replyText = await handleIgnUpdate(
+              env,
+              guildId,
+              channelId,
+              interaction.id,
+              actor,
+              rawIgn,
+              world
+            );
+          } catch (err) {
+            console.error("Deferred IGN modal failed:", err);
+          }
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred IGN modal reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(
+      await handleIgnUpdate(env, guildId, channelId, interaction.id, actor, rawIgn, world)
+    );
+  }
+
   if (parsed.roomId === "launcher" && parsed.action === "open_modal") {
     if (isThreadChannel(interaction.channel?.type)) {
       return ephemeralReply("Use the Party Launcher from the main queue channel, not inside a thread.");
@@ -518,6 +736,7 @@ async function handleModalSubmit(
       }
 
       const threadStub = getRoomStub(env, guildId, threadId);
+      const creator = await enrichActorWithProfile(actor, env, guildId);
       const openCmd: RoomCommand = {
         type: "open",
         interactionId: interaction.id,
@@ -530,7 +749,7 @@ async function handleModalSubmit(
         ch,
         world,
         spots,
-        creator: actor,
+        creator,
         canAttachFiles
       };
 

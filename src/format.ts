@@ -87,7 +87,7 @@ export function formatMapleChat(state: RoomState): string {
     if (!spot.occupant) {
       openFields.push(`${label}:OPEN`);
     } else {
-      const name = toAscii(spot.occupant.name).slice(0, 10) || "P";
+      const name = toAscii(spot.occupant.ign || spot.occupant.name).slice(0, 12) || "P";
       const lead = spot.occupant.id === state.leaderId ? "(L)" : "";
       filledFields.push(`${label}:${name}${lead}`);
     }
@@ -99,7 +99,7 @@ export function formatMapleChat(state: RoomState): string {
     if (lead) filledFields.unshift(lead);
   }
   const allSpots = [...openFields, ...filledFields];
-  const queueNames = state.queue.map((q) => toAscii(q.user.name).slice(0, 10) || "P");
+  const queueNames = state.queue.map((q) => toAscii(q.user.ign || q.user.name).slice(0, 12) || "P");
 
   const queuePrefix = " | Q:";
   const totalBudget = 88 - head.length - queuePrefix.length;
@@ -261,6 +261,12 @@ export function buildBoardPayload(
           style: 2,
           label: "Manage",
           custom_id: buildCustomId(state.roomId, "manage")
+        },
+        {
+          type: 2,
+          style: 2,
+          label: "Set IGN",
+          custom_id: buildCustomId("launcher", "ign")
         }
       ]
     });
@@ -469,6 +475,12 @@ export function buildLauncherPayload(): DiscordMessagePayload {
                 style: 2, // Secondary
                 label: "+ Custom Map",
                 custom_id: buildCustomId("launcher", "custom")
+              },
+              {
+                type: 2, // Button
+                style: 1, // Primary
+                label: "Link Maple IGN",
+                custom_id: buildCustomId("launcher", "ign")
               }
             ]
           }
@@ -610,6 +622,55 @@ export function buildLauncherOpenModal(preset: MapPreset | null): {
               min_length: 1,
               max_length: 150,
               required: true
+            }
+          ]
+        }
+      ]
+    }
+  };
+}
+
+export function buildLinkIgnModal(): {
+  type: number;
+  data: {
+    custom_id: string;
+    title: string;
+    components: DiscordComponent[];
+  };
+} {
+  return {
+    type: 9, // MODAL
+    data: {
+      custom_id: buildCustomId("launcher", "ign_modal"),
+      title: "Link MapleStory Classic IGN",
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "ign",
+              style: 1,
+              label: "Exact In-Game Name (blank to unlink)",
+              placeholder: "e.g. Asianeu",
+              max_length: 13,
+              required: false
+            }
+          ]
+        },
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "world",
+              style: 1,
+              label: "World (Windia or Zenith)",
+              value: "Windia",
+              placeholder: "Windia or Zenith",
+              min_length: 1,
+              max_length: 12,
+              required: false
             }
           ]
         }

@@ -363,9 +363,24 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
 
     const doNames: string[] = [];
     const sentCmds: Array<{ type: string; [k: string]: unknown }> = [];
+    const savedProfiles = new Map<string, unknown>();
     let openResult = { ok: true, reply: "Opened!" };
     const fakeStub = {
-      fetch: vi.fn(async (_url: string, init?: RequestInit) => {
+      fetch: vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes("/profile")) {
+          const parsedUrl = new URL(url);
+          if (init?.method === "PUT") {
+            const prof = JSON.parse(String(init.body)) as { userId: string };
+            savedProfiles.set(prof.userId, prof);
+            return Response.json({ ok: true });
+          }
+          if (init?.method === "DELETE") {
+            savedProfiles.delete(parsedUrl.searchParams.get("userId") ?? "");
+            return Response.json({ ok: true });
+          }
+          const uid = parsedUrl.searchParams.get("userId") ?? "";
+          return Response.json({ profile: savedProfiles.get(uid) ?? null });
+        }
         const body = JSON.parse(String(init?.body));
         sentCmds.push(body);
         return Response.json(openResult);
@@ -404,6 +419,23 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       }
       if (method === "PATCH" && url.endsWith("/channels/thread-99")) {
         return Response.json({ id: "thread-99", archived: true });
+      }
+      if (url.includes("classicrank.com/api/v1/characters/Asianeu")) {
+        return Response.json({
+          data: {
+            world: "windia",
+            name: "Asianeu",
+            level: 94,
+            job: "Hunter",
+            photo: "https://classicrank.com/api/avatar/windia/Asianeu?v=1"
+          }
+        });
+      }
+      if (url.includes("classicrank.com/api/avatar/windia/Asianeu")) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "https://classicrank.com/photos/10171.png?v=1" }
+        });
       }
       return Response.json({ id: "msg-launcher" });
     }) as unknown as typeof fetch;
@@ -559,7 +591,7 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       expect(submitRes.type).toBe(5);
       await Promise.all(bgTasks.splice(0));
 
-      expect(doNames).toEqual(["g1:thread-99"]);
+      expect(doNames).toEqual(["g1:thread-99", "g1:profiles"]);
       expect(sentCmds[0]).toMatchObject({
         type: "open",
         channelId: "thread-99",
@@ -613,6 +645,68 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
             c.method === "PATCH" &&
             c.url.endsWith("/channels/thread-99") &&
             c.body?.includes('"archived":true')
+        )
+      ).toBe(true);
+
+      // Clicking Link Maple IGN returns modal immediately
+      const ignBtn = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-ign-btn",
+            type: 3,
+            token: "t8",
+            guild_id: "g1",
+            channel_id: "c-queue",
+            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+            data: { custom_id: "mq:launcher:ign" }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { custom_id: string } };
+      expect(ignBtn.type).toBe(9);
+      expect(ignBtn.data.custom_id).toBe("mq:launcher:ign_modal");
+
+      // Submitting IGN modal looks up ClassicRank, saves profile, and refreshes active room
+      sentCmds.length = 0;
+      discordCalls.length = 0;
+      const ignSub = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-ign-sub",
+            type: 5,
+            token: "t9",
+            guild_id: "g1",
+            channel_id: "thread-99",
+            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+            data: {
+              custom_id: "mq:launcher:ign_modal",
+              components: [
+                { type: 1, components: [{ type: 4, custom_id: "ign", value: "Asianeu" }] },
+                { type: 1, components: [{ type: 4, custom_id: "world", value: "Windia" }] }
+              ]
+            }
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { type: number; data: { flags: number } };
+      expect(ignSub.type).toBe(5);
+      await Promise.all(bgTasks.splice(0));
+      expect(savedProfiles.get("u2")).toMatchObject({
+        ign: "Asianeu",
+        photoUrl: "https://classicrank.com/photos/10171.png?v=1"
+      });
+      expect(sentCmds[0]).toMatchObject({
+        type: "refresh_user",
+        actor: {
+          id: "u2",
+          ign: "Asianeu",
+          maplePhotoUrl: "https://classicrank.com/photos/10171.png?v=1"
+        }
+      });
+      expect(
+        discordCalls.some(
+          (c) => c.url.includes("/webhooks/app1/t9/") && c.body?.includes("Linked **Asianeu**")
         )
       ).toBe(true);
     } finally {

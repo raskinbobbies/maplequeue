@@ -8,6 +8,7 @@ Runs serverless on **Cloudflare Workers + SQLite Durable Objects** using Discord
 
 - `/map open <map> <ch> [world] [platforms]` — Opens a live queue board in the current channel or thread (autocomplete for Classic World presets like `Perilous Descent III`, `Rotting Shaft II`, `Himes`, `FoG`, `GS2`, `Coolies`, `Gobies`, `Skeles`, or custom comma-separated spots).
 - `/map panel` — Posts a permanent clickable **Party Launcher** card in a dedicated queue channel; picking a map spawns a public thread with its own live queue board so multiple parties can run concurrently.
+- `/map ign [name] [world]` (or click **Link Maple IGN** / **Set IGN**) — Links your exact MapleStory Classic World IGN via [ClassicRank](https://classicrank.com) so your in-game character portrait renders directly on the minimap, spot cards, and waitlist rail (automatically falls back to your Discord avatar if unlinked).
 - `/map close` — Ends the active map queue in the channel.
 - **1-click Join / Leave / Fill #1 / Take Spot** — FIFO waitlist (up to 25), automatic promotion `@mention` ping, and auto-passing leadership to the longest-seated member when the Leader leaves.
 - **Maple Chat** — Ephemeral `<= 88`-character ASCII summary ready to paste in-game.

@@ -1,6 +1,7 @@
 import type { PresetSpot, RoomState, UserRef, World } from "./types.ts";
 import { MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, ROOM_TTL_MS } from "./types.ts";
 import { sanitizeLabel, validateAvatarHash } from "./discord-security.ts";
+import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
 export interface MutationResult {
   ok: true;
@@ -33,10 +34,16 @@ export interface CreateRoomInput {
 }
 
 function normalizeUser(user: UserRef): UserRef {
+  const ign = user.ign ? sanitizeLabel(user.ign, 16) || null : null;
+  const maplePhotoUrl = isAllowedClassicRankPhotoUrl(user.maplePhotoUrl)
+    ? user.maplePhotoUrl
+    : null;
   return {
     id: user.id,
     name: sanitizeLabel(user.name, 32) || "Player",
-    avatar: validateAvatarHash(user.avatar)
+    avatar: validateAvatarHash(user.avatar),
+    ...(ign ? { ign } : {}),
+    ...(maplePhotoUrl ? { maplePhotoUrl } : {})
   };
 }
 
@@ -65,7 +72,7 @@ function bumpRevision(state: RoomState, now: number, visualChanged: boolean): Ro
 function visibleQueueSignature(state: RoomState): string {
   const top = state.queue
     .slice(0, MAX_VISUAL_QUEUE)
-    .map((q) => `${q.user.id}:${q.user.avatar ?? ""}`)
+    .map((q) => `${q.user.id}:${q.user.avatar ?? ""}:${q.user.maplePhotoUrl ?? ""}:${q.user.ign ?? ""}`)
     .join(",");
   const hasOverflow = state.queue.length > MAX_VISUAL_QUEUE ? "1" : "0";
   return `${top}|${hasOverflow}`;
@@ -466,4 +473,56 @@ export function expireRoom(state: RoomState, now: number): RoomState {
   next.revision += 1;
   next.updatedAt = now;
   return next;
+}
+
+export function refreshUserInRoom(
+  state: RoomState,
+  rawActor: UserRef,
+  now: number
+): MutationResult | null {
+  if (state.status !== "active") return null;
+  const actor = normalizeUser(rawActor);
+  const next = cloneState(state);
+  let changed = false;
+  let visualChanged = false;
+
+  for (const spot of next.spots) {
+    if (spot.occupant && spot.occupant.id === actor.id) {
+      if (
+        spot.occupant.name !== actor.name ||
+        spot.occupant.avatar !== actor.avatar ||
+        (spot.occupant.ign ?? null) !== (actor.ign ?? null) ||
+        (spot.occupant.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null)
+      ) {
+        spot.occupant = actor;
+        changed = true;
+        visualChanged = true;
+      }
+    }
+  }
+
+  for (let i = 0; i < next.queue.length; i++) {
+    const entry = next.queue[i]!;
+    if (entry.user.id === actor.id) {
+      if (
+        entry.user.name !== actor.name ||
+        entry.user.avatar !== actor.avatar ||
+        (entry.user.ign ?? null) !== (actor.ign ?? null) ||
+        (entry.user.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null)
+      ) {
+        entry.user = actor;
+        changed = true;
+        if (i < MAX_VISUAL_QUEUE) visualChanged = true;
+      }
+    }
+  }
+
+  if (!changed) return null;
+  bumpRevision(next, now, visualChanged);
+  return {
+    ok: true,
+    state: next,
+    visualChanged,
+    reply: "Updated your avatar on this board."
+  };
 }

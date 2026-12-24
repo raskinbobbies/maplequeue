@@ -176,7 +176,9 @@ const ACTIONS_NO_ARG = new Set([
   "leadsel",
   "close",
   "pick",
-  "custom"
+  "custom",
+  "ign",
+  "ign_modal"
 ]);
 
 export function parseCustomId(raw?: string): ParsedCustomId | null {

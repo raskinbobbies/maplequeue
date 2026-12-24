@@ -171,10 +171,11 @@ function drawCircularAvatar(
     const x = (cx - r).toFixed(1);
     const y = (cy - r).toFixed(1);
     const d = (r * 2).toFixed(1);
+    const pixelAttr = user.maplePhotoUrl ? ' image-rendering="pixelated"' : "";
     return {
       defs: `<clipPath id="${clipId}"><circle cx="${cxStr}" cy="${cyStr}" r="${rStr}"/></clipPath>`,
       body: `<circle cx="${cxStr}" cy="${cyStr}" r="${(r + 1.5).toFixed(1)}" fill="${ring}"/>
-        <image href="${avatarUri}" x="${x}" y="${y}" width="${d}" height="${d}" clip-path="url(#${clipId})" preserveAspectRatio="xMidYMid slice"/>
+        <image href="${avatarUri}" x="${x}" y="${y}" width="${d}" height="${d}"${pixelAttr} clip-path="url(#${clipId})" preserveAspectRatio="xMidYMid slice"/>
         <circle cx="${cxStr}" cy="${cyStr}" r="${rStr}" fill="none" stroke="${ring}" stroke-width="2"/>
         ${crown}`
     };
@@ -386,18 +387,33 @@ export function buildTacticalCardSvg(
       });
     }
 
-    // Numbered spot markers on the tall minimap
+    // Spot avatars (when occupied) or numbered open pins directly on the tall minimap
     state.spots.forEach((spot, i) => {
       const col = SPOT_COLORS[i % SPOT_COLORS.length]!;
       const px = mapX + spot.x * mapW;
       const py = mapY + spot.y * mapH;
       const isLead = spot.occupant !== null && spot.occupant.id === state.leaderId;
       if (spot.occupant) {
-        layers.push(
-          `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="11" fill="${col}" stroke="${isLead ? "#ffd156" : "#ffffff"}" stroke-width="2"/>`,
-          drawVectorText(String(i + 1), px, py, 0.72, "#ffffff", 2)
+        const avR = state.spots.length > 5 ? 12 : 16;
+        const av = drawCircularAvatar(
+          `tav-${i}`,
+          px,
+          py,
+          avR,
+          spot.occupant,
+          avatars.get(spot.occupant.id),
+          col,
+          isLead
         );
-        if (isLead) layers.push(drawCrown(px, py - 14, 0.72));
+        if (av.defs) defs.push(av.defs);
+        layers.push(av.body);
+        // Compact spot number badge tucked at bottom-right of avatar
+        const bx = px + avR - 3;
+        const by = py + avR - 3;
+        layers.push(
+          `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="7.5" fill="${col}" stroke="#141822" stroke-width="1.6"/>`,
+          drawVectorText(String(i + 1), bx, by, 0.56, "#ffffff", 2)
+        );
       } else {
         layers.push(
           `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="11" fill="#17825e" stroke="#87ecc1" stroke-width="1.8" stroke-dasharray="3 2"/>`,
@@ -455,12 +471,12 @@ export function buildTacticalCardSvg(
       if (av.defs) defs.push(av.defs);
       layers.push(av.body);
 
-      // Crisp vector spot label + player name (no font binary needed!)
+      // Crisp vector spot label + player name (prefers linked IGN over Discord nick)
       const textX = avX + avR + 12;
       const maxChars = cols === 2 ? 9 : 18;
       const spotText = toGlyphText(spot.label, maxChars, `SPOT ${i + 1}`);
       const whoText = spot.occupant
-        ? toGlyphText(spot.occupant.name, maxChars, `P${i + 1}`)
+        ? toGlyphText(spot.occupant.ign || spot.occupant.name, maxChars, `P${i + 1}`)
         : "OPEN SPOT";
       layers.push(
         drawVectorText(spotText, textX, midY - 7, 0.68, "#f2f3f5", 1.85, "left"),

@@ -1,6 +1,7 @@
 import type { RoomState, UserRef } from "./types.ts";
 import { MAX_VISUAL_QUEUE } from "./types.ts";
 import { validateAvatarHash } from "./discord-security.ts";
+import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
 const USER_ID_RE = /^\d{15,22}$/;
 const AVATAR_TIMEOUT_MS = 1500;
@@ -141,14 +142,12 @@ function setCached(key: string, dataUri: string | null, now: number): void {
   }
 }
 
-async function fetchSingleAvatar(
-  user: UserRef,
+async function fetchImageDataUri(
+  url: string,
+  cacheKey: string,
   fetchImpl: typeof fetch,
   now: number
 ): Promise<string | null> {
-  const url = buildAvatarUrl(user);
-  if (!url) return null;
-  const cacheKey = `${user.id}:${user.avatar}`;
   const cached = getCached(cacheKey, now);
   if (cached.hit) return cached.dataUri;
 
@@ -182,6 +181,28 @@ async function fetchSingleAvatar(
     setCached(cacheKey, null, now);
     return null;
   }
+}
+
+async function fetchSingleAvatar(
+  user: UserRef,
+  fetchImpl: typeof fetch,
+  now: number
+): Promise<string | null> {
+  // Prefer linked MapleStory Classic World character portrait from ClassicRank
+  if (isAllowedClassicRankPhotoUrl(user.maplePhotoUrl)) {
+    const mapleUri = await fetchImageDataUri(
+      user.maplePhotoUrl,
+      `maple:${user.maplePhotoUrl}`,
+      fetchImpl,
+      now
+    );
+    if (mapleUri) return mapleUri;
+  }
+
+  // Fallback to Discord avatar
+  const discordUrl = buildAvatarUrl(user);
+  if (!discordUrl) return null;
+  return fetchImageDataUri(discordUrl, `${user.id}:${user.avatar}`, fetchImpl, now);
 }
 
 export async function fetchRoomAvatars(

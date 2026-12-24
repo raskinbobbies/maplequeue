@@ -4,6 +4,18 @@ export interface UserRef {
   id: string;
   name: string;
   avatar: string | null;
+  ign?: string | null;
+  maplePhotoUrl?: string | null;
+}
+
+export interface UserProfile {
+  userId: string;
+  ign: string;
+  world: World;
+  job: string | null;
+  level: number | null;
+  photoUrl: string;
+  updatedAt: number;
 }
 
 export interface Spot {

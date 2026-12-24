@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
+import type { Env, PresetSpot, RoomState, UserProfile, UserRef, World } from "./types.ts";
 import { OPENING_TIMEOUT_MS, PING_TTL_MS, SYNC_RECOVERY_ALARM_MS } from "./types.ts";
 import {
   closeRoom,
@@ -10,9 +10,11 @@ import {
   joinQueue,
   leaveRoom,
   passLeader,
+  refreshUserInRoom,
   removeUser,
   type StateOutcome
 } from "./state.ts";
+import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 import { buildBoardPayload, type DiscordMessagePayload } from "./format.ts";
 import {
   createDiscordClient,
@@ -94,6 +96,11 @@ export type RoomCommand =
       roomId?: string;
       actorId: string;
       isMod: boolean;
+    }
+  | {
+      type: "refresh_user";
+      interactionId: string;
+      actor: UserRef;
     };
 
 export interface RoomCommandResponse {
@@ -235,6 +242,15 @@ export class MapRoomDO extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS sync_meta (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           blocked_until INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_profiles (
+          user_id TEXT PRIMARY KEY,
+          ign TEXT NOT NULL,
+          world TEXT NOT NULL,
+          job TEXT,
+          level INTEGER,
+          photo_url TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
         );
       `);
 
@@ -982,6 +998,70 @@ export class MapRoomDO extends DurableObject<Env> {
       const result = await this.executeCommand(cmd);
       return Response.json(result);
     }
+    if (url.pathname === "/profile" && request.method === "GET") {
+      const userId = url.searchParams.get("userId") ?? "";
+      if (!userId) return Response.json({ profile: null });
+      const rows = this.ctx.storage.sql
+        .exec<{
+          user_id: string;
+          ign: string;
+          world: string;
+          job: string | null;
+          level: number | null;
+          photo_url: string;
+          updated_at: number;
+        }>(
+          "SELECT user_id, ign, world, job, level, photo_url, updated_at FROM user_profiles WHERE user_id = ? LIMIT 1",
+          userId
+        )
+        .toArray();
+      const r = rows[0];
+      const profile: UserProfile | null =
+        r && isAllowedClassicRankPhotoUrl(r.photo_url)
+          ? {
+              userId: r.user_id,
+              ign: r.ign,
+              world: r.world === "Zenith" ? "Zenith" : "Windia",
+              job: r.job,
+              level: r.level,
+              photoUrl: r.photo_url,
+              updatedAt: r.updated_at
+            }
+          : null;
+      return Response.json({ profile });
+    }
+    if (url.pathname === "/profile" && request.method === "PUT") {
+      const body = (await request.json()) as UserProfile;
+      if (!body?.userId || !body.ign || !isAllowedClassicRankPhotoUrl(body.photoUrl)) {
+        return new Response("Invalid profile", { status: 400 });
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO user_profiles (user_id, ign, world, job, level, photo_url, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           ign = excluded.ign,
+           world = excluded.world,
+           job = excluded.job,
+           level = excluded.level,
+           photo_url = excluded.photo_url,
+           updated_at = excluded.updated_at`,
+        body.userId,
+        body.ign,
+        body.world === "Zenith" ? "Zenith" : "Windia",
+        body.job ?? null,
+        body.level ?? null,
+        body.photoUrl,
+        body.updatedAt || Date.now()
+      );
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/profile" && request.method === "DELETE") {
+      const userId = url.searchParams.get("userId") ?? "";
+      if (userId) {
+        this.ctx.storage.sql.exec("DELETE FROM user_profiles WHERE user_id = ?", userId);
+      }
+      return Response.json({ ok: true });
+    }
     return new Response("Not Found", { status: 404 });
   }
 
@@ -1183,6 +1263,28 @@ export class MapRoomDO extends DurableObject<Env> {
 
     if (cmd.type === "open") {
       return this.handleOpen(cmd);
+    }
+
+    if (cmd.type === "refresh_user") {
+      const current = this.reconcileExpiry(now);
+      if (!current || current.status !== "active") {
+        return { ok: true, reply: "No active board to refresh." };
+      }
+      const outcome = refreshUserInRoom(current, cmd.actor, now);
+      if (!outcome) {
+        return { ok: true, reply: "No changes needed." };
+      }
+      const res: RoomCommandResponse = { ok: true, reply: outcome.reply };
+      this.ctx.storage.transactionSync(() => {
+        this.saveState(outcome.state);
+        this.enqueueBoardEdit(outcome.state, now);
+      });
+      this.ctx.waitUntil(
+        this.armRecoveryAndSync(now).catch((err) => {
+          console.error("Post-refresh sync failed:", err);
+        })
+      );
+      return res;
     }
 
     const current = this.reconcileExpiry(now);

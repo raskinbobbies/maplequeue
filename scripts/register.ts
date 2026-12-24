@@ -63,6 +63,29 @@ const commands = [
         type: 1, // SUB_COMMAND
         name: "panel",
         description: "Post a permanent clickable Party Launcher card in this queue channel"
+      },
+      {
+        type: 1, // SUB_COMMAND
+        name: "ign",
+        description: "Link your MapleStory Classic IGN to display your character avatar (leave blank to unlink)",
+        options: [
+          {
+            type: 3, // STRING
+            name: "name",
+            description: "Exact in-game name on ClassicRank (leave blank to unlink)",
+            required: false
+          },
+          {
+            type: 3, // STRING
+            name: "world",
+            description: "Classic World server (defaults to Windia)",
+            required: false,
+            choices: [
+              { name: "Windia", value: "Windia" },
+              { name: "Zenith", value: "Zenith" }
+            ]
+          }
+        ]
       }
     ]
   }

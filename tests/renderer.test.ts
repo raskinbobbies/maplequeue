@@ -65,6 +65,33 @@ describe("renderer and avatar fetcher", () => {
     });
     expect(readPngSize(tallPng)).toEqual({ width: 640, height: 360 });
 
+    // Tall minimap renders circular player avatar directly on the map with pixelated ClassicRank portrait
+    const mapleRoom = createRoom({
+      roomId: "r-maple",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: rot2.slug,
+      mapName: rot2.name,
+      shortName: rot2.shortName,
+      ch: 15,
+      world: "Windia",
+      spots: rot2.spots,
+      creator: {
+        id: "100000000000000001",
+        name: "DiscordNick",
+        avatar: null,
+        ign: "Asianeu",
+        maplePhotoUrl: "https://classicrank.com/photos/10171.png"
+      },
+      now: 1000
+    });
+    const mapleSvg = buildTacticalCardSvg(mapleRoom, avatars, {
+      rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
+    });
+    expect(mapleSvg).toContain('id="tav-0"');
+    expect(mapleSvg).toContain('image-rendering="pixelated"');
+    expect(mapleSvg).toContain(TINY_PNG_URI);
+
     // Queue-only leader (all seats vacated) gets gold crown on waitlist #1
     for (let i = 1; i <= 4; i++) {
       tallRoom = mustOk(leaveRoom(tallRoom, `10000000000000000${i}`, 2000 + i));
@@ -205,5 +232,47 @@ describe("renderer and avatar fetcher", () => {
       now: 1000
     });
     expect((await fetchRoomAvatars(truncRoom, truncFetch, 1000)).size).toBe(0);
+
+    // Prefers linked ClassicRank photo PNG and falls back to Discord avatar on error
+    clearAvatarCache();
+    let failClassic = false;
+    const classicFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://classicrank.com/photos/10171.png")) {
+        if (failClassic) return new Response("err", { status: 503 });
+        return new Response(TINY_PNG, { status: 200, headers: { "Content-Type": "image/png" } });
+      }
+      if (url.startsWith("https://cdn.discordapp.com/avatars/")) {
+        return new Response(TINY_JPEG, { status: 200, headers: { "Content-Type": "image/jpeg" } });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const classicRoom = createRoom({
+      roomId: "r-cr",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: gt3.slug,
+      mapName: gt3.name,
+      shortName: gt3.shortName,
+      ch: 3,
+      world: "Windia",
+      spots: gt3.spots,
+      creator: {
+        id: "100000000000000001",
+        name: "Jin",
+        avatar: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ign: "Asianeu",
+        maplePhotoUrl: "https://classicrank.com/photos/10171.png"
+      },
+      now: 1000
+    });
+    const preferMaple = await fetchRoomAvatars(classicRoom, classicFetch, 1000);
+    expect(preferMaple.get("100000000000000001")).toMatch(/^data:image\/png;base64,/);
+
+    clearAvatarCache();
+    failClassic = true;
+    const fallbackDiscord = await fetchRoomAvatars(classicRoom, classicFetch, 2000);
+    expect(fallbackDiscord.get("100000000000000001")).toMatch(/^data:image\/jpeg;base64,/);
   });
 });
