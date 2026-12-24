@@ -351,4 +351,257 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
     await raceClient.editInteractionOriginal("app1", "tok1", "Opened!");
     expect(origAttempts).toBe(2);
   });
+
+  it("handles /map panel, clickable launcher modals, and thread-per-map creation", async () => {
+    const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+      "sign",
+      "verify"
+    ])) as CryptoKeyPair;
+    const pubHex = bytesToHex(
+      new Uint8Array((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer)
+    );
+
+    const doNames: string[] = [];
+    const sentCmds: Array<{ type: string; [k: string]: unknown }> = [];
+    let openResult = { ok: true, reply: "Opened!" };
+    const fakeStub = {
+      fetch: vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        sentCmds.push(body);
+        return Response.json(openResult);
+      })
+    };
+
+    const env = {
+      DISCORD_PUBLIC_KEY: pubHex,
+      DISCORD_BOT_TOKEN: "test-token",
+      DISCORD_APPLICATION_ID: "app1",
+      MAP_ROOMS: {
+        idFromName: vi.fn((name: string) => {
+          doNames.push(name);
+          return `id:${name}`;
+        }),
+        get: vi.fn(() => fakeStub)
+      }
+    } as unknown as Env;
+
+    const bgTasks: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: vi.fn((p: Promise<unknown>) => bgTasks.push(p))
+    } as unknown as ExecutionContext;
+
+    const discordCalls: Array<{ method: string; url: string; body?: string }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      discordCalls.push({ method, url, body: init?.body ? String(init.body) : undefined });
+      if (method === "POST" && url.endsWith("/channels/c-queue/threads")) {
+        return Response.json({ id: "thread-99" });
+      }
+      if (method === "PUT" && url.includes("/thread-members/")) {
+        return new Response(null, { status: 204 });
+      }
+      if (method === "PATCH" && url.endsWith("/channels/thread-99")) {
+        return Response.json({ id: "thread-99", archived: true });
+      }
+      return Response.json({ id: "msg-launcher" });
+    }) as unknown as typeof fetch;
+
+    const fullPerms = String(
+      (1n << 10n) | (1n << 11n) | (1n << 15n) | (1n << 35n) | (1n << 38n)
+    );
+    const modPerms = String(1n << 4n); // MANAGE_CHANNELS
+
+    try {
+      // Non-mod rejected on /map panel
+      const nonMod = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-p1",
+            type: 2,
+            token: "t1",
+            guild_id: "g1",
+            channel_id: "c-queue",
+            channel: { id: "c-queue", type: 0 },
+            app_permissions: fullPerms,
+            member: { user: { id: "u1", username: "Player" }, permissions: "0" },
+            data: { name: "map", options: [{ name: "panel", type: 1 }] }
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { data: { content: string } };
+      expect(nonMod.data.content).toContain("Only a server Mod");
+
+      // Thread channel rejected on /map panel
+      const inThread = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-p2",
+            type: 2,
+            token: "t2",
+            guild_id: "g1",
+            channel_id: "th1",
+            channel: { id: "th1", type: 11 },
+            app_permissions: fullPerms,
+            member: { user: { id: "u1", username: "Mod" }, permissions: modPerms },
+            data: { name: "map", options: [{ name: "panel", type: 1 }] }
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { data: { content: string } };
+      expect(inThread.data.content).toContain("not inside a thread");
+
+      // Mod posting /map panel defers and posts Components V2 launcher
+      const panelRes = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-p3",
+            type: 2,
+            token: "t3",
+            guild_id: "g1",
+            channel_id: "c-queue",
+            channel: { id: "c-queue", type: 0 },
+            app_permissions: fullPerms,
+            member: { user: { id: "u1", username: "Mod" }, permissions: modPerms },
+            data: { name: "map", options: [{ name: "panel", type: 1 }] }
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { type: number; data: { flags: number } };
+      expect(panelRes.type).toBe(5);
+      await Promise.all(bgTasks.splice(0));
+      expect(
+        discordCalls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.url.endsWith("/channels/c-queue/messages") &&
+            c.body?.includes("mq:launcher:pick")
+        )
+      ).toBe(true);
+
+      // Selecting preset from dropdown opens modal immediately
+      const pickRes = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-pick",
+            type: 3,
+            token: "t4",
+            guild_id: "g1",
+            channel_id: "c-queue",
+            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+            data: { custom_id: "mq:launcher:pick", values: ["rotting2"] }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { custom_id: string } };
+      expect(pickRes.type).toBe(9);
+      expect(pickRes.data.custom_id).toBe("mq:launcher:open_modal:rotting2");
+
+      // Clicking + Custom Map opens custom modal immediately
+      const customRes = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-custom",
+            type: 3,
+            token: "t5",
+            guild_id: "g1",
+            channel_id: "c-queue",
+            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+            data: { custom_id: "mq:launcher:custom" }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { custom_id: string } };
+      expect(customRes.type).toBe(9);
+      expect(customRes.data.custom_id).toBe("mq:launcher:open_modal:custom");
+
+      // Submitting preset modal spawns thread, opens board in thread DO, adds member, edits reply
+      discordCalls.length = 0;
+      sentCmds.length = 0;
+      doNames.length = 0;
+      const submitRes = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-sub1",
+            type: 5,
+            token: "t6",
+            guild_id: "g1",
+            channel_id: "c-queue",
+            channel: { id: "c-queue", type: 0 },
+            app_permissions: fullPerms,
+            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+            data: {
+              custom_id: "mq:launcher:open_modal:rotting2",
+              components: [
+                { type: 1, components: [{ type: 4, custom_id: "ch", value: "7" }] },
+                { type: 1, components: [{ type: 4, custom_id: "world", value: "z" }] },
+                { type: 1, components: [{ type: 4, custom_id: "platforms", value: "" }] }
+              ]
+            }
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { type: number; data: { flags: number } };
+      expect(submitRes.type).toBe(5);
+      await Promise.all(bgTasks.splice(0));
+
+      expect(doNames).toEqual(["g1:thread-99"]);
+      expect(sentCmds[0]).toMatchObject({
+        type: "open",
+        channelId: "thread-99",
+        mapSlug: "rotting2",
+        ch: 7,
+        world: "Zenith"
+      });
+      expect(
+        discordCalls.some((c) => c.method === "PUT" && c.url.endsWith("/channels/thread-99/thread-members/u2"))
+      ).toBe(true);
+      expect(
+        discordCalls.some((c) => c.url.includes("/webhooks/app1/t6/") && c.body?.includes("<#thread-99>"))
+      ).toBe(true);
+
+      // Failed DO open cleans up by archiving the empty thread
+      discordCalls.length = 0;
+      openResult = { ok: false, reply: "Could not post board." };
+      await worker.fetch(
+        await signedRequest(kp, {
+          id: "i-sub2",
+          type: 5,
+          token: "t7",
+          guild_id: "g1",
+          channel_id: "c-queue",
+          channel: { id: "c-queue", type: 0 },
+          app_permissions: fullPerms,
+          member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+          data: {
+            custom_id: "mq:launcher:open_modal:custom",
+            components: [
+              { type: 1, components: [{ type: 4, custom_id: "map", value: "My Secret Map" }] },
+              { type: 1, components: [{ type: 4, custom_id: "ch", value: "12" }] },
+              { type: 1, components: [{ type: 4, custom_id: "world", value: "Windia" }] },
+              { type: 1, components: [{ type: 4, custom_id: "platforms", value: "Top, Bot" }] }
+            ]
+          }
+        }),
+        env,
+        ctx
+      );
+      await Promise.all(bgTasks.splice(0));
+      expect(
+        discordCalls.some(
+          (c) =>
+            c.method === "PATCH" &&
+            c.url.endsWith("/channels/thread-99") &&
+            c.body?.includes('"archived":true')
+        )
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

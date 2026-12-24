@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildCustomId,
   hasBotAttachPermission,
+  hasBotCreateThreadPermission,
   hasBotPostPermission,
   hasModPermission,
   parseCustomId,
@@ -66,6 +67,11 @@ describe("discord-security", () => {
     expect(hasBotPostPermission(String(threadPerms), 11)).toBe(true);
     expect(hasBotPostPermission(String(threadPerms), 12)).toBe(true);
     expect(hasBotPostPermission(String(threadPerms), 0)).toBe(false);
+
+    // Launcher thread creation requires VIEW_CHANNEL + CREATE_PUBLIC_THREADS + SEND_MESSAGES_IN_THREADS
+    expect(hasBotCreateThreadPermission(String(threadPerms))).toBe(false);
+    expect(hasBotCreateThreadPermission(String(threadPerms | (1n << 35n)))).toBe(true);
+    expect(hasBotCreateThreadPermission(String(1n << 3n))).toBe(true); // Administrator
   });
 
   it("blocks masked links, obfuscated URLs, @@everyone bypasses, BiDi controls, emoji split, and loose custom_ids", () => {
@@ -86,6 +92,17 @@ describe("discord-security", () => {
     const cid = buildCustomId("1234567890", "fill", 2);
     expect(cid).toBe("mq:1234567890:fill:2");
     expect(parseCustomId(cid)).toEqual({ roomId: "1234567890", action: "fill", arg: "2" });
+
+    // Launcher custom_ids
+    expect(parseCustomId("mq:launcher:pick")).toEqual({ roomId: "launcher", action: "pick" });
+    expect(parseCustomId("mq:launcher:custom")).toEqual({ roomId: "launcher", action: "custom" });
+    expect(parseCustomId("mq:launcher:open_modal:rotting2")).toEqual({
+      roomId: "launcher",
+      action: "open_modal",
+      arg: "rotting2"
+    });
+    expect(parseCustomId("mq:launcher:open_modal:")).toBeNull();
+    expect(parseCustomId("mq:launcher:pick:extra")).toBeNull();
 
     // Strict action/arg checks: empty fill arg or extra args rejected
     expect(parseCustomId("mq:1234567890:fill:")).toBeNull();

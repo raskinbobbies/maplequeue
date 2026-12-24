@@ -10,6 +10,7 @@ import { DISCORD_EPHEMERAL } from "./types.ts";
 import { autocompletePresets, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import {
   hasBotAttachPermission,
+  hasBotCreateThreadPermission,
   hasBotPostPermission,
   hasModPermission,
   isThreadChannel,
@@ -20,11 +21,13 @@ import {
 } from "./discord-security.ts";
 import {
   buildEditChannelModal,
+  buildLauncherOpenModal,
+  buildLauncherPayload,
   buildManagePanelPayload,
   formatMapleChat
 } from "./format.ts";
 import { canManageRoom } from "./state.ts";
-import { createDiscordClient } from "./discord-api.ts";
+import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export { MapRoomDO } from "./room-do.ts";
@@ -151,6 +154,55 @@ async function handleSlashCommand(
     return ephemeralReply(res.reply);
   }
 
+  if (sub.name === "panel") {
+    if (!isMod) {
+      return ephemeralReply("Only a server Mod (Manage Channels / Manage Messages) can post a Party Launcher.");
+    }
+    const channelType = interaction.channel?.type;
+    if (isThreadChannel(channelType)) {
+      return ephemeralReply("Run `/map panel` in a regular queue text channel, not inside a thread.");
+    }
+    if (!hasBotPostPermission(interaction.app_permissions, channelType)) {
+      return ephemeralReply("I need **View Channel** and **Send Messages** permissions in this channel.");
+    }
+    if (!hasBotCreateThreadPermission(interaction.app_permissions)) {
+      return ephemeralReply(
+        "I need **View Channel**, **Create Public Threads**, and **Send Messages in Threads** permissions in this channel."
+      );
+    }
+
+    const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+    const postPanel = async (): Promise<string> => {
+      try {
+        await discord.createChannelMessage(interaction.channel_id!, buildLauncherPayload());
+        return "Posted the **MapleQueue Party Launcher** in this channel. Members can now pick a map to spawn a queue thread.";
+      } catch (err) {
+        if (err instanceof DiscordApiError && err.status === 403) {
+          return "Missing Discord permissions to post the Party Launcher in this channel.";
+        }
+        console.error("Failed to post launcher panel:", err);
+        return "Failed to post the Party Launcher. Please try again.";
+      }
+    };
+
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+    if (ctx && appId && interaction.token) {
+      ctx.waitUntil(
+        (async () => {
+          const replyText = await postPanel();
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred /map panel reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(await postPanel());
+  }
+
   if (sub.name === "open") {
     const channelType = interaction.channel?.type;
     if (!hasBotPostPermission(interaction.app_permissions, channelType)) {
@@ -238,6 +290,23 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
 
   const parsed = parseCustomId(interaction.data?.custom_id);
   if (!parsed) return ephemeralReply("Invalid button payload.");
+
+  if (parsed.roomId === "launcher") {
+    if (parsed.action === "pick") {
+      const slug = interaction.data?.values?.[0] ?? "";
+      const preset = resolvePreset(slug);
+      if (!preset) return ephemeralReply("Unknown map preset.");
+      return Response.json(buildLauncherOpenModal(preset));
+    }
+    if (parsed.action === "custom") {
+      return Response.json(buildLauncherOpenModal(null));
+    }
+    return ephemeralReply("Unknown action.");
+  }
+
+  if (parsed.action === "pick" || parsed.action === "custom") {
+    return ephemeralReply("Invalid button payload.");
+  }
 
   const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
   const isMod = hasModPermission(interaction.member?.permissions);
@@ -367,7 +436,18 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
   return ephemeralReply("Unknown action.");
 }
 
-async function handleModalSubmit(interaction: DiscordInteraction, env: Env): Promise<Response> {
+function parseWorldInput(raw: string): World | null {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || normalized === "windia" || normalized === "w") return "Windia";
+  if (normalized === "zenith" || normalized === "z") return "Zenith";
+  return null;
+}
+
+async function handleModalSubmit(
+  interaction: DiscordInteraction,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
   if (!interaction.guild_id || !interaction.channel_id) {
     return ephemeralReply("This action only works inside a server channel.");
   }
@@ -375,7 +455,123 @@ async function handleModalSubmit(interaction: DiscordInteraction, env: Env): Pro
   if (!actor) return ephemeralReply("Could not resolve your Discord user.");
 
   const parsed = parseCustomId(interaction.data?.custom_id);
-  if (!parsed || parsed.action !== "editch_modal") {
+  if (!parsed) {
+    return ephemeralReply("Unknown modal submission.");
+  }
+
+  if (parsed.roomId === "launcher" && parsed.action === "open_modal") {
+    if (isThreadChannel(interaction.channel?.type)) {
+      return ephemeralReply("Use the Party Launcher from the main queue channel, not inside a thread.");
+    }
+    if (!hasBotCreateThreadPermission(interaction.app_permissions)) {
+      return ephemeralReply(
+        "I need **View Channel**, **Create Public Threads**, and **Send Messages in Threads** permissions in this channel."
+      );
+    }
+
+    const rawCh = extractModalField(interaction, "ch").trim();
+    const ch = /^\d{1,2}$/.test(rawCh) ? Number(rawCh) : NaN;
+    if (!Number.isInteger(ch) || ch < 1 || ch > 99) {
+      return ephemeralReply("Channel number must be a whole number between 1 and 99.");
+    }
+
+    const world = parseWorldInput(extractModalField(interaction, "world"));
+    if (!world) {
+      return ephemeralReply("World must be **Windia** or **Zenith**.");
+    }
+
+    const rawPlatforms = extractModalField(interaction, "platforms").trim();
+    const isCustomModal = parsed.arg === "custom";
+    const rawMapName = isCustomModal ? extractModalField(interaction, "map").trim() : (parsed.arg ?? "");
+    const preset = resolvePreset(rawMapName);
+    const customSpots = rawPlatforms ? parseCustomPlatforms(rawPlatforms) : [];
+    const usingCustomSpots = customSpots.length > 0;
+    const spots = usingCustomSpots ? customSpots : preset?.spots ?? [];
+
+    if (spots.length === 0) {
+      return ephemeralReply(
+        "Provide 1–8 comma-separated platform spots (e.g. `Top, Mid, Bot`) or pick a map preset."
+      );
+    }
+
+    const mapName = preset && !isCustomModal
+      ? preset.name
+      : sanitizeLabel(rawMapName, 56) || preset?.name || "Custom Map";
+    const shortName = preset && !isCustomModal
+      ? preset.shortName
+      : sanitizeLabel(rawMapName, 14) || preset?.shortName || "Map";
+    const mapSlug = preset && !usingCustomSpots ? preset.slug : "custom";
+    const canAttachFiles = hasBotAttachPermission(interaction.app_permissions);
+    const guildId = interaction.guild_id;
+    const parentChannelId = interaction.channel_id;
+    const threadName = `${mapName} — Ch.${ch} (${world})`;
+
+    const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+    const launchThread = async (): Promise<string> => {
+      let threadId: string;
+      try {
+        const created = await discord.createPublicThread(parentChannelId, threadName, 1440);
+        threadId = created.id;
+      } catch (err) {
+        if (err instanceof DiscordApiError && err.status === 403) {
+          return "Missing Discord permissions to create a thread here (**Create Public Threads** and **Send Messages in Threads**).";
+        }
+        console.error("Failed to create queue thread:", err);
+        return "Failed to create a queue thread. Please try again.";
+      }
+
+      const threadStub = getRoomStub(env, guildId, threadId);
+      const openCmd: RoomCommand = {
+        type: "open",
+        interactionId: interaction.id,
+        roomId: interaction.id,
+        guildId,
+        channelId: threadId,
+        mapSlug,
+        mapName,
+        shortName,
+        ch,
+        world,
+        spots,
+        creator: actor,
+        canAttachFiles
+      };
+
+      try {
+        const res = await sendRoomCommand(threadStub, openCmd);
+        if (!res.ok) {
+          await discord.archiveThread(threadId);
+          return res.reply;
+        }
+      } catch (err) {
+        await discord.archiveThread(threadId);
+        console.error("Failed to open board in queue thread:", err);
+        return "Created a thread, but failed to post the queue board. Please try again.";
+      }
+
+      await discord.addThreadMember(threadId, actor.id);
+      return `Opened **${mapName} (Ch. ${ch} · ${world})** in <#${threadId}>`;
+    };
+
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+    if (ctx && appId && interaction.token) {
+      ctx.waitUntil(
+        (async () => {
+          const replyText = await launchThread();
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred launcher modal reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(await launchThread());
+  }
+
+  if (parsed.action !== "editch_modal" || parsed.roomId === "launcher") {
     return ephemeralReply("Unknown modal submission.");
   }
 
@@ -436,7 +632,7 @@ export default {
         case 3: // MESSAGE_COMPONENT
           return await handleComponent(interaction, env);
         case 5: // MODAL_SUBMIT
-          return await handleModalSubmit(interaction, env);
+          return await handleModalSubmit(interaction, env, ctx);
         default:
           return ephemeralReply("Unsupported interaction type.");
       }

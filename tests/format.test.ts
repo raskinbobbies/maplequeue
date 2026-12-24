@@ -2,13 +2,15 @@ import { describe, expect, it } from "vitest";
 import {
   buildBoardPayload,
   buildEditChannelModal,
+  buildLauncherOpenModal,
+  buildLauncherPayload,
   buildManagePanelPayload,
   countComponents,
   countTextChars,
   formatMapleChat
 } from "../src/format.ts";
 import { createRoom, joinQueue, leaveRoom } from "../src/state.ts";
-import { autocompletePresets, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
+import { autocompletePresets, MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
 import { DISCORD_IS_COMPONENTS_V2, MAX_QUEUE, type RoomState, type UserRef } from "../src/types.ts";
 
 const u = (id: string, name: string): UserRef => ({ id, name, avatar: null });
@@ -144,5 +146,24 @@ describe("format and Discord limits", () => {
     expect(JSON.stringify(activeBoard.components)).toContain("<t:1:R>");
     const closedBoard = buildBoardPayload({ ...room, status: "closed" });
     expect(JSON.stringify(closedBoard.components)).not.toContain(":R>");
+
+    // Launcher card & modals respect Discord V2 and title limits
+    const launcher = buildLauncherPayload();
+    expect(launcher.flags).toBe(DISCORD_IS_COMPONENTS_V2);
+    expect(countComponents(launcher.components)).toBeLessThanOrEqual(40);
+    expect(countTextChars(launcher.components)).toBeLessThanOrEqual(4000);
+    const launcherStr = JSON.stringify(launcher.components);
+    expect(launcherStr).toContain("mq:launcher:pick");
+    expect(launcherStr).toContain("mq:launcher:custom");
+    for (const preset of MAP_PRESETS) {
+      const m = buildLauncherOpenModal(preset);
+      expect(m.type).toBe(9);
+      expect(m.data.custom_id).toBe(`mq:launcher:open_modal:${preset.slug}`);
+      expect(m.data.title.length).toBeLessThanOrEqual(45);
+    }
+    const customModal = buildLauncherOpenModal(null);
+    expect(customModal.type).toBe(9);
+    expect(customModal.data.custom_id).toBe("mq:launcher:open_modal:custom");
+    expect(customModal.data.components).toHaveLength(4);
   });
 });

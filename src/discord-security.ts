@@ -8,6 +8,7 @@ const PERM_MANAGE_MESSAGES = 1n << 13n;
 const PERM_VIEW_CHANNEL = 1n << 10n;
 const PERM_SEND_MESSAGES = 1n << 11n;
 const PERM_ATTACH_FILES = 1n << 15n;
+const PERM_CREATE_PUBLIC_THREADS = 1n << 35n;
 const PERM_SEND_MESSAGES_IN_THREADS = 1n << 38n;
 
 // Discord thread channel types: ANNOUNCEMENT_THREAD(10), PUBLIC_THREAD(11), PRIVATE_THREAD(12)
@@ -100,6 +101,17 @@ export function hasBotAttachPermission(appPermissions?: string): boolean {
   return (bits & PERM_ATTACH_FILES) !== 0n;
 }
 
+export function hasBotCreateThreadPermission(appPermissions?: string): boolean {
+  if (!appPermissions) return true;
+  const bits = parsePermissions(appPermissions);
+  if ((bits & PERM_ADMINISTRATOR) !== 0n) return true;
+  return (
+    (bits & PERM_VIEW_CHANNEL) !== 0n &&
+    (bits & PERM_CREATE_PUBLIC_THREADS) !== 0n &&
+    (bits & PERM_SEND_MESSAGES_IN_THREADS) !== 0n
+  );
+}
+
 export function truncateCodePoints(input: string, maxLen: number): string {
   return Array.from(input).slice(0, maxLen).join("");
 }
@@ -151,6 +163,7 @@ export function buildCustomId(
 }
 
 const ACTIONS_WITH_INDEX = new Set(["fill", "take"]);
+const ACTIONS_WITH_SLUG = new Set(["open_modal"]);
 const ACTIONS_NO_ARG = new Set([
   "join",
   "leave",
@@ -161,7 +174,9 @@ const ACTIONS_NO_ARG = new Set([
   "rmseat",
   "rmq",
   "leadsel",
-  "close"
+  "close",
+  "pick",
+  "custom"
 ]);
 
 export function parseCustomId(raw?: string): ParsedCustomId | null {
@@ -175,6 +190,10 @@ export function parseCustomId(raw?: string): ParsedCustomId | null {
 
   if (ACTIONS_WITH_INDEX.has(action)) {
     if (parts.length !== 4 || !arg || !/^\d+$/.test(arg)) return null;
+    return { roomId, action, arg };
+  }
+  if (ACTIONS_WITH_SLUG.has(action)) {
+    if (parts.length !== 4 || !arg || !/^[a-z0-9_-]{1,24}$/i.test(arg)) return null;
     return { roomId, action, arg };
   }
   if (ACTIONS_NO_ARG.has(action)) {

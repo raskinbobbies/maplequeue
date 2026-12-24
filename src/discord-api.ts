@@ -55,6 +55,13 @@ export interface DiscordClient {
     channelId: string,
     messageId: string
   ): Promise<"exists" | "missing" | "forbidden" | "unknown">;
+  createPublicThread(
+    channelId: string,
+    name: string,
+    autoArchiveDuration?: number
+  ): Promise<{ id: string }>;
+  addThreadMember(threadId: string, userId: string): Promise<void>;
+  archiveThread(channelId: string): Promise<void>;
   unarchiveThread(channelId: string): Promise<boolean>;
   sendPromotionPing(
     channelId: string,
@@ -270,6 +277,52 @@ export function createDiscordClient(
         return "unknown";
       } catch {
         return "unknown";
+      }
+    },
+
+    async createPublicThread(channelId, name, autoArchiveDuration = 1440) {
+      const thread = await requestJson("POST", `/channels/${channelId}/threads`, {
+        name: Array.from(name).slice(0, 100).join(""),
+        type: 11, // PUBLIC_THREAD
+        auto_archive_duration: autoArchiveDuration
+      });
+      return { id: thread.id };
+    },
+
+    async addThreadMember(threadId, userId) {
+      try {
+        const res = await fetchImpl(
+          `${DISCORD_API_BASE}/channels/${threadId}/thread-members/${userId}`,
+          {
+            method: "PUT",
+            headers: {
+              Authorization: `Bot ${botToken}`,
+              "User-Agent": USER_AGENT
+            },
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+          }
+        );
+        await res.body?.cancel().catch(() => {});
+      } catch {
+        // Best-effort convenience: creator can still click <#threadId> even if this fails
+      }
+    },
+
+    async archiveThread(channelId) {
+      try {
+        const res = await fetchImpl(`${DISCORD_API_BASE}/channels/${channelId}`, {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bot ${botToken}`,
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT
+          },
+          body: JSON.stringify({ archived: true }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+        });
+        await res.body?.cancel().catch(() => {});
+      } catch {
+        // Best-effort cleanup
       }
     },
 

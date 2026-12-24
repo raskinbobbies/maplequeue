@@ -1,10 +1,11 @@
-import type { RoomState } from "./types.ts";
+import type { MapPreset, RoomState } from "./types.ts";
 import {
   DISCORD_EPHEMERAL,
   DISCORD_IS_COMPONENTS_V2,
   MAX_VISIBLE_QUEUE
 } from "./types.ts";
 import { buildCustomId, truncateCodePoints } from "./discord-security.ts";
+import { MAP_PRESETS } from "./presets.ts";
 
 export interface DiscordComponent {
   type: number;
@@ -418,6 +419,196 @@ export function buildEditChannelModal(roomId: string, currentCh: number): {
               value: String(currentCh),
               min_length: 1,
               max_length: 2,
+              required: true
+            }
+          ]
+        }
+      ]
+    }
+  };
+}
+
+export function buildLauncherPayload(): DiscordMessagePayload {
+  const options = MAP_PRESETS.slice(0, 25).map((p) => ({
+    label: truncateCodePoints(p.name, 100),
+    value: p.slug,
+    description: truncateCodePoints(p.spots.map((s) => s.label).join(" · "), 100)
+  }));
+
+  return {
+    flags: DISCORD_IS_COMPONENTS_V2,
+    allowed_mentions: { parse: [] },
+    components: [
+      {
+        type: 17, // Container
+        accent_color: ACCENT_ACTIVE,
+        components: [
+          {
+            type: 10, // TextDisplay
+            content:
+              "## MapleQueue — Party Launcher\n" +
+              "Pick a map below to open a live queue thread. Multiple parties can run at once."
+          },
+          { type: 14, divider: true, spacing: 1 },
+          {
+            type: 1, // ActionRow
+            components: [
+              {
+                type: 3, // StringSelect
+                custom_id: buildCustomId("launcher", "pick"),
+                placeholder: "Select a Classic World map...",
+                options
+              }
+            ]
+          },
+          {
+            type: 1, // ActionRow
+            components: [
+              {
+                type: 2, // Button
+                style: 2, // Secondary
+                label: "+ Custom Map",
+                custom_id: buildCustomId("launcher", "custom")
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  };
+}
+
+export function buildLauncherOpenModal(preset: MapPreset | null): {
+  type: number;
+  data: {
+    custom_id: string;
+    title: string;
+    components: DiscordComponent[];
+  };
+} {
+  if (preset) {
+    return {
+      type: 9, // MODAL
+      data: {
+        custom_id: buildCustomId("launcher", "open_modal", preset.slug),
+        title: truncateCodePoints(`Open ${preset.name}`, 45),
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 4,
+                custom_id: "ch",
+                style: 1,
+                label: "Channel number (1-99)",
+                placeholder: "e.g. 7",
+                min_length: 1,
+                max_length: 2,
+                required: true
+              }
+            ]
+          },
+          {
+            type: 1,
+            components: [
+              {
+                type: 4,
+                custom_id: "world",
+                style: 1,
+                label: "World (Windia or Zenith)",
+                value: "Windia",
+                placeholder: "Windia or Zenith",
+                min_length: 1,
+                max_length: 12,
+                required: false
+              }
+            ]
+          },
+          {
+            type: 1,
+            components: [
+              {
+                type: 4,
+                custom_id: "platforms",
+                style: 1,
+                label: "Custom spots (optional, comma-separated)",
+                placeholder: truncateCodePoints(
+                  `Default: ${preset.spots.map((s) => s.label).join(", ")}`,
+                  100
+                ),
+                max_length: 150,
+                required: false
+              }
+            ]
+          }
+        ]
+      }
+    };
+  }
+
+  return {
+    type: 9, // MODAL
+    data: {
+      custom_id: buildCustomId("launcher", "open_modal", "custom"),
+      title: "Open Custom Map Queue",
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "map",
+              style: 1,
+              label: "Map name",
+              placeholder: "e.g. Zombie Mushroom Cave",
+              min_length: 1,
+              max_length: 56,
+              required: true
+            }
+          ]
+        },
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "ch",
+              style: 1,
+              label: "Channel number (1-99)",
+              placeholder: "e.g. 7",
+              min_length: 1,
+              max_length: 2,
+              required: true
+            }
+          ]
+        },
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "world",
+              style: 1,
+              label: "World (Windia or Zenith)",
+              value: "Windia",
+              placeholder: "Windia or Zenith",
+              min_length: 1,
+              max_length: 12,
+              required: false
+            }
+          ]
+        },
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "platforms",
+              style: 1,
+              label: "Platform spots (1-8, comma-separated)",
+              placeholder: "e.g. Top, Mid, Bot, HS",
+              min_length: 1,
+              max_length: 150,
               required: true
             }
           ]

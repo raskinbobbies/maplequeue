@@ -58,6 +58,11 @@ const commands = [
         type: 1, // SUB_COMMAND
         name: "close",
         description: "End the active map queue in this channel"
+      },
+      {
+        type: 1, // SUB_COMMAND
+        name: "panel",
+        description: "Post a permanent clickable Party Launcher card in this queue channel"
       }
     ]
   }
