@@ -1,0 +1,94 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildCustomId,
+  hasBotPostPermission,
+  hasModPermission,
+  parseCustomId,
+  sanitizeLabel,
+  validateAvatarHash,
+  verifyDiscordSignature
+} from "../src/discord-security.ts";
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+describe("discord-security", () => {
+  it("verifies valid Ed25519 signatures and rejects tampered or stale requests", async () => {
+    const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+      "sign",
+      "verify"
+    ])) as CryptoKeyPair;
+    const pubHex = bytesToHex(
+      new Uint8Array((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer)
+    );
+
+    const nowSec = 1766600000;
+    const timestamp = String(nowSec);
+    const body = new TextEncoder().encode(JSON.stringify({ type: 1 }));
+    const payload = new Uint8Array(timestamp.length + body.length);
+    payload.set(new TextEncoder().encode(timestamp), 0);
+    payload.set(body, timestamp.length);
+
+    const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, payload));
+    const sigHex = bytesToHex(sig);
+
+    expect(await verifyDiscordSignature(body, sigHex, timestamp, pubHex, nowSec)).toBe(true);
+
+    const badBody = new TextEncoder().encode(JSON.stringify({ type: 2 }));
+    expect(await verifyDiscordSignature(badBody, sigHex, timestamp, pubHex, nowSec)).toBe(false);
+    expect(await verifyDiscordSignature(body, sigHex, timestamp, pubHex, nowSec + 301)).toBe(false);
+    expect(await verifyDiscordSignature(body, "zzzz", timestamp, pubHex, nowSec)).toBe(false);
+    expect(await verifyDiscordSignature(body, null, timestamp, pubHex, nowSec)).toBe(false);
+  });
+
+  it("handles 64-bit Discord permission strings including thread send permissions", () => {
+    expect(hasModPermission(String(1n << 3n))).toBe(true);
+    expect(hasModPermission(String(1n << 4n))).toBe(true);
+    expect(hasModPermission(String(1n << 13n))).toBe(true);
+    expect(hasModPermission(String((1n << 55n) | (1n << 13n)))).toBe(true);
+    expect(hasModPermission(String(1n << 55n))).toBe(false);
+    expect(hasModPermission("not-a-number")).toBe(false);
+    expect(hasModPermission(undefined)).toBe(false);
+
+    // Regular text channel requires VIEW_CHANNEL + SEND_MESSAGES + ATTACH_FILES
+    const textPerms = (1n << 10n) | (1n << 11n) | (1n << 15n);
+    expect(hasBotPostPermission(String(textPerms), 0)).toBe(true);
+    expect(hasBotPostPermission(String(textPerms), 11)).toBe(false); // Public thread lacks SEND_MESSAGES_IN_THREADS
+
+    // Public/private thread requires VIEW_CHANNEL + SEND_MESSAGES_IN_THREADS + ATTACH_FILES
+    const threadPerms = (1n << 10n) | (1n << 38n) | (1n << 15n);
+    expect(hasBotPostPermission(String(threadPerms), 11)).toBe(true);
+    expect(hasBotPostPermission(String(threadPerms), 12)).toBe(true);
+    expect(hasBotPostPermission(String(threadPerms), 0)).toBe(false);
+  });
+
+  it("blocks masked links, obfuscated URLs, @@everyone bypasses, BiDi controls, emoji split, and loose custom_ids", () => {
+    expect(sanitizeLabel("[Free Nitro](https://evil.gg/x)", 40)).toBe("Free Nitro");
+    expect(sanitizeLabel("Click h*ttps://evil.example/x now", 40)).toBe("Click now");
+    expect(sanitizeLabel("@@everyone `Top` <@12345> \u2066 *HS*", 32)).toBe("everyone Top HS");
+    expect(sanitizeLabel("### > - Heading", 32)).toBe("Heading");
+    // Code-point truncation never leaves a broken lone surrogate
+    const trunc = sanitizeLabel("🍁🍁🍁🍁🍁", 3);
+    expect(Array.from(trunc)).toHaveLength(3);
+    expect(trunc).toBe("🍁🍁🍁");
+
+    expect(validateAvatarHash("a_0123456789abcdef0123456789abcdef")).toBe(
+      "a_0123456789abcdef0123456789abcdef"
+    );
+    expect(validateAvatarHash("../evil.png")).toBeNull();
+
+    const cid = buildCustomId("1234567890", "fill", 2);
+    expect(cid).toBe("mq:1234567890:fill:2");
+    expect(parseCustomId(cid)).toEqual({ roomId: "1234567890", action: "fill", arg: "2" });
+
+    // Strict action/arg checks: empty fill arg or extra args rejected
+    expect(parseCustomId("mq:1234567890:fill:")).toBeNull();
+    expect(parseCustomId("mq:1234567890:fill")).toBeNull();
+    expect(parseCustomId("mq:1234567890:fill:abc")).toBeNull();
+    expect(parseCustomId("mq:1234567890:join:extra")).toBeNull();
+    expect(parseCustomId("mq:1234567890:unknown")).toBeNull();
+  });
+});

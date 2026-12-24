@@ -1,0 +1,446 @@
+import type { RoomState } from "./types.ts";
+import {
+  DISCORD_EPHEMERAL,
+  DISCORD_IS_COMPONENTS_V2,
+  MAX_VISIBLE_QUEUE
+} from "./types.ts";
+import { buildCustomId, truncateCodePoints } from "./discord-security.ts";
+
+export interface DiscordComponent {
+  type: number;
+  [key: string]: unknown;
+}
+
+export interface BoardPayloadOptions {
+  attachmentFilename?: string;
+  keepAttachmentId?: string;
+  keepAttachmentFilename?: string;
+}
+
+export interface DiscordMessagePayload {
+  flags: number;
+  components: DiscordComponent[];
+  allowed_mentions: { parse: string[]; users?: string[] };
+  attachments?: Array<{ id: string | number; filename?: string }>;
+  nonce?: string;
+  enforce_nonce?: boolean;
+}
+
+const ACCENT_ACTIVE = 0xe0622d;
+const ACCENT_CLOSED = 0x585b63;
+
+function toAscii(text: string): string {
+  return text
+    .normalize("NFKD")
+    .replace(/[^\x20-\x7e]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function compactJoin(items: string[], maxLen: number, delim: string): string {
+  if (maxLen <= 0 || items.length === 0) return "";
+  const list = items.slice();
+  while (list.length > 0) {
+    const omitted = items.length - list.length;
+    const suffix = omitted > 0 ? `${delim}+${omitted}` : "";
+    const candidate = list.join(delim) + suffix;
+    if (candidate.length <= maxLen) return candidate;
+    list.pop();
+  }
+  const fallback = `+${items.length}`;
+  return fallback.length <= maxLen ? fallback : "";
+}
+
+function abbreviateSpotLabel(raw: string, fallbackIndex: number): string {
+  const parts = toAscii(raw)
+    .split(/[-/ ]+/)
+    .filter(Boolean);
+  if (parts.length === 0) return `#${fallbackIndex + 1}`;
+  const first = parts[0]!.replace(/^Bottom$/i, "Bot").replace(/^Upper$/i, "Up").replace(/^Lower$/i, "Low");
+  if (parts.length >= 2) {
+    const second = parts[1]!;
+    const suffix = second.length <= 2 ? second : second[0]!.toUpperCase();
+    return `${first.slice(0, 4)}${suffix}`.slice(0, 6);
+  }
+  return first.slice(0, 6);
+}
+
+export function formatMapleChat(state: RoomState): string {
+  const shortMap = toAscii(state.shortName || state.mapName).slice(0, 14) || "Map";
+  const head = `Ch${state.ch} ${shortMap} | `;
+
+  // Build unique short labels so e.g. Mid-Left / Mid-Right never collide
+  const rawShort = state.spots.map((s) => abbreviateSpotLabel(s.label, s.index));
+  const counts = new Map<string, number>();
+  for (const lbl of rawShort) {
+    const k = lbl.toLowerCase();
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+
+  const openFields: string[] = [];
+  const filledFields: string[] = [];
+  for (const spot of state.spots) {
+    const base = rawShort[spot.index]!;
+    const label = (counts.get(base.toLowerCase()) ?? 0) > 1 ? `#${spot.index + 1}` : base;
+    if (!spot.occupant) {
+      openFields.push(`${label}:OPEN`);
+    } else {
+      const name = toAscii(spot.occupant.name).slice(0, 10) || "P";
+      const lead = spot.occupant.id === state.leaderId ? "(L)" : "";
+      filledFields.push(`${label}:${name}${lead}`);
+    }
+  }
+
+  const leaderIdx = filledFields.findIndex((f) => f.includes("(L)"));
+  if (leaderIdx > 0) {
+    const [lead] = filledFields.splice(leaderIdx, 1);
+    if (lead) filledFields.unshift(lead);
+  }
+  const allSpots = [...openFields, ...filledFields];
+  const queueNames = state.queue.map((q) => toAscii(q.user.name).slice(0, 10) || "P");
+
+  const queuePrefix = " | Q:";
+  const totalBudget = 88 - head.length - queuePrefix.length;
+  const reservedForQueue = queueNames.length > 0 ? Math.min(18, queueNames.join(",").length) : 1;
+  const spotBudget = Math.max(8, totalBudget - reservedForQueue);
+
+  const spotText = compactJoin(allSpots, spotBudget, " ") || "-";
+  const remainingForQueue = Math.max(1, totalBudget - spotText.length);
+  const queueText =
+    queueNames.length > 0
+      ? compactJoin(queueNames, remainingForQueue, ",") || `+${queueNames.length}`
+      : "-";
+
+  const result = `${head}${spotText}${queuePrefix}${queueText}`;
+  return result.length <= 88 ? result : result.slice(0, 88);
+}
+
+export function buildBoardPayload(
+  state: RoomState,
+  opts: BoardPayloadOptions = {}
+): DiscordMessagePayload {
+  const activeCount = state.spots.filter((s) => s.occupant !== null).length;
+  const openCount = state.spots.length - activeCount;
+  const statusTag =
+    state.status === "closed"
+      ? "Closed"
+      : openCount > 0
+        ? `${openCount} open`
+        : "Full party";
+  const leaderDisplay = state.leaderId ? `<@${state.leaderId}>` : "_None_";
+
+  const containerChildren: DiscordComponent[] = [
+    {
+      type: 10, // TextDisplay
+      content:
+        `## ${state.mapName}\n` +
+        `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}** · Leader: ${leaderDisplay}`
+    }
+  ];
+
+  const attachments: Array<{ id: string | number; filename?: string }> = [];
+  if (opts.attachmentFilename) {
+    attachments.push({ id: 0, filename: opts.attachmentFilename });
+    containerChildren.push({
+      type: 12, // MediaGallery
+      items: [
+        {
+          media: { url: `attachment://${opts.attachmentFilename}` },
+          description: `${state.mapName} Ch. ${state.ch} (${activeCount}/${state.spots.length} active)`
+        }
+      ]
+    });
+  } else if (opts.keepAttachmentId && opts.keepAttachmentFilename) {
+    attachments.push({ id: opts.keepAttachmentId });
+    containerChildren.push({
+      type: 12, // MediaGallery
+      items: [
+        {
+          media: { url: `attachment://${opts.keepAttachmentFilename}` },
+          description: `${state.mapName} Ch. ${state.ch} (${activeCount}/${state.spots.length} active)`
+        }
+      ]
+    });
+  }
+
+  containerChildren.push({ type: 14, divider: true, spacing: 1 }); // Separator
+
+  let occupiedBuffer: string[] = [];
+  const flushOccupied = () => {
+    if (occupiedBuffer.length > 0) {
+      containerChildren.push({
+        type: 10,
+        content: occupiedBuffer.join("\n")
+      });
+      occupiedBuffer = [];
+    }
+  };
+
+  for (const spot of state.spots) {
+    if (spot.occupant) {
+      const crown = spot.occupant.id === state.leaderId ? " 👑" : "";
+      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — <@${spot.occupant.id}>${crown}`);
+    } else if (state.status === "active") {
+      flushOccupied();
+      const hasQueue = state.queue.length > 0;
+      containerChildren.push({
+        type: 9, // Section
+        components: [
+          {
+            type: 10,
+            content: `**${spot.index + 1} · ${spot.label}** — 🟢 Open`
+          }
+        ],
+        accessory: {
+          type: 2, // Button
+          style: 3, // Success (green)
+          label: hasQueue ? "↑ Fill #1" : "Take Spot",
+          custom_id: buildCustomId(state.roomId, hasQueue ? "fill" : "take", spot.index)
+        }
+      });
+    } else {
+      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — _Open_`);
+    }
+  }
+  flushOccupied();
+
+  containerChildren.push({ type: 14, divider: true, spacing: 1 });
+
+  const visibleQueue = state.queue.slice(0, MAX_VISIBLE_QUEUE);
+  const overflow = state.queue.length - visibleQueue.length;
+  const queueLines =
+    visibleQueue.length > 0
+      ? visibleQueue.map((q, i) => `**#${i + 1}** <@${q.user.id}>`).join("\n") +
+        (overflow > 0 ? `\n_+${overflow} more_` : "")
+      : state.status === "active"
+        ? "_Empty — click Join Queue below_"
+        : "_None_";
+
+  containerChildren.push({
+    type: 10,
+    content: `**Waitlist (${state.queue.length})**\n${queueLines}`
+  });
+
+  if (state.status === "active") {
+    containerChildren.push({
+      type: 1, // ActionRow
+      components: [
+        {
+          type: 2,
+          style: 3, // Success
+          label: "+ Join Queue",
+          custom_id: buildCustomId(state.roomId, "join")
+        },
+        {
+          type: 2,
+          style: 2, // Secondary
+          label: "Leave",
+          custom_id: buildCustomId(state.roomId, "leave")
+        },
+        {
+          type: 2,
+          style: 2,
+          label: "Maple Chat",
+          custom_id: buildCustomId(state.roomId, "maple")
+        },
+        {
+          type: 2,
+          style: 2,
+          label: "Manage",
+          custom_id: buildCustomId(state.roomId, "manage")
+        }
+      ]
+    });
+  } else {
+    containerChildren.push({
+      type: 10,
+      content: "_This map queue has ended._"
+    });
+  }
+
+  const payload: DiscordMessagePayload = {
+    flags: DISCORD_IS_COMPONENTS_V2,
+    allowed_mentions: { parse: [] },
+    components: [
+      {
+        type: 17, // Container
+        accent_color: state.status === "active" ? ACCENT_ACTIVE : ACCENT_CLOSED,
+        components: containerChildren
+      }
+    ]
+  };
+
+  if (attachments.length > 0) {
+    payload.attachments = attachments;
+  }
+
+  return payload;
+}
+
+export function buildManagePanelPayload(state: RoomState): {
+  flags: number;
+  content: string;
+  allowed_mentions: { parse: string[] };
+  components: DiscordComponent[];
+} {
+  const rows: DiscordComponent[] = [];
+
+  // Select 1: Remove seated player (max 8 spots <= 25)
+  const seatedOptions = state.spots
+    .filter((s) => s.occupant !== null)
+    .map((s) => ({
+      label: truncateCodePoints(s.occupant!.name, 100),
+      value: s.occupant!.id,
+      description: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100)
+    }));
+
+  if (seatedOptions.length > 0) {
+    rows.push({
+      type: 1,
+      components: [
+        {
+          type: 3, // StringSelect
+          custom_id: buildCustomId(state.roomId, "rmseat"),
+          placeholder: "Remove seated player / no-show...",
+          options: seatedOptions
+        }
+      ]
+    });
+  }
+
+  // Select 2: Remove waitlist player (max 25 queue <= 25)
+  const queueOptions = state.queue.slice(0, 25).map((q, i) => ({
+    label: truncateCodePoints(q.user.name, 100),
+    value: q.user.id,
+    description: `Waitlist #${i + 1}`
+  }));
+
+  if (queueOptions.length > 0) {
+    rows.push({
+      type: 1,
+      components: [
+        {
+          type: 3,
+          custom_id: buildCustomId(state.roomId, "rmq"),
+          placeholder: "Remove waitlisted player...",
+          options: queueOptions
+        }
+      ]
+    });
+  }
+
+  // Select 3: Pass Leader (other seated members)
+  const leadOptions = state.spots
+    .filter((s) => s.occupant !== null && s.occupant.id !== state.leaderId)
+    .slice(0, 25)
+    .map((s) => ({
+      label: truncateCodePoints(s.occupant!.name, 100),
+      value: s.occupant!.id,
+      description: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100)
+    }));
+
+  if (leadOptions.length > 0) {
+    rows.push({
+      type: 1,
+      components: [
+        {
+          type: 3,
+          custom_id: buildCustomId(state.roomId, "leadsel"),
+          placeholder: "Pass Leader to...",
+          options: leadOptions
+        }
+      ]
+    });
+  }
+
+  rows.push({
+    type: 1,
+    components: [
+      {
+        type: 2,
+        style: 1, // Primary
+        label: `Edit Ch (Ch. ${state.ch})`,
+        custom_id: buildCustomId(state.roomId, "editch")
+      },
+      {
+        type: 2,
+        style: 4, // Danger
+        label: "End Map",
+        custom_id: buildCustomId(state.roomId, "close")
+      }
+    ]
+  });
+
+  return {
+    flags: DISCORD_EPHEMERAL,
+    content: `**Manage ${state.mapName} (Ch. ${state.ch})**`,
+    allowed_mentions: { parse: [] },
+    components: rows
+  };
+}
+
+export function buildEditChannelModal(roomId: string, currentCh: number): {
+  type: number;
+  data: {
+    custom_id: string;
+    title: string;
+    components: DiscordComponent[];
+  };
+} {
+  return {
+    type: 9, // MODAL
+    data: {
+      custom_id: buildCustomId(roomId, "editch_modal"),
+      title: "Change Game Channel",
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4, // TextInput
+              custom_id: "ch",
+              style: 1, // Short
+              label: "Channel number (1-99)",
+              value: String(currentCh),
+              min_length: 1,
+              max_length: 2,
+              required: true
+            }
+          ]
+        }
+      ]
+    }
+  };
+}
+
+export function countComponents(components: DiscordComponent[]): number {
+  let count = 0;
+  for (const c of components) {
+    count += 1;
+    if (Array.isArray(c.components)) {
+      count += countComponents(c.components as DiscordComponent[]);
+    }
+    if (c.accessory && typeof c.accessory === "object") {
+      count += countComponents([c.accessory as DiscordComponent]);
+    }
+    if (Array.isArray(c.items)) {
+      count += c.items.length;
+    }
+  }
+  return count;
+}
+
+export function countTextChars(components: DiscordComponent[]): number {
+  let chars = 0;
+  for (const c of components) {
+    if (typeof c.content === "string") chars += c.content.length;
+    if (typeof c.label === "string") chars += c.label.length;
+    if (Array.isArray(c.components)) {
+      chars += countTextChars(c.components as DiscordComponent[]);
+    }
+    if (c.accessory && typeof c.accessory === "object") {
+      chars += countTextChars([c.accessory as DiscordComponent]);
+    }
+  }
+  return chars;
+}

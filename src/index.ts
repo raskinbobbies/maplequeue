@@ -1,0 +1,443 @@
+import type {
+  DiscordInteraction,
+  DiscordOption,
+  Env,
+  RoomState,
+  UserRef,
+  World
+} from "./types.ts";
+import { DISCORD_EPHEMERAL } from "./types.ts";
+import { autocompletePresets, parseCustomPlatforms, resolvePreset } from "./presets.ts";
+import {
+  hasBotPostPermission,
+  hasModPermission,
+  isThreadChannel,
+  parseCustomId,
+  sanitizeLabel,
+  validateAvatarHash,
+  verifyDiscordSignature
+} from "./discord-security.ts";
+import {
+  buildEditChannelModal,
+  buildManagePanelPayload,
+  formatMapleChat
+} from "./format.ts";
+import { canManageRoom } from "./state.ts";
+import { createDiscordClient } from "./discord-api.ts";
+import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
+
+export { MapRoomDO } from "./room-do.ts";
+
+function ephemeralReply(content: string): Response {
+  return Response.json({
+    type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
+    data: {
+      content,
+      flags: DISCORD_EPHEMERAL,
+      allowed_mentions: { parse: [] }
+    }
+  });
+}
+
+function deferredEphemeralReply(): Response {
+  return Response.json({
+    type: 5, // DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE
+    data: {
+      flags: DISCORD_EPHEMERAL
+    }
+  });
+}
+
+function extractActor(interaction: DiscordInteraction): UserRef | null {
+  const user = interaction.member?.user ?? interaction.user;
+  if (!user) return null;
+  const rawName = interaction.member?.nick || user.global_name || user.username;
+  return {
+    id: user.id,
+    name: sanitizeLabel(rawName, 32) || "Player",
+    avatar: validateAvatarHash(user.avatar)
+  };
+}
+
+function getSubcommand(options?: DiscordOption[]): {
+  name: string;
+  options: DiscordOption[];
+} | null {
+  const first = options?.[0];
+  if (!first || first.type !== 1) return null;
+  return { name: first.name, options: first.options ?? [] };
+}
+
+function getOptionValue(options: DiscordOption[], name: string): string | number | undefined {
+  const found = options.find((o) => o.name === name);
+  if (!found || typeof found.value === "boolean") return undefined;
+  return found.value;
+}
+
+function extractModalField(interaction: DiscordInteraction, customId: string): string {
+  for (const row of interaction.data?.components ?? []) {
+    if (row.component?.custom_id === customId && typeof row.component.value === "string") {
+      return row.component.value;
+    }
+    for (const child of row.components ?? []) {
+      if (child.custom_id === customId && typeof child.value === "string") {
+        return child.value;
+      }
+    }
+  }
+  return "";
+}
+
+function getRoomStub(env: Env, guildId: string, channelId: string): DurableObjectStub {
+  const id = env.MAP_ROOMS.idFromName(`${guildId}:${channelId}`);
+  return env.MAP_ROOMS.get(id);
+}
+
+async function fetchRoomState(stub: DurableObjectStub): Promise<RoomState | null> {
+  const res = await stub.fetch("https://room.internal/state");
+  if (!res.ok) throw new Error(`Room state fetch failed: ${res.status}`);
+  const data = (await res.json()) as { state: RoomState | null };
+  return data.state;
+}
+
+async function sendRoomCommand(
+  stub: DurableObjectStub,
+  cmd: RoomCommand
+): Promise<RoomCommandResponse> {
+  const res = await stub.fetch("https://room.internal/command", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(cmd)
+  });
+  if (!res.ok) throw new Error(`Room command failed: ${res.status}`);
+  return (await res.json()) as RoomCommandResponse;
+}
+
+function handleAutocomplete(interaction: DiscordInteraction): Response {
+  const sub = getSubcommand(interaction.data?.options);
+  const focused = sub?.options.find((o) => o.focused);
+  const query = typeof focused?.value === "string" ? focused.value : "";
+  return Response.json({
+    type: 8, // APPLICATION_COMMAND_AUTOCOMPLETE_RESULT
+    data: { choices: autocompletePresets(query) }
+  });
+}
+
+async function handleSlashCommand(
+  interaction: DiscordInteraction,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  if (!interaction.guild_id || !interaction.channel_id) {
+    return ephemeralReply("Use `/map` inside a server channel or thread.");
+  }
+  const actor = extractActor(interaction);
+  if (!actor) return ephemeralReply("Could not resolve your Discord user.");
+
+  const sub = getSubcommand(interaction.data?.options);
+  if (!sub) return ephemeralReply("Unknown subcommand.");
+
+  const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
+  const isMod = hasModPermission(interaction.member?.permissions);
+
+  if (sub.name === "close") {
+    const res = await sendRoomCommand(stub, {
+      type: "close",
+      interactionId: interaction.id,
+      actorId: actor.id,
+      isMod
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  if (sub.name === "open") {
+    const channelType = interaction.channel?.type;
+    if (!hasBotPostPermission(interaction.app_permissions, channelType)) {
+      const sendPerm = isThreadChannel(channelType) ? "Send Messages in Threads" : "Send Messages";
+      return ephemeralReply(
+        `I need **View Channel**, **${sendPerm}**, and **Attach Files** permissions in this channel.`
+      );
+    }
+    const rawMap = String(getOptionValue(sub.options, "map") ?? "").trim();
+    const rawCh = Number(getOptionValue(sub.options, "ch"));
+    const rawWorld = String(getOptionValue(sub.options, "world") ?? "Windia");
+    const rawPlatforms = String(getOptionValue(sub.options, "platforms") ?? "").trim();
+
+    if (!Number.isInteger(rawCh) || rawCh < 1 || rawCh > 99) {
+      return ephemeralReply("`ch` must be a whole number between 1 and 99.");
+    }
+    const world: World = rawWorld === "Zenith" ? "Zenith" : "Windia";
+    const preset = resolvePreset(rawMap);
+    const customSpots = rawPlatforms ? parseCustomPlatforms(rawPlatforms) : [];
+    const spots = customSpots.length > 0 ? customSpots : preset?.spots ?? [];
+
+    if (spots.length === 0) {
+      return ephemeralReply(
+        "Unknown map preset. Pick a preset from autocomplete or provide `platforms` (e.g. `Top, Mid, Bot`)."
+      );
+    }
+
+    const mapName = preset ? preset.name : sanitizeLabel(rawMap, 56) || "Custom Map";
+    const shortName = preset ? preset.shortName : sanitizeLabel(rawMap, 14) || "Map";
+    const openCmd: RoomCommand = {
+      type: "open",
+      interactionId: interaction.id,
+      roomId: interaction.id,
+      guildId: interaction.guild_id,
+      channelId: interaction.channel_id,
+      mapSlug: preset ? preset.slug : "custom",
+      mapName,
+      shortName,
+      ch: rawCh,
+      world,
+      spots,
+      creator: actor
+    };
+
+    // Defer immediately so Discord REST POST never risks the 3-second interaction deadline
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+    if (ctx && appId && interaction.token) {
+      const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+      ctx.waitUntil(
+        (async () => {
+          let replyText = "Something went wrong while opening the map board. Please try again.";
+          try {
+            const res = await sendRoomCommand(stub, openCmd);
+            replyText = res.reply;
+          } catch (err) {
+            console.error("Deferred /map open failed:", err);
+          }
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred /map open reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    const res = await sendRoomCommand(stub, openCmd);
+    return ephemeralReply(res.reply);
+  }
+
+  return ephemeralReply("Unsupported subcommand.");
+}
+
+async function handleComponent(interaction: DiscordInteraction, env: Env): Promise<Response> {
+  if (!interaction.guild_id || !interaction.channel_id) {
+    return ephemeralReply("This action only works inside a server channel.");
+  }
+  const actor = extractActor(interaction);
+  if (!actor) return ephemeralReply("Could not resolve your Discord user.");
+
+  const parsed = parseCustomId(interaction.data?.custom_id);
+  if (!parsed) return ephemeralReply("Invalid button payload.");
+
+  const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
+  const isMod = hasModPermission(interaction.member?.permissions);
+  const sourceMessageId = interaction.message?.id;
+
+  if (parsed.action === "maple") {
+    const state = await fetchRoomState(stub);
+    if (
+      !state ||
+      state.status !== "active" ||
+      state.roomId !== parsed.roomId ||
+      (sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+    ) {
+      return ephemeralReply("That map board is no longer active.");
+    }
+    const line = formatMapleChat(state);
+    return ephemeralReply(`MapleStory Chat (${line.length}/88 chars):\n\`\`\`\n${line}\n\`\`\``);
+  }
+
+  if (parsed.action === "manage") {
+    const state = await fetchRoomState(stub);
+    if (
+      !state ||
+      state.status !== "active" ||
+      state.roomId !== parsed.roomId ||
+      (sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+    ) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, actor.id, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can open Manage.");
+    }
+    return Response.json({
+      type: 4,
+      data: buildManagePanelPayload(state)
+    });
+  }
+
+  if (parsed.action === "editch") {
+    const state = await fetchRoomState(stub);
+    if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, actor.id, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can change the channel.");
+    }
+    // Modals MUST be the immediate response (no defer)
+    return Response.json(buildEditChannelModal(state.roomId, state.ch));
+  }
+
+  if (parsed.action === "join") {
+    const res = await sendRoomCommand(stub, {
+      type: "join",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      sourceMessageId,
+      actor
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "leave") {
+    const res = await sendRoomCommand(stub, {
+      type: "leave",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      sourceMessageId,
+      actorId: actor.id
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "fill" || parsed.action === "take") {
+    const spotIndex = Number(parsed.arg);
+    const res = await sendRoomCommand(stub, {
+      type: parsed.action,
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      sourceMessageId,
+      spotIndex,
+      actor,
+      isMod
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "rmseat" || parsed.action === "rmq") {
+    const targetUserId = interaction.data?.values?.[0];
+    if (!targetUserId) return ephemeralReply("No player selected.");
+    const res = await sendRoomCommand(stub, {
+      type: "remove",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      targetUserId,
+      scope: parsed.action === "rmseat" ? "seat" : "queue",
+      actorId: actor.id,
+      isMod
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "leadsel") {
+    const targetUserId = interaction.data?.values?.[0];
+    if (!targetUserId) return ephemeralReply("No player selected.");
+    const res = await sendRoomCommand(stub, {
+      type: "pass_leader",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      targetUserId,
+      actorId: actor.id,
+      isMod
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "close") {
+    const res = await sendRoomCommand(stub, {
+      type: "close",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      actorId: actor.id,
+      isMod
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  return ephemeralReply("Unknown action.");
+}
+
+async function handleModalSubmit(interaction: DiscordInteraction, env: Env): Promise<Response> {
+  if (!interaction.guild_id || !interaction.channel_id) {
+    return ephemeralReply("This action only works inside a server channel.");
+  }
+  const actor = extractActor(interaction);
+  if (!actor) return ephemeralReply("Could not resolve your Discord user.");
+
+  const parsed = parseCustomId(interaction.data?.custom_id);
+  if (!parsed || parsed.action !== "editch_modal") {
+    return ephemeralReply("Unknown modal submission.");
+  }
+
+  const rawCh = extractModalField(interaction, "ch").trim();
+  const newCh = /^\d{1,2}$/.test(rawCh) ? Number(rawCh) : NaN;
+  const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
+  const res = await sendRoomCommand(stub, {
+    type: "edit_ch",
+    interactionId: interaction.id,
+    roomId: parsed.roomId,
+    newCh,
+    actorId: actor.id,
+    isMod: hasModPermission(interaction.member?.permissions)
+  });
+  return ephemeralReply(res.reply);
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/health") {
+      return Response.json({ ok: true, service: "maplequeue" });
+    }
+    if (request.method !== "POST" || url.pathname !== "/interactions") {
+      return new Response("Not Found", { status: 404 });
+    }
+
+    const rawBody = new Uint8Array(await request.arrayBuffer());
+    const valid = await verifyDiscordSignature(
+      rawBody,
+      request.headers.get("X-Signature-Ed25519"),
+      request.headers.get("X-Signature-Timestamp"),
+      env.DISCORD_PUBLIC_KEY
+    );
+    if (!valid) {
+      return new Response("Invalid request signature", { status: 401 });
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(new TextDecoder().decode(rawBody));
+    } catch {
+      return new Response("Invalid JSON", { status: 400 });
+    }
+    if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+      return new Response("Invalid JSON", { status: 400 });
+    }
+    const interaction = parsedJson as DiscordInteraction;
+
+    try {
+      switch (interaction.type) {
+        case 1: // PING
+          return Response.json({ type: 1 });
+        case 4: // APPLICATION_COMMAND_AUTOCOMPLETE
+          return handleAutocomplete(interaction);
+        case 2: // APPLICATION_COMMAND
+          return await handleSlashCommand(interaction, env, ctx);
+        case 3: // MESSAGE_COMPONENT
+          return await handleComponent(interaction, env);
+        case 5: // MODAL_SUBMIT
+          return await handleModalSubmit(interaction, env);
+        default:
+          return ephemeralReply("Unsupported interaction type.");
+      }
+    } catch (err) {
+      console.error("Unhandled interaction error:", err);
+      return ephemeralReply("Something went wrong handling that action. Please try again.");
+    }
+  }
+};

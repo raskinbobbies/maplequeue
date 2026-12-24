@@ -1,0 +1,140 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildBoardPayload,
+  buildEditChannelModal,
+  buildManagePanelPayload,
+  countComponents,
+  countTextChars,
+  formatMapleChat
+} from "../src/format.ts";
+import { createRoom, joinQueue, leaveRoom } from "../src/state.ts";
+import { autocompletePresets, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
+import { DISCORD_IS_COMPONENTS_V2, MAX_QUEUE, type RoomState, type UserRef } from "../src/types.ts";
+
+const u = (id: string, name: string): UserRef => ({ id, name, avatar: null });
+
+function mustOk<T extends { ok: boolean; state?: RoomState }>(res: T): RoomState {
+  expect(res.ok).toBe(true);
+  if (!res.ok || !res.state) throw new Error("Expected ok outcome");
+  return res.state;
+}
+
+describe("format and Discord limits", () => {
+  it("keeps worst-case 8-open-spot + 25-queue board under 40 components and 4000 chars", () => {
+    const spots = parseCustomPlatforms(
+      "Platform One Alpha, Platform Two Beta, Platform Three Gamma, Platform Four Delta, Platform Five Epsilon, Platform Six Zeta, Platform Seven Eta, Platform Eight Theta"
+    );
+    expect(spots).toHaveLength(8);
+
+    let room = createRoom({
+      roomId: "1324567890123456789",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "Very Long Custom Grinding Map Name In Forgotten Hollow III",
+      shortName: "HollowIII",
+      ch: 19,
+      world: "Zenith",
+      spots,
+      creator: u("100000000000000001", "LeaderNameLong"),
+      now: 1000
+    });
+
+    for (let i = 2; i <= 8; i++) {
+      room = mustOk(joinQueue(room, u(`10000000000000000${i}`, `Player${i}`), 1000 + i));
+    }
+    for (let i = 0; i < MAX_QUEUE; i++) {
+      room = mustOk(
+        joinQueue(room, u(`2000000000000000${String(i).padStart(2, "0")}`, `Queuer${i}`), 2000 + i)
+      );
+    }
+    for (let i = 1; i <= 8; i++) {
+      room = mustOk(leaveRoom(room, `10000000000000000${i}`, 3000 + i));
+    }
+
+    // Explicitly assert we actually reached worst-case 8 open spots + 25 queued
+    expect(room.spots.every((s) => s.occupant === null)).toBe(true);
+    expect(room.queue).toHaveLength(MAX_QUEUE);
+
+    const payload = buildBoardPayload(room, { attachmentFilename: "map-r42.png" });
+    expect(payload.flags).toBe(DISCORD_IS_COMPONENTS_V2);
+    expect(payload.allowed_mentions).toEqual({ parse: [] });
+    expect(countComponents(payload.components)).toBeLessThanOrEqual(40);
+    expect(countTextChars(payload.components)).toBeLessThanOrEqual(4000);
+    expect(payload.attachments).toEqual([{ id: 0, filename: "map-r42.png" }]);
+
+    // Keeping an existing attachment also emits the MediaGallery referencing that filename
+    const kept = buildBoardPayload(room, {
+      keepAttachmentId: "att-99",
+      keepAttachmentFilename: "map-r42.png"
+    });
+    expect(kept.attachments).toEqual([{ id: "att-99" }]);
+    const containerChildren = (kept.components[0]?.components ?? []) as Array<{ type: number }>;
+    expect(containerChildren.some((c) => c.type === 12)).toBe(true);
+  });
+
+  it("formats MapleStory ASCII chat <= 88 chars and distinguishes Mid-Left from Mid-Right", () => {
+    const pd3 = resolvePreset("pd3")!;
+    let room = createRoom({
+      roomId: "r1",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: pd3.slug,
+      mapName: pd3.name,
+      shortName: pd3.shortName,
+      ch: 14,
+      world: "Windia",
+      spots: pd3.spots,
+      creator: u("1", "Milo👑日本語"),
+      now: 1000
+    });
+    room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
+
+    const line = formatMapleChat(room);
+    expect(line.length).toBeLessThanOrEqual(88);
+    expect(/^[\x20-\x7e]+$/.test(line)).toBe(true);
+    expect(line).toContain("Ch14 PD3 |");
+    expect(line).toContain("MidR:OPEN");
+    expect(line).toContain("MidL:Aimie");
+  });
+
+  it("allows removing every member in a full 8-seated + 25-queued Manage panel", () => {
+    const spots = parseCustomPlatforms("S1, S2, S3, S4, S5, S6, S7, S8");
+    let room = createRoom({
+      roomId: "r9",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "Full Map",
+      shortName: "Full",
+      ch: 7,
+      world: "Windia",
+      spots,
+      creator: u("s1", "Seated1"),
+      now: 1000
+    });
+    for (let i = 2; i <= 8; i++) {
+      room = mustOk(joinQueue(room, u(`s${i}`, `Seated${i}`), 1000 + i));
+    }
+    for (let i = 1; i <= MAX_QUEUE; i++) {
+      room = mustOk(joinQueue(room, u(`q${i}`, `Queued${i}`), 2000 + i));
+    }
+
+    const panel = buildManagePanelPayload(room);
+    expect(panel.allowed_mentions).toEqual({ parse: [] });
+    expect(panel.components.length).toBe(4); // rmseat, rmq, leadsel, buttons
+    const rmSeat = (panel.components[0]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
+    const rmQ = (panel.components[1]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
+    expect(rmSeat.custom_id).toBe("mq:r9:rmseat");
+    expect(rmSeat.options).toHaveLength(8);
+    expect(rmQ.custom_id).toBe("mq:r9:rmq");
+    expect(rmQ.options).toHaveLength(25);
+
+    const modal = buildEditChannelModal(room.roomId, room.ch);
+    expect(modal.type).toBe(9);
+    expect(modal.data.custom_id).toBe("mq:r9:editch_modal");
+
+    const choices = autocompletePresets("rotting");
+    expect(choices[0]?.value).toBe("rotting2");
+  });
+});

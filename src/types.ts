@@ -1,0 +1,122 @@
+export type World = "Windia" | "Zenith";
+
+export interface UserRef {
+  id: string;
+  name: string;
+  avatar: string | null;
+}
+
+export interface Spot {
+  index: number;
+  label: string;
+  x: number;
+  y: number;
+  occupant: UserRef | null;
+  seatedAt: number | null;
+}
+
+export interface QueueEntry {
+  user: UserRef;
+  joinedAt: number;
+}
+
+export interface RoomState {
+  roomId: string;
+  guildId: string;
+  channelId: string;
+  messageId: string | null;
+  mapSlug: string;
+  mapName: string;
+  shortName: string;
+  ch: number;
+  world: World;
+  leaderId: string | null;
+  spots: Spot[];
+  queue: QueueEntry[];
+  status: "opening" | "active" | "closed";
+  revision: number;
+  visualRevision: number;
+  lastAttachmentId: string | null;
+  lastAttachmentFilename: string | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+export interface PresetSpot {
+  label: string;
+  x: number;
+  y: number;
+}
+
+export interface MapPreset {
+  slug: string;
+  name: string;
+  shortName: string;
+  aliases: string[];
+  spots: PresetSpot[];
+}
+
+export interface Env {
+  MAP_ROOMS: DurableObjectNamespace;
+  DISCORD_PUBLIC_KEY: string;
+  DISCORD_BOT_TOKEN: string;
+  DISCORD_APPLICATION_ID: string;
+}
+
+export const MAX_SPOTS = 8;
+export const MAX_QUEUE = 25;
+export const MAX_VISIBLE_QUEUE = 10;
+export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
+export const OPENING_TIMEOUT_MS = 45 * 1000;
+export const PING_TTL_MS = 10 * 60 * 1000;
+export const SYNC_RECOVERY_ALARM_MS = 15 * 1000;
+export const DISCORD_IS_COMPONENTS_V2 = 1 << 15; // 32768
+export const DISCORD_EPHEMERAL = 1 << 6; // 64
+
+export interface DiscordUser {
+  id: string;
+  username: string;
+  global_name?: string | null;
+  avatar?: string | null;
+}
+
+export interface DiscordMember {
+  user?: DiscordUser;
+  nick?: string | null;
+  avatar?: string | null;
+  permissions?: string;
+}
+
+export interface DiscordOption {
+  name: string;
+  type: number;
+  value?: string | number | boolean;
+  options?: DiscordOption[];
+  focused?: boolean;
+}
+
+export interface DiscordInteraction {
+  id: string;
+  application_id?: string;
+  type: number;
+  token: string;
+  guild_id?: string;
+  channel_id?: string;
+  channel?: { id?: string; type?: number };
+  app_permissions?: string;
+  member?: DiscordMember;
+  user?: DiscordUser;
+  message?: { id: string };
+  data?: {
+    name?: string;
+    custom_id?: string;
+    values?: string[];
+    options?: DiscordOption[];
+    components?: Array<{
+      type: number;
+      component?: { type: number; custom_id?: string; value?: string };
+      components?: Array<{ type: number; custom_id?: string; value?: string }>;
+    }>;
+  };
+}
