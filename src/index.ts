@@ -24,6 +24,7 @@ import {
 } from "./discord-security.ts";
 import {
   buildAddGuestModal,
+  buildAttachWebModal,
   buildEditChannelModal,
   buildEditSpotsModal,
   buildIgnRequiredPayload,
@@ -53,7 +54,9 @@ import {
   claimVerifiedIgn,
   clearVerifyChallenge,
   consumeVerifyAttempt,
+  extractWebRoomCode,
   handleWebApiRequest,
+  lookupDirectoryEntry,
   lookupVerifiedIgn,
   releaseVerifiedIgn,
   signWebToken,
@@ -136,6 +139,19 @@ function extractModalField(interaction: DiscordInteraction, customId: string): s
 function getRoomStub(env: Env, guildId: string, channelId: string): DurableObjectStub {
   const id = env.MAP_ROOMS.idFromName(`${guildId}:${channelId}`);
   return env.MAP_ROOMS.get(id);
+}
+
+function getRoomStubForId(
+  env: Env,
+  guildId: string,
+  channelId: string,
+  roomId?: string | null
+): DurableObjectStub {
+  if (roomId && /^w_[a-z0-9_-]{4,24}$/i.test(roomId)) {
+    const code = roomId.slice(2);
+    return env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName(`web:${code}`));
+  }
+  return getRoomStub(env, guildId, channelId);
 }
 
 function getProfileStub(env: Env, guildId: string): DurableObjectStub {
@@ -733,7 +749,89 @@ async function handleSlashCommand(
     return ephemeralReply(res.reply);
   }
 
+  if (sub.name === "attach") {
+    const linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
+    if (!linkedActor) return ignRequiredReply();
+    const channelType = interaction.channel?.type;
+    if (!hasBotPostPermission(interaction.app_permissions, channelType)) {
+      const sendPerm = isThreadChannel(channelType) ? "Send Messages in Threads" : "Send Messages";
+      return ephemeralReply(
+        `I need **View Channel** and **${sendPerm}** permissions in this channel.`
+      );
+    }
+    const rawCode = String(getOptionValue(sub.options, "code") ?? "").trim();
+    const code = extractWebRoomCode(rawCode);
+    if (!code) {
+      return ephemeralReply("Enter a valid MapleLounge room code or link (e.g. `ab12cd34`).");
+    }
+    const guildId = interaction.guild_id;
+    const channelId = interaction.channel_id;
+    const canAttachFiles = hasBotAttachPermission(interaction.app_permissions);
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+
+    if (ctx && appId && interaction.token) {
+      const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+      ctx.waitUntil(
+        (async () => {
+          let replyText = "Could not sync that web room. Please try again.";
+          try {
+            replyText = await attachWebRoomToDiscord(
+              env,
+              code,
+              guildId,
+              channelId,
+              interaction.id,
+              canAttachFiles
+            );
+          } catch (err) {
+            console.error("Deferred /map attach failed:", err);
+          }
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred /map attach reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(
+      await attachWebRoomToDiscord(env, code, guildId, channelId, interaction.id, canAttachFiles)
+    );
+  }
+
   return ephemeralReply("Unsupported subcommand.");
+}
+
+async function attachWebRoomToDiscord(
+  env: Env,
+  code: string,
+  guildId: string,
+  channelId: string,
+  interactionId: string,
+  canAttachFiles: boolean
+): Promise<string> {
+  const dirEntry = await lookupDirectoryEntry(env, code);
+  if (dirEntry && dirEntry.source === "discord") {
+    return "This room is already live in Discord.";
+  }
+  const doName = dirEntry?.doName ?? `web:${code}`;
+  if (!doName.startsWith("web:")) {
+    return "This room is already live in Discord.";
+  }
+  const webStub = env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName(doName));
+  const res = await sendRoomCommand(webStub, {
+    type: "attach_discord",
+    interactionId,
+    guildId,
+    channelId,
+    canAttachFiles
+  });
+  if (res.ok && res.state) {
+    await upsertDirectoryEntry(env, res.state, code, doName, false).catch(() => {});
+  }
+  return res.reply;
 }
 
 async function buildSignedDiscordWebLink(
@@ -742,8 +840,9 @@ async function buildSignedDiscordWebLink(
   actor: UserRef,
   isMod: boolean
 ): Promise<string> {
-  const code = buildDiscordWebRoomCode(state.guildId, state.channelId);
-  const doName = `${state.guildId}:${state.channelId}`;
+  const isWeb = state.source === "web" && Boolean(state.webCode);
+  const code = isWeb ? state.webCode! : buildDiscordWebRoomCode(state.guildId, state.channelId);
+  const doName = isWeb ? `web:${state.webCode}` : `${state.guildId}:${state.channelId}`;
   await upsertDirectoryEntry(env, state, code, doName, false);
   const token = await signWebToken(
     {
@@ -782,7 +881,7 @@ async function handleComponent(
     return Response.json(buildLinkIgnModal());
   }
 
-  const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
+  const stub = getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.roomId);
   const isMod = hasModPermission(interaction.member?.permissions);
   const sourceMessageId = interaction.message?.id;
 
@@ -813,10 +912,13 @@ async function handleComponent(
     if (parsed.action === "custom") {
       return Response.json(buildLauncherOpenModal(null));
     }
+    if (parsed.action === "attach") {
+      return Response.json(buildAttachWebModal());
+    }
     return ephemeralReply("Unknown action.");
   }
 
-  if (parsed.action === "pick" || parsed.action === "custom" || parsed.action === "ign") {
+  if (parsed.action === "pick" || parsed.action === "custom" || parsed.action === "ign" || parsed.action === "attach") {
     return ephemeralReply("Invalid button payload.");
   }
 
@@ -1331,6 +1433,106 @@ async function handleModalSubmit(
     return ephemeralReply(await launchThread());
   }
 
+  if (parsed.roomId === "launcher" && parsed.action === "attach_modal") {
+    const rawCode = extractModalField(interaction, "code").trim();
+    const code = extractWebRoomCode(rawCode);
+    if (!code) {
+      return ephemeralReply("Enter a valid MapleLounge room code or link (e.g. `ab12cd34`).");
+    }
+    const guildId = interaction.guild_id;
+    const parentChannelId = interaction.channel_id;
+    const canAttachFiles = hasBotAttachPermission(interaction.app_permissions);
+    const inThread = isThreadChannel(interaction.channel?.type);
+    const canCreateThread = !inThread && hasBotCreateThreadPermission(interaction.app_permissions);
+    if (!canCreateThread && !hasBotPostPermission(interaction.app_permissions, interaction.channel?.type)) {
+      return ephemeralReply(
+        "I need **View Channel** and **Send Messages** (or **Create Public Threads**) permissions here."
+      );
+    }
+
+    const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+    const runAttach = async (): Promise<string> => {
+      const dirEntry = await lookupDirectoryEntry(env, code);
+      if (dirEntry && dirEntry.source === "discord") {
+        return "This room is already live in Discord.";
+      }
+      const doName = dirEntry?.doName ?? `web:${code}`;
+      if (!doName.startsWith("web:")) return "This room is already live in Discord.";
+      const webStub = env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName(doName));
+      const state = await fetchRoomState(webStub);
+      if (!state || state.status !== "active") {
+        return "That MapleLounge web room was not found or is no longer active.";
+      }
+      if (state.messageId && state.channelId && state.channelId !== "web") {
+        return "This room is already synced to a Discord channel.";
+      }
+
+      if (canCreateThread) {
+        const threadName = `${state.mapName} — Ch.${state.ch} (${state.world})`;
+        let threadId: string;
+        try {
+          const created = await discord.createPublicThread(parentChannelId, threadName, 1440);
+          threadId = created.id;
+        } catch (err) {
+          if (err instanceof DiscordApiError && err.status === 403) {
+            return "Missing Discord permissions to create a thread here (**Create Public Threads** and **Send Messages in Threads**).";
+          }
+          console.error("Failed to create synced thread:", err);
+          return "Failed to create a thread for the synced queue. Please try again.";
+        }
+        const reply = await attachWebRoomToDiscord(
+          env,
+          code,
+          guildId,
+          threadId,
+          interaction.id,
+          canAttachFiles
+        );
+        const latest = await fetchRoomState(webStub);
+        if (!latest?.messageId || latest.channelId !== threadId) {
+          await discord.archiveThread(threadId).catch(() => {});
+          return reply;
+        }
+        await discord.addThreadMember(threadId, actor.id);
+        if (hasBotPostPermission(interaction.app_permissions, interaction.channel?.type)) {
+          await repostStickyLauncher(env, guildId, parentChannelId, discord).catch(() => {});
+        }
+        return `Synced **${state.mapName} (Ch. ${state.ch} · ${state.world})** into <#${threadId}>`;
+      }
+
+      return attachWebRoomToDiscord(
+        env,
+        code,
+        guildId,
+        parentChannelId,
+        interaction.id,
+        canAttachFiles
+      );
+    };
+
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+    if (ctx && appId && interaction.token) {
+      ctx.waitUntil(
+        (async () => {
+          let replyText = "Could not sync that web room. Please try again.";
+          try {
+            replyText = await runAttach();
+          } catch (err) {
+            console.error("Deferred attach_modal failed:", err);
+          }
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred attach_modal reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(await runAttach());
+  }
+
   if (parsed.action === "addign_modal" && parsed.roomId !== "launcher") {
     const rawIgn = extractModalField(interaction, "ign").trim();
     const rawSpot = extractModalField(interaction, "spot").trim();
@@ -1341,7 +1543,7 @@ async function handleModalSubmit(
     const guildId = interaction.guild_id;
     const channelId = interaction.channel_id;
     const roomId = parsed.roomId;
-    const stub = getRoomStub(env, guildId, channelId);
+    const stub = getRoomStubForId(env, guildId, channelId, roomId);
 
     const resolveGuestAndAdd = async (): Promise<string> => {
       const current = await fetchRoomState(stub);
@@ -1428,7 +1630,7 @@ async function handleModalSubmit(
   }
 
   if (parsed.action === "editspots_modal" && parsed.roomId !== "launcher") {
-    const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
+    const stub = getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.roomId);
     const current = await fetchRoomState(stub);
     if (!current || current.status !== "active" || current.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
@@ -1468,7 +1670,7 @@ async function handleModalSubmit(
 
   const rawCh = extractModalField(interaction, "ch").trim();
   const newCh = /^\d{1,2}$/.test(rawCh) ? Number(rawCh) : NaN;
-  const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
+  const stub = getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.roomId);
   const res = await sendRoomCommand(stub, {
     type: "edit_ch",
     interactionId: interaction.id,
@@ -1493,7 +1695,7 @@ async function handleEditorPage(url: URL, env: Env): Promise<Response> {
     );
   }
 
-  const stub = getRoomStub(env, payload.g, payload.c);
+  const stub = getRoomStubForId(env, payload.g, payload.c, payload.r);
   const state = await fetchRoomState(stub);
   if (!state || state.status !== "active" || state.roomId !== payload.r) {
     return new Response(
@@ -1561,7 +1763,7 @@ async function handleEditorSave(request: Request, env: Env): Promise<Response> {
     });
   }
 
-  const stub = getRoomStub(env, payload.g, payload.c);
+  const stub = getRoomStubForId(env, payload.g, payload.c, payload.r);
   const current = await fetchRoomState(stub);
   if (!current || current.status !== "active" || current.roomId !== payload.r) {
     return Response.json(

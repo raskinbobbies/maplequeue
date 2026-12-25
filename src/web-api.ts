@@ -196,6 +196,16 @@ export function buildWebRoomUrl(code: string, token?: string): string {
   return token ? `${base}?t=${encodeURIComponent(token)}` : base;
 }
 
+export function extractWebRoomCode(input: string): string | null {
+  const trimmed = String(input ?? "").trim();
+  if (!trimmed) return null;
+  const fromUrl = trimmed.match(/(?:[#/?&]queue\/|\/queue\/)([a-z0-9_-]{4,24})/i);
+  if (fromUrl?.[1]) return fromUrl[1].toLowerCase();
+  const bare = trimmed.replace(/^#/, "");
+  if (/^[a-z0-9_-]{4,24}$/i.test(bare)) return bare.toLowerCase();
+  return null;
+}
+
 export function getDirectoryStub(env: Env): DurableObjectStub {
   return env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName("global:web_directory"));
 }
@@ -381,6 +391,7 @@ export function sanitizeRoomForWeb(state: RoomState): RoomState {
   // Strip internal Discord attachment tracking fields before sending to browsers
   return {
     ...state,
+    discordLinked: Boolean(state.discordLinked || (state.source !== "web" && Boolean(state.messageId))),
     lastAttachmentId: null,
     lastAttachmentFilename: null
   };

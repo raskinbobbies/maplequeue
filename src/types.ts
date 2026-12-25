@@ -50,6 +50,7 @@ export interface RoomState {
   messageId: string | null;
   source?: "discord" | "web";
   webCode?: string | null;
+  discordLinked?: boolean;
   mapSlug: string;
   mapName: string;
   shortName: string;

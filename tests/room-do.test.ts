@@ -850,4 +850,117 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       globalThis.fetch = origFetch;
     }
   });
+
+  it("attaches an active web room to Discord, rejects double-attach, and syncs subsequent edits without pinging non-snowflake web users", async () => {
+    const preset = resolvePreset("rotting2")!;
+    const mock = makeMockDOState();
+
+    const posts: Array<{ channelId: string; content: string }> = [];
+    const patches: Array<{ msgId: string; body: string }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/messages/") && method === "PATCH") {
+        const msgId = url.split("/messages/")[1] ?? "";
+        const body = typeof init?.body === "string" ? init.body : "multipart";
+        patches.push({ msgId, body });
+        return Response.json({ id: msgId, attachments: [], components: [] });
+      }
+      if (url.endsWith("/messages") && method === "POST") {
+        const channelId = url.split("/channels/")[1]?.split("/messages")[0] ?? "";
+        const content = typeof init?.body === "string" ? init.body : "multipart";
+        posts.push({ channelId, content });
+        return Response.json({ id: `attached-msg-${posts.length}`, attachments: [], components: [] });
+      }
+      return new Response("not mocked", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "test-token" } as Env);
+      const openWeb = await sendCmd(roomDo, {
+        type: "open_web",
+        interactionId: "webopen:ab12cd34",
+        roomId: "w_ab12cd34",
+        webCode: "ab12cd34",
+        mapSlug: preset.slug,
+        mapName: preset.name,
+        shortName: preset.shortName,
+        ch: 15,
+        world: "Windia",
+        spots: preset.spots,
+        creator: { id: "web_leader1", name: "RaskinRobbi", ign: "RaskinRobbi", avatar: null }
+      });
+      expect(openWeb.ok).toBe(true);
+      expect(mock.getState()?.messageId).toBeNull();
+
+      const attached = await sendCmd(roomDo, {
+        type: "attach_discord",
+        interactionId: "attach-1",
+        guildId: "g-999",
+        channelId: "ch-888",
+        canAttachFiles: false
+      });
+      expect(attached.ok).toBe(true);
+      expect(posts.length).toBe(1);
+      expect(posts[0]?.channelId).toBe("ch-888");
+      expect(mock.getState()?.discordLinked).toBe(true);
+      expect(mock.getState()?.source).toBe("web");
+      expect(mock.getState()?.messageId).toBe("attached-msg-1");
+
+      // Double-attach rejected cleanly
+      const secondAttach = await sendCmd(roomDo, {
+        type: "attach_discord",
+        interactionId: "attach-2",
+        guildId: "g-777",
+        channelId: "ch-666",
+        canAttachFiles: false
+      });
+      expect(secondAttach.ok).toBe(false);
+      expect(secondAttach.reply).toContain("already synced");
+
+      // Subsequent web mutations sync to Discord card, and offering a spot to a web_ user does NOT emit a broken Discord ping
+      await sendCmd(roomDo, {
+        type: "join",
+        interactionId: "web-join-2",
+        roomId: "w_ab12cd34",
+        actor: { id: "web_waiter2", name: "MapleBuddy", ign: "MapleBuddy", avatar: null }
+      });
+      await sendCmd(roomDo, {
+        type: "fill",
+        interactionId: "web-fill-2",
+        roomId: "w_ab12cd34",
+        spotIndex: 1,
+        targetUserId: "web_waiter2",
+        actor: { id: "web_leader1", name: "RaskinRobbi", ign: "RaskinRobbi", avatar: null },
+        isMod: false
+      });
+      await mock.flushBackground();
+      expect(patches.some((p) => p.msgId === "attached-msg-1")).toBe(true);
+      // Only the initial board post happened — no broken <@web_waiter2> ping POST
+      expect(posts.length).toBe(1);
+
+      // Offering to a Discord snowflake user DOES send a Discord ping!
+      await sendCmd(roomDo, {
+        type: "join",
+        interactionId: "dc-join-3",
+        roomId: "w_ab12cd34",
+        actor: { id: "123456789012345678", name: "DiscordPal", ign: "DiscordPal", avatar: null }
+      });
+      await sendCmd(roomDo, {
+        type: "fill",
+        interactionId: "dc-fill-3",
+        roomId: "w_ab12cd34",
+        spotIndex: 2,
+        targetUserId: "123456789012345678",
+        actor: { id: "web_leader1", name: "RaskinRobbi", ign: "RaskinRobbi", avatar: null },
+        isMod: false
+      });
+      await mock.flushBackground();
+      expect(posts.some((p) => p.content.includes("<@123456789012345678>"))).toBe(true);
+      expect(posts.some((p) => p.content.includes("<@web_waiter2>"))).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

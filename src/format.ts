@@ -20,7 +20,7 @@ function formatBoardUser(user: {
   if (user.ign) {
     return `**${user.ign}**${badge}`;
   }
-  return `<@${user.id}>`;
+  return user.id.startsWith("web_") ? `**${user.name}**${badge}` : `<@${user.id}>`;
 }
 
 function formatLeaderHeader(state: RoomState): string {
@@ -32,7 +32,9 @@ function formatLeaderHeader(state: RoomState): string {
   const offered = state.spots.find((s) => s.pendingOffer?.user.id === state.leaderId)?.pendingOffer?.user;
   if (offered) return formatBoardUser(offered);
   if (state.leaderName) return `**${state.leaderName}**`;
-  return `<@${state.leaderId}>`;
+  return state.leaderId.startsWith("web_") || isGuestUserId(state.leaderId)
+    ? "**Leader**"
+    : `<@${state.leaderId}>`;
 }
 
 export interface DiscordComponent {
@@ -938,6 +940,12 @@ export function buildLauncherPayload(): DiscordMessagePayload {
               },
               {
                 type: 2, // Button
+                style: 2, // Secondary
+                label: "Sync Web Room",
+                custom_id: buildCustomId("launcher", "attach")
+              },
+              {
+                type: 2, // Button
                 style: 1, // Primary
                 label: "Link Maple IGN",
                 custom_id: buildCustomId("launcher", "ign")
@@ -947,6 +955,40 @@ export function buildLauncherPayload(): DiscordMessagePayload {
         ]
       }
     ]
+  };
+}
+
+export function buildAttachWebModal(): {
+  type: number;
+  data: {
+    custom_id: string;
+    title: string;
+    components: DiscordComponent[];
+  };
+} {
+  return {
+    type: 9, // MODAL
+    data: {
+      custom_id: buildCustomId("launcher", "attach_modal"),
+      title: "Sync MapleLounge Web Room",
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "code",
+              style: 1,
+              label: "Room code or MapleLounge link",
+              placeholder: "e.g. ab12cd34 or https://maplelounge.app/queue/ab12cd34",
+              min_length: 4,
+              max_length: 120,
+              required: true
+            }
+          ]
+        }
+      ]
+    }
   };
 }
 

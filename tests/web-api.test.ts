@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index.ts";
 import { createRoom } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
-import { buildDiscordWebRoomCode, signWebToken, WEB_TOKEN_TTL_MS } from "../src/web-api.ts";
+import { buildDiscordWebRoomCode, extractWebRoomCode, signWebToken, WEB_TOKEN_TTL_MS } from "../src/web-api.ts";
+import { parseCustomId } from "../src/discord-security.ts";
 import type { Env, RoomState } from "../src/types.ts";
 
 describe("MapleLounge Web Queue API", () => {
@@ -241,5 +242,15 @@ describe("MapleLounge Web Queue API", () => {
     );
     expect(authDc.status).toBe(200);
     expect(((await authDc.json()) as { state: RoomState }).state.ch).toBe(11);
+  });
+
+  it("extracts web room codes from bare codes and MapleLounge URLs and accepts attach custom_ids", () => {
+    expect(extractWebRoomCode("ab12cd34")).toBe("ab12cd34");
+    expect(extractWebRoomCode("  https://maplelounge.app/queue/AB12cd34?t=xyz  ")).toBe("ab12cd34");
+    expect(extractWebRoomCode("https://maplelounge.app/#queue/zy98xw76")).toBe("zy98xw76");
+    expect(extractWebRoomCode("not a valid code!")).toBeNull();
+    expect(parseCustomId("mq:launcher:attach")).toEqual({ roomId: "launcher", action: "attach" });
+    expect(parseCustomId("mq:launcher:attach_modal")).toEqual({ roomId: "launcher", action: "attach_modal" });
+    expect(parseCustomId("mq:w_ab12cd34:join")).toEqual({ roomId: "w_ab12cd34", action: "join" });
   });
 });

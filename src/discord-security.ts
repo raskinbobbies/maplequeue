@@ -193,6 +193,8 @@ const ACTIONS_NO_ARG = new Set([
   "close",
   "pick",
   "custom",
+  "attach",
+  "attach_modal",
   "ign",
   "ign_modal"
 ]);

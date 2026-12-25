@@ -66,6 +66,19 @@ const commands = [
       },
       {
         type: 1, // SUB_COMMAND
+        name: "attach",
+        description: "Sync an existing MapleLounge web queue room into this Discord channel",
+        options: [
+          {
+            type: 3, // STRING
+            name: "code",
+            description: "MapleLounge room code or link (e.g. ab12cd34)",
+            required: true
+          }
+        ]
+      },
+      {
+        type: 1, // SUB_COMMAND
         name: "ign",
         description: "Link your MapleStory Classic IGN to display your character avatar (leave blank to unlink)",
         options: [

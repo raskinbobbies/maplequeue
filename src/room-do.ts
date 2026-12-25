@@ -69,6 +69,13 @@ export type RoomCommand =
       isPublic?: boolean;
     }
   | {
+      type: "attach_discord";
+      interactionId: string;
+      guildId: string;
+      channelId: string;
+      canAttachFiles?: boolean;
+    }
+  | {
       type: "join";
       interactionId: string;
       roomId: string;
@@ -488,6 +495,7 @@ export class MapRoomDO extends DurableObject<Env> {
       type: "state",
       state: {
         ...state,
+        discordLinked: Boolean(state.discordLinked || (state.source !== "web" && Boolean(state.messageId))),
         lastAttachmentId: null,
         lastAttachmentFilename: null
       }
@@ -641,7 +649,8 @@ export class MapRoomDO extends DurableObject<Env> {
     promoted: { user: UserRef; spotIndex: number; spotLabel: string; offerExpiresAt?: number },
     now: number
   ): void {
-    if (state.source === "web" || !state.messageId) return;
+    if (!state.messageId || !state.channelId || state.channelId === "web") return;
+    if (promoted.user.id.startsWith("web_") || promoted.user.id.startsWith("guest_")) return;
     const earliest = Math.max(now, this.getBlockedUntil());
     const spot = state.spots[promoted.spotIndex];
     const markerTs = spot?.pendingOffer?.offeredAt ?? spot?.seatedAt ?? now;
@@ -2085,6 +2094,136 @@ export class MapRoomDO extends DurableObject<Env> {
     return res;
   }
 
+  private async handleAttachDiscord(
+    cmd: Extract<RoomCommand, { type: "attach_discord" }>
+  ): Promise<RoomCommandResponse> {
+    const now = Date.now();
+    const existing = this.reconcileExpiry(now);
+    if (!existing || existing.status !== "active") {
+      return {
+        ok: false,
+        reply: "That MapleLounge web room is no longer active or has expired."
+      };
+    }
+    if (existing.messageId && existing.channelId && existing.channelId !== "web") {
+      const jump =
+        existing.guildId && existing.guildId !== "web"
+          ? ` https://discord.com/channels/${existing.guildId}/${existing.channelId}/${existing.messageId}`
+          : "";
+      return {
+        ok: false,
+        reply: `This room is already synced to a Discord channel.${jump}`
+      };
+    }
+
+    const previewState: RoomState = {
+      ...existing,
+      guildId: cmd.guildId,
+      channelId: cmd.channelId,
+      discordLinked: true
+    };
+    const file =
+      cmd.canAttachFiles === false ? undefined : await this.tryRenderBoardImage(previewState);
+    const payload = buildBoardPayload(previewState, {
+      attachmentFilename: file?.filename
+    });
+    payload.nonce = cmd.interactionId;
+    payload.enforce_nonce = true;
+
+    let posted: DiscordMessageResult;
+    let postedWithImage = Boolean(file);
+    try {
+      posted = await this.postBoardWithAmbiguousRetry(cmd.channelId, payload, file);
+    } catch (err) {
+      if (file && isRecoverableImage4xx(err)) {
+        try {
+          const textPayload = buildBoardPayload(previewState);
+          textPayload.nonce = cmd.interactionId;
+          textPayload.enforce_nonce = true;
+          posted = await this.postBoardWithAmbiguousRetry(cmd.channelId, textPayload);
+          postedWithImage = false;
+        } catch (err2) {
+          const msg =
+            err2 instanceof DiscordApiError && err2.status === 403
+              ? "Missing permission to post in this channel (need View Channel and Send Messages / Send Messages in Threads)."
+              : "Failed to post the synced queue board to Discord. Please try again.";
+          return { ok: false, reply: msg };
+        }
+      } else {
+        const msg =
+          err instanceof DiscordApiError && err.status === 403
+            ? "Missing permission to post in this channel (need View Channel and Send Messages / Send Messages in Threads)."
+            : "Failed to post the synced queue board to Discord. Please try again.";
+        return { ok: false, reply: msg };
+      }
+    }
+
+    const finishedAt = Date.now();
+    const latest = this.reconcileExpiry(finishedAt);
+    if (!latest || latest.status !== "active" || (latest.messageId && latest.channelId !== "web")) {
+      await this.discord.deleteChannelMessage(cmd.channelId, posted.id).catch(() => {});
+      return {
+        ok: false,
+        reply:
+          latest && latest.messageId
+            ? "This room was already synced to Discord."
+            : "That MapleLounge web room closed before syncing completed."
+      };
+    }
+
+    const initialImageRetryAfter =
+      cmd.canAttachFiles === false || (file && !postedWithImage)
+        ? finishedAt + IMAGE_RETRY_COOLDOWN_MS
+        : 0;
+    const mutatedDuringPost = latest.revision !== existing.revision;
+    const attached: RoomState = {
+      ...latest,
+      guildId: cmd.guildId,
+      channelId: cmd.channelId,
+      messageId: posted.id,
+      discordLinked: true,
+      revision: latest.revision + 1,
+      updatedAt: finishedAt,
+      lastAttachmentId: postedWithImage ? posted.attachmentId : null,
+      lastAttachmentFilename:
+        postedWithImage && posted.attachmentId
+          ? (posted.attachmentFilename ?? file?.filename ?? null)
+          : null,
+      lastRenderedVisualRevision:
+        postedWithImage && posted.attachmentId ? existing.visualRevision : 0
+    };
+
+    const res: RoomCommandResponse = {
+      ok: true,
+      reply: `Synced **${attached.mapName}** (Ch. ${attached.ch} · ${attached.world}) with Discord!`,
+      state: attached
+    };
+    this.ctx.storage.transactionSync(() => {
+      this.saveState(attached);
+      this.saveMessageAttachment(
+        posted.id,
+        attached.lastAttachmentId,
+        attached.lastAttachmentFilename,
+        attached.lastRenderedVisualRevision,
+        finishedAt,
+        initialImageRetryAfter
+      );
+      if (mutatedDuringPost) {
+        this.enqueueBoardEdit(attached, finishedAt);
+      }
+      this.recordSeen(cmd.interactionId, res, finishedAt);
+    });
+    if (mutatedDuringPost) {
+      this.ctx.waitUntil(
+        this.armRecoveryAndSync(finishedAt).catch((err) => {
+          console.error("Post-attach resync failed:", err);
+        })
+      );
+    }
+    await this.rescheduleAlarm();
+    return res;
+  }
+
   private async executeCommand(cmd: RoomCommand): Promise<RoomCommandResponse> {
     const now = Date.now();
     const cached = this.lookupSeen(cmd.interactionId);
@@ -2092,6 +2231,10 @@ export class MapRoomDO extends DurableObject<Env> {
 
     if (cmd.type === "open") {
       return this.handleOpen(cmd);
+    }
+
+    if (cmd.type === "attach_discord") {
+      return this.handleAttachDiscord(cmd);
     }
 
     if (cmd.type === "open_web") {
@@ -2271,10 +2414,13 @@ export class MapRoomDO extends DurableObject<Env> {
     }
 
     const res: RoomCommandResponse = { ok: true, reply: outcome.reply, state: outcome.state };
+    const hasDiscordBoard = Boolean(
+      outcome.state.messageId && outcome.state.channelId && outcome.state.channelId !== "web"
+    );
 
     this.ctx.storage.transactionSync(() => {
       this.saveState(outcome.state);
-      if (outcome.state.source !== "web") {
+      if (hasDiscordBoard) {
         this.enqueueBoardEdit(outcome.state, now);
         if (outcome.promoted) {
           this.enqueuePromotionPing(cmd.interactionId, outcome.state, outcome.promoted, now);
@@ -2283,7 +2429,7 @@ export class MapRoomDO extends DurableObject<Env> {
       this.recordSeen(cmd.interactionId, res, now);
     });
 
-    if (outcome.state.source !== "web") {
+    if (hasDiscordBoard) {
       this.ctx.waitUntil(
         this.armRecoveryAndSync(now).catch((err) => {
           console.error("Post-commit sync failed:", err);
