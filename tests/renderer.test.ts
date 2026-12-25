@@ -126,8 +126,8 @@ describe("renderer and avatar fetcher", () => {
     // Curated 5 Classic World presets resolve cleanly
     expect(resolvePreset("pd3")?.slug).toBe("pd3");
     expect(resolvePreset("rs2")?.slug).toBe("rotting2");
-    expect(resolvePreset("golems3")?.slug).toBe("golems3");
-    expect(resolvePreset("golems4")?.slug).toBe("golems4");
+    expect(resolvePreset("sd3")?.slug).toBe("sleepy3");
+    expect(resolvePreset("sd4")?.slug).toBe("sleepy4");
     expect(resolvePreset("dv2")?.slug).toBe("dv2");
 
     // Smart positional keywords & explicit @x,y coordinates work on presets
@@ -171,17 +171,17 @@ describe("renderer and avatar fetcher", () => {
       return new Response(TINY_PNG, { status: 200 });
     }) as unknown as typeof fetch;
 
-    const gt3 = resolvePreset("golems3")!;
+    const sd3 = resolvePreset("sleepy3")!;
     let room = createRoom({
       roomId: "r-av",
       guildId: "g1",
       channelId: "c1",
-      mapSlug: gt3.slug,
-      mapName: gt3.name,
-      shortName: gt3.shortName,
+      mapSlug: sd3.slug,
+      mapName: sd3.name,
+      shortName: sd3.shortName,
       ch: 3,
       world: "Windia",
-      spots: gt3.spots,
+      spots: sd3.spots,
       creator: u("100000000000000001", "NitroPng", "a_0123456789abcdef0123456789abcdef"),
       now: 1000
     });
@@ -229,12 +229,12 @@ describe("renderer and avatar fetcher", () => {
       roomId: "r-tr",
       guildId: "g1",
       channelId: "c1",
-      mapSlug: gt3.slug,
-      mapName: gt3.name,
-      shortName: gt3.shortName,
+      mapSlug: sd3.slug,
+      mapName: sd3.name,
+      shortName: sd3.shortName,
       ch: 3,
       world: "Windia",
-      spots: gt3.spots,
+      spots: sd3.spots,
       creator: u("100000000000000001", "Trunc", "cccccccccccccccccccccccccccccccc"),
       now: 1000
     });
@@ -259,12 +259,12 @@ describe("renderer and avatar fetcher", () => {
       roomId: "r-cr",
       guildId: "g1",
       channelId: "c1",
-      mapSlug: gt3.slug,
-      mapName: gt3.name,
-      shortName: gt3.shortName,
+      mapSlug: sd3.slug,
+      mapName: sd3.name,
+      shortName: sd3.shortName,
       ch: 3,
       world: "Windia",
-      spots: gt3.spots,
+      spots: sd3.spots,
       creator: {
         id: "100000000000000001",
         name: "Jin",

@@ -33,31 +33,30 @@ export const MAP_PRESETS: readonly MapPreset[] = [
     ]
   },
   {
-    slug: "golems3",
-    mapId: "010001105",
-    aspect: 1.62,
-    name: "Golem's Temple III",
-    shortName: "GT3",
-    aliases: ["golems 3", "golem temple 3", "darkstone 3", "darkstone golem 3", "gt3", "dsg3"],
+    slug: "sleepy3",
+    mapId: "010005052",
+    aspect: 0.42,
+    name: "Sleepy Dungeon III",
+    shortName: "SD3",
+    aliases: ["sleepy dungeon 3", "sleepy3", "sd3", "darkstone 3", "darkstone golem 3"],
     spots: [
-      { label: "Top", x: 0.7, y: 0.35 },
-      { label: "Mid", x: 0.68, y: 0.57 },
-      { label: "Bot-Left", x: 0.24, y: 0.82 },
-      { label: "Bot-Right", x: 0.68, y: 0.8 }
+      { label: "Top", x: 0.54, y: 0.37 },
+      { label: "Mid", x: 0.54, y: 0.52 },
+      { label: "Lower", x: 0.54, y: 0.69 },
+      { label: "Bot", x: 0.5, y: 0.85 }
     ]
   },
   {
-    slug: "golems4",
-    mapId: "010001106",
-    aspect: 1.47,
-    name: "Golem's Temple IV",
-    shortName: "GT4",
-    aliases: ["golems 4", "golem temple 4", "darkstone 4", "darkstone golem 4", "gt4", "dsg4"],
+    slug: "sleepy4",
+    mapId: "010005053",
+    aspect: 0.53,
+    name: "Sleepy Dungeon IV",
+    shortName: "SD4",
+    aliases: ["sleepy dungeon 4", "sleepy4", "sd4", "darkstone 4", "darkstone golem 4"],
     spots: [
-      { label: "Top", x: 0.49, y: 0.38 },
-      { label: "Mid", x: 0.54, y: 0.54 },
-      { label: "Bot-Left", x: 0.24, y: 0.81 },
-      { label: "Bot-Right", x: 0.74, y: 0.81 }
+      { label: "Top", x: 0.35, y: 0.39 },
+      { label: "Mid", x: 0.35, y: 0.61 },
+      { label: "Bot", x: 0.5, y: 0.81 }
     ]
   },
   {
