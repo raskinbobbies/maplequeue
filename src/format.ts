@@ -261,7 +261,7 @@ export function buildBoardPayload(
 
   if (state.status === "active") {
     containerChildren.push({
-      type: 1, // ActionRow
+      type: 1, // ActionRow — player actions
       components: [
         {
           type: 2,
@@ -284,14 +284,25 @@ export function buildBoardPayload(
         {
           type: 2,
           style: 2,
-          label: "Manage",
-          custom_id: buildCustomId(state.roomId, "manage")
+          label: "My IGN",
+          custom_id: buildCustomId("launcher", "ign")
+        }
+      ]
+    });
+    containerChildren.push({
+      type: 1, // ActionRow — leader controls
+      components: [
+        {
+          type: 2,
+          style: 1, // Primary
+          label: "+ Add Player (IGN)",
+          custom_id: buildCustomId(state.roomId, "addign")
         },
         {
           type: 2,
           style: 2,
-          label: "Set IGN",
-          custom_id: buildCustomId("launcher", "ign")
+          label: "Manage",
+          custom_id: buildCustomId(state.roomId, "manage")
         }
       ]
     });
@@ -452,12 +463,6 @@ export function buildManagePanelPayload(state: RoomState): {
   rows.push({
     type: 1,
     components: [
-      {
-        type: 2,
-        style: 3, // Success (green)
-        label: "+ Add IGN",
-        custom_id: buildCustomId(state.roomId, "addign")
-      },
       {
         type: 2,
         style: 1, // Primary

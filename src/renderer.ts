@@ -125,6 +125,13 @@ function toGlyphText(raw: string, maxChars: number, fallback = "PLAYER"): string
   return ascii.slice(0, maxChars).trim() || fallback;
 }
 
+function fitTextScale(text: string, maxWidth: number, preferredScale: number, minScale = 0.52): number {
+  const len = Math.max(1, Array.from(text).length);
+  const neededWidth = len * 9.2 * preferredScale;
+  if (neededWidth <= maxWidth) return preferredScale;
+  return Math.max(minScale, Number(((maxWidth / (len * 9.2))).toFixed(2)));
+}
+
 function drawCrown(cx: number, cy: number, scale = 1): string {
   return `<g transform="translate(${(cx - 8 * scale).toFixed(1)} ${(cy - 6 * scale).toFixed(1)}) scale(${scale})">
     <path d="M1 10L2.5 3L6 6.5L8 1.5L10 6.5L13.5 3L15 10Z" fill="#ffd156" stroke="#7a4c00" stroke-width="1" stroke-linejoin="round"/>
@@ -327,7 +334,7 @@ export function buildTacticalCardSvg(
   const aspect = pngAsset
     ? pngAsset.width / Math.max(1, pngAsset.height)
     : preset?.aspect ?? 1.6;
-  const isTall = aspect < 1.1;
+  const isTall = aspect < 1.45;
 
   const defs: string[] = [
     `<linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#222633"/><stop offset="100%" stop-color="#171a24"/></linearGradient>`,
@@ -339,18 +346,19 @@ export function buildTacticalCardSvg(
   ];
 
   if (isTall) {
-    // 2-Column Tall-Map Tactical Card (left = full vertical minimap, right = avatar cards + waitlist rail)
+    // 2-Column Tactical Card: tightly framed minimap on left + large Avatar & IGN roster cards on right
     const paneX = 12;
     const paneY = 12;
-    const paneW = 248;
     const paneH = CANVAS_H - 24;
+    const pad = 12;
+    const maxH = paneH - pad * 2;
+    const naturalW = Math.round(maxH * Math.max(0.41, aspect));
+    const paneW = Math.max(176, Math.min(256, naturalW + pad * 2 + 12));
     layers.push(
       `<rect x="${paneX}" y="${paneY}" width="${paneW}" height="${paneH}" rx="9" fill="url(#cavernBg)" stroke="#444c61" stroke-width="1.2"/>`
     );
 
-    const pad = 12;
     const maxW = paneW - pad * 2;
-    const maxH = paneH - pad * 2;
     let mapW = maxW;
     let mapH = maxH;
     if (pngAsset) {
@@ -393,7 +401,7 @@ export function buildTacticalCardSvg(
       });
     }
 
-    // Spot avatars (occupied or pending offer) or numbered open pins directly on the tall minimap
+    // Spot avatars (occupied or pending offer) or numbered open pins directly on the minimap
     state.spots.forEach((spot, i) => {
       const col = SPOT_COLORS[i % SPOT_COLORS.length]!;
       const px = mapX + spot.x * mapW;
@@ -402,7 +410,7 @@ export function buildTacticalCardSvg(
       const isPending = !spot.occupant && Boolean(spot.pendingOffer);
       const isLead = spot.occupant !== null && spot.occupant.id === state.leaderId;
       if (shownUser) {
-        const avR = state.spots.length > 5 ? 12 : 16;
+        const avR = state.spots.length > 5 ? 14 : 19;
         const ringColor = isPending ? "#f0b232" : col;
         const av = drawCircularAvatar(
           `tav-${i}`,
@@ -425,27 +433,27 @@ export function buildTacticalCardSvg(
         const bx = px + avR - 3;
         const by = py + avR - 3;
         layers.push(
-          `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="7.5" fill="${ringColor}" stroke="#141822" stroke-width="1.6"/>`,
-          drawVectorText(String(i + 1), bx, by, 0.56, "#ffffff", 2)
+          `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="8" fill="${ringColor}" stroke="#141822" stroke-width="1.6"/>`,
+          drawVectorText(String(i + 1), bx, by, 0.58, "#ffffff", 2)
         );
       } else {
         layers.push(
-          `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="11" fill="#17825e" stroke="#87ecc1" stroke-width="1.8" stroke-dasharray="3 2"/>`,
-          drawVectorText(String(i + 1), px, py, 0.72, "#baffd8", 2)
+          `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="12" fill="#17825e" stroke="#87ecc1" stroke-width="1.8" stroke-dasharray="3 2"/>`,
+          drawVectorText(String(i + 1), px, py, 0.76, "#baffd8", 2)
         );
       }
     });
 
-    // Right column: visual avatar grid (1 col for <=4 spots, 2 cols for 5-8 spots) + waitlist rail
-    const rightX = paneX + paneW + 14;
+    // Right column: big Avatar + IGN roster cards (1 col for <=4 spots, 2 cols for 5-8 spots) + waitlist rail
+    const rightX = paneX + paneW + 12;
     const rightW = CANVAS_W - rightX - 12;
-    const railH = 54;
-    const gridH = CANVAS_H - 24 - railH - 10;
+    const railH = 46;
+    const gridH = CANVAS_H - 24 - railH - 8;
     const cols = state.spots.length > 4 ? 2 : 1;
     const rows = Math.ceil(state.spots.length / cols);
-    const gap = 8;
+    const gap = 7;
     const cellW = (rightW - gap * (cols - 1)) / cols;
-    const cellH = Math.min(62, (gridH - gap * (rows - 1)) / Math.max(1, rows));
+    const cellH = Math.min(82, Math.floor((gridH - gap * (rows - 1)) / Math.max(1, rows)));
     const gridStartY = 12 + Math.max(0, (gridH - (rows * cellH + (rows - 1) * gap)) / 2);
 
     state.spots.forEach((spot, i) => {
@@ -465,24 +473,22 @@ export function buildTacticalCardSvg(
       const cardStroke = spot.occupant ? "#383f52" : isPending ? "#f0b232" : "#2f7a5c";
 
       layers.push(
-        `<rect x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" width="${cellW.toFixed(1)}" height="${cellH.toFixed(1)}" rx="8" fill="${cardFill}" stroke="${cardStroke}" stroke-width="1.2" ${spot.occupant ? "" : 'stroke-dasharray="4 3"'}/>`,
+        `<rect x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" width="${cellW.toFixed(1)}" height="${cellH.toFixed(1)}" rx="9" fill="${cardFill}" stroke="${cardStroke}" stroke-width="1.2" ${spot.occupant ? "" : 'stroke-dasharray="4 3"'}/>`,
         `<rect x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" width="5" height="${cellH.toFixed(1)}" rx="2.5" fill="${accent}"/>`
       );
 
-      // Spot number badge
       const midY = cy + cellH / 2;
-      layers.push(
-        `<circle cx="${(cx + 22).toFixed(1)}" cy="${midY.toFixed(1)}" r="10.5" fill="${accent}"/>`,
-        drawVectorText(String(i + 1), cx + 22, midY, 0.7, "#ffffff", 2)
-      );
-
-      // Circular Discord / ClassicRank avatar
-      const avR = Math.min(18, cellH * 0.34);
-      const avX = cx + 56;
+      // Large circular avatar with spot number badge tucked at bottom-right
+      const avR =
+        cols === 1
+          ? Math.min(25, Math.floor(cellH * 0.39))
+          : Math.min(22, Math.floor(cellH * 0.32));
+      const avX = cx + 14 + avR;
+      const avY = isLead ? midY + 3 : midY;
       const av = drawCircularAvatar(
         `sav-${i}`,
         avX,
-        midY,
+        avY,
         avR,
         shownUser,
         shownUser ? avatars.get(shownUser.id) : undefined,
@@ -493,24 +499,39 @@ export function buildTacticalCardSvg(
       if (av.defs) defs.push(av.defs);
       layers.push(av.body);
 
-      // Crisp vector spot label + player name (prefers linked IGN over Discord nick)
-      const textX = avX + avR + 12;
-      const maxChars = cols === 2 ? 9 : 18;
+      const badgeR = cols === 1 ? 9.5 : 8.5;
+      const bx = avX + avR - 3;
+      const by = avY + avR - 4;
+      layers.push(
+        `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${badgeR}" fill="${accent}" stroke="#171a24" stroke-width="1.8"/>`,
+        drawVectorText(String(i + 1), bx, by, cols === 1 ? 0.66 : 0.6, "#ffffff", 2)
+      );
+
+      // Large, bold auto-fitted Spot label + Hero IGN filling the right side cleanly
+      const textX = avX + avR + (cols === 1 ? 16 : 11);
+      const availTextW = Math.max(52, cx + cellW - textX - 10);
+      const maxChars = cols === 2 ? 12 : 16;
       const spotText = toGlyphText(spot.label, maxChars, `SPOT ${i + 1}`);
       const whoText = spot.occupant
         ? toGlyphText(spot.occupant.ign || spot.occupant.name, maxChars, `P${i + 1}`)
         : isPending && shownUser
           ? toGlyphText(`CLAIM ${shownUser.ign || shownUser.name}`, maxChars, "CLAIMING")
           : "OPEN SPOT";
+
+      const spotScale = fitTextScale(spotText, availTextW, cols === 1 ? 0.94 : 0.78, 0.52);
+      const whoScale = fitTextScale(whoText, availTextW, cols === 1 ? 1.55 : 1.15, 0.58);
+      const labelY = midY - (cols === 1 ? 14 : 11);
+      const whoY = midY + (cols === 1 ? 9 : 8);
+
       layers.push(
-        drawVectorText(spotText, textX, midY - 7, 0.68, "#f2f3f5", 1.85, "left"),
+        drawVectorText(spotText, textX, labelY, spotScale, "#b8bfcc", 1.85, "left"),
         drawVectorText(
           whoText,
           textX,
-          midY + 8,
-          0.62,
-          spot.occupant ? (isLead ? "#ffd156" : "#b5c2ff") : isPending ? "#ffd156" : "#57f287",
-          1.75,
+          whoY,
+          whoScale,
+          spot.occupant ? (isLead ? "#ffd156" : "#f2f3f5") : isPending ? "#ffd156" : "#57f287",
+          2.1,
           "left"
         )
       );
