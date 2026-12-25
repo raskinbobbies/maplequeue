@@ -554,7 +554,13 @@ export async function handleWebApiRequest(
   }
 
   if (request.method === "POST" && url.pathname === "/api/web/verify/submit") {
-    let body: { ownerId?: string; ign?: string; world?: string; imageDataUrl?: string };
+    let body: {
+      ownerId?: string;
+      ign?: string;
+      world?: string;
+      imageDataUrl?: string;
+      geminiApiKey?: string;
+    };
     try {
       body = (await request.json()) as typeof body;
     } catch {
@@ -575,6 +581,22 @@ export async function handleWebApiRequest(
         400
       );
     }
+    const rawUserKey = typeof body.geminiApiKey === "string" ? body.geminiApiKey.trim() : "";
+    const effectiveGeminiKey =
+      rawUserKey && /^[A-Za-z0-9_-]{20,128}$/.test(rawUserKey)
+        ? rawUserKey
+        : env.GEMINI_API_KEY;
+    if (!effectiveGeminiKey) {
+      return jsonWithCors(
+        request,
+        {
+          ok: false,
+          code: "NO_API_KEY",
+          error: "Add your free Gemini API key in Settings first to verify your IGN screenshot."
+        },
+        400
+      );
+    }
 
     const attempt = await consumeVerifyAttempt(env, ownerId, rawIgn, world);
     if (!attempt.ok) {
@@ -590,7 +612,7 @@ export async function handleWebApiRequest(
       parsedImg.mime,
       attempt.challenge.ign,
       attempt.challenge.code,
-      env.GEMINI_API_KEY
+      effectiveGeminiKey
     );
     if (!vision.ok) {
       return jsonWithCors(request, { ok: false, error: vision.reason }, 200);

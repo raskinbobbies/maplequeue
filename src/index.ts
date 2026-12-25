@@ -454,6 +454,11 @@ async function handleSlashCommand(
       );
     }
 
+    if (!env.GEMINI_API_KEY) {
+      return ephemeralReply(
+        `Verify **${profile.ign}** (${profile.world}) in ~15 seconds on **https://maplelounge.app** using your own free Gemini key (click your IGN in the top-right → **Verify IGN**).`
+      );
+    }
     const attachmentId = getOptionValue(sub.options, "screenshot");
     if (!attachmentId || typeof attachmentId !== "string") {
       const challenge = await startVerifyChallenge(env, ownerId, profile.ign, profile.world);

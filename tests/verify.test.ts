@@ -315,8 +315,9 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
       const startData = (await startRes.json()) as { ok: boolean; code: string };
       expect(startData.code).toBe("ML-7392");
 
-      // 2. Submit speech-bubble screenshot -> verified + signed verifiedToken returned!
-      const subRes = await worker.fetch(
+      // 2. Submit speech-bubble screenshot with BYOK user Gemini key (no server key required!) -> verified + signed verifiedToken!
+      const envNoServerKey = { ...env, GEMINI_API_KEY: undefined } as unknown as Env;
+      const missingKeyRes = await worker.fetch(
         new Request("https://queue.maplelounge.app/api/web/verify/submit", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -327,7 +328,23 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
             imageDataUrl: TINY_PNG_URI
           })
         }),
-        env
+        envNoServerKey
+      );
+      expect(missingKeyRes.status).toBe(400);
+
+      const subRes = await worker.fetch(
+        new Request("https://queue.maplelounge.app/api/web/verify/submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ownerId: "web:realowner",
+            ign: "RaskinRobbi",
+            world: "Windia",
+            imageDataUrl: TINY_PNG_URI,
+            geminiApiKey: "AIzaSyTestUserProvidedKey1234567890"
+          })
+        }),
+        envNoServerKey
       );
       expect(subRes.status).toBe(200);
       const subData = (await subRes.json()) as { ok: boolean; verified: boolean; verifiedToken: string };
