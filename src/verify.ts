@@ -10,7 +10,11 @@ const ALLOWED_DISCORD_ATTACHMENT_HOSTS = new Set([
   "media.discordapp.net"
 ]);
 
-const GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.0-flash-lite"] as const;
+const GEMINI_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-2.5-flash-lite"
+] as const;
 
 export type VerifyImageMime = "image/png" | "image/jpeg" | "image/webp";
 
@@ -33,6 +37,7 @@ export interface VerifyChallenge {
 export interface VisionCheckResult {
   ok: boolean;
   reason: string;
+  code?: string;
   detectedNameplate?: string;
   detectedSpeech?: string;
 }
@@ -284,29 +289,47 @@ export async function verifyScreenshotWithGemini(
     '- "reason": string — short 1-sentence note if anything is missing, covered, or mismatched.'
   ].join("\n");
 
-  const body = JSON.stringify({
-    contents: [
-      {
-        parts: [
-          { text: prompt },
-          {
-            inline_data: {
-              mime_type: mime,
-              data: uint8ToBase64(imageBytes)
-            }
-          }
-        ]
-      }
-    ],
-    generationConfig: {
-      temperature: 0,
-      maxOutputTokens: 220,
-      responseMimeType: "application/json"
+  const encodedImage = uint8ToBase64(imageBytes);
+  const responseSchema = {
+    type: "OBJECT",
+    required: ["isGameScreenshot", "sameCharacter", "detectedNameplate", "detectedSpeech", "reason"],
+    properties: {
+      isGameScreenshot: { type: "BOOLEAN" },
+      sameCharacter: { type: "BOOLEAN" },
+      detectedNameplate: { type: "STRING" },
+      detectedSpeech: { type: "STRING" },
+      reason: { type: "STRING" }
     }
-  });
+  };
 
   let lastStatus = 0;
   for (const model of GEMINI_MODELS) {
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0,
+      maxOutputTokens: 1024,
+      responseMimeType: "application/json",
+      responseSchema
+    };
+    if (model.startsWith("gemini-3.")) {
+      generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
+    }
+    const body = JSON.stringify({
+      contents: [
+        {
+          parts: [
+            { text: prompt },
+            {
+              inline_data: {
+                mime_type: mime,
+                data: encodedImage
+              }
+            }
+          ]
+        }
+      ],
+      generationConfig
+    });
+
     let res: Response;
     try {
       res = await fetchImpl(
@@ -318,7 +341,7 @@ export async function verifyScreenshotWithGemini(
             "x-goog-api-key": apiKey.trim()
           },
           body,
-          signal: AbortSignal.timeout(12000)
+          signal: AbortSignal.timeout(20000)
         }
       );
     } catch {
@@ -327,12 +350,35 @@ export async function verifyScreenshotWithGemini(
     }
 
     lastStatus = res.status;
-    if (res.status === 429 || res.status === 503 || res.status === 404) {
-      continue;
-    }
     if (!res.ok) {
+      const errJson = (await res.json().catch(() => null)) as {
+        error?: { message?: string; status?: string; details?: Array<{ reason?: string }> };
+      } | null;
+      const errMsg = String(errJson?.error?.message ?? "");
+      const hasKeyReason = errJson?.error?.details?.some((d) => d?.reason === "API_KEY_INVALID");
+      const isBadKey =
+        res.status === 401 ||
+        hasKeyReason ||
+        /api[_\s-]?key[_\s-]?(?:not[_\s-]?valid|invalid|expired|missing)/i.test(errMsg);
+      if (isBadKey) {
+        return {
+          ok: false,
+          code: "INVALID_API_KEY",
+          reason: "Your Gemini API key was rejected by Google. Check it in Settings."
+        };
+      }
+      if (
+        res.status === 429 ||
+        res.status === 500 ||
+        res.status === 503 ||
+        res.status === 404 ||
+        res.status === 403
+      ) {
+        continue;
+      }
       return {
         ok: false,
+        code: "GEMINI_ERROR",
         reason: "Verification service returned an error. Please try again in a moment."
       };
     }
@@ -345,7 +391,7 @@ export async function verifyScreenshotWithGemini(
     if (!jsonMatch) {
       return {
         ok: false,
-        reason: "Could not read the screenshot clearly. Try cropping closer to your character and speech bubble."
+        reason: "Could not read the screenshot clearly. Try showing your character and speech bubble clearly."
       };
     }
     try {
@@ -361,6 +407,7 @@ export async function verifyScreenshotWithGemini(
 
   return {
     ok: false,
+    code: lastStatus === 429 ? "GEMINI_RATE_LIMIT" : "GEMINI_UNAVAILABLE",
     reason:
       lastStatus === 429
         ? "Verification is briefly rate-limited. Please try again in 30 seconds."

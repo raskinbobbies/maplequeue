@@ -626,7 +626,15 @@ export async function handleWebApiRequest(
       effectiveGeminiKey
     );
     if (!vision.ok) {
-      return jsonWithCors(request, { ok: false, error: vision.reason }, 200);
+      return jsonWithCors(
+        request,
+        {
+          ok: false,
+          ...(vision.code ? { code: vision.code } : { verified: false }),
+          error: vision.reason
+        },
+        200
+      );
     }
 
     const claimed = await claimVerifiedIgn(env, attempt.challenge.ign, world, ownerId);

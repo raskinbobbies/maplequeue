@@ -83,13 +83,13 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
       ).ok
     ).toBe(false);
 
-    // Gemini fallback from 429 on 2.5-flash-lite -> 200 on 2.0-flash-lite
+    // Gemini fallback from 429 on 3.5-flash-lite -> 200 on 3.1-flash-lite
     const modelsCalled: string[] = [];
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       modelsCalled.push(url);
       expect((init?.headers as Record<string, string>)["x-goog-api-key"]).toBe("test-gemini-key");
-      if (url.includes("gemini-2.5-flash-lite")) {
+      if (url.includes("gemini-3.5-flash-lite")) {
         return new Response("rate limited", { status: 429 });
       }
       return Response.json({
