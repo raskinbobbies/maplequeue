@@ -72,6 +72,21 @@ export const MAP_PRESETS: readonly MapPreset[] = [
       { label: "Bot-Left", x: 0.28, y: 0.89 },
       { label: "Bot-Right", x: 0.74, y: 0.89 }
     ]
+  },
+  {
+    slug: "tomb",
+    mapId: "010006161",
+    aspect: 1.17,
+    name: "Dilapidated Tomb",
+    shortName: "Tomb",
+    aliases: ["dilapidated tomb", "dilapidated", "tomb", "dt", "forgotten hollow"],
+    spots: [
+      { label: "Top", x: 0.56, y: 0.28 },
+      { label: "Mid-Left", x: 0.37, y: 0.46 },
+      { label: "Lower-Left", x: 0.26, y: 0.65 },
+      { label: "Lower-Right", x: 0.65, y: 0.7 },
+      { label: "Bot", x: 0.5, y: 0.9 }
+    ]
   }
 ];
 

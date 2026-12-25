@@ -152,12 +152,13 @@ describe("renderer and avatar fetcher", () => {
     const svg = buildTacticalCardSvg(customRoom, badAvatars, {});
     expect(svg).not.toContain("data:image/svg+xml");
 
-    // Curated 5 Classic World presets resolve cleanly
+    // Curated 6 Classic World presets resolve cleanly
     expect(resolvePreset("pd3")?.slug).toBe("pd3");
     expect(resolvePreset("rs2")?.slug).toBe("rotting2");
     expect(resolvePreset("sd3")?.slug).toBe("sleepy3");
     expect(resolvePreset("sd4")?.slug).toBe("sleepy4");
     expect(resolvePreset("dv2")?.slug).toBe("dv2");
+    expect(resolvePreset("dilapidated tomb")?.slug).toBe("tomb");
 
     // Smart positional keywords & explicit @x,y coordinates work on presets
     const threeSpots = parseCustomPlatforms("Top, Mid, Bot", rot2);
