@@ -45,4 +45,4 @@ npm test
    ```bash
    DISCORD_APPLICATION_ID=... DISCORD_BOT_TOKEN=... DISCORD_GUILD_ID=... npm run register
    ```
-6. Point **Interactions Endpoint URL** to `https://<your-worker>.workers.dev/interactions`.
+6. Point **Interactions Endpoint URL** to `https://queue.maplelounge.app/interactions` (or your Worker custom domain).
