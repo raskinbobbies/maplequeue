@@ -1386,7 +1386,10 @@ export async function handleWebApiRequest(
         ok: result.ok,
         reply: sanitizeWebReply(result.reply, state, latestState),
         state: sanitizeRoomForWeb(latestState),
-        userId: opaqueRoomUserId(latestState, actor.id),
+        userId:
+          result.ok || latestState.publicAliases?.[actor.id]
+            ? opaqueRoomUserId(latestState, actor.id)
+            : null,
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})
       },
       result.ok ? 200 : 400

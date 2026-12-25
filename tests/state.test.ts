@@ -299,11 +299,25 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
 
     // Leadership can NEVER be passed to a non-Discord guest, nor auto-passed on Leader leave
     expect(passLeader(room, "guest_asianeu", "1", false, 1500).ok).toBe(false);
+    // Also add a guest to the front of the waitlist before Leader leaves
+    room = mustOk(
+      addGuestPlayer(
+        room,
+        { id: "guest_queued", name: "QueuedGuest", avatar: null, ign: "QueuedGuest" },
+        null,
+        "1",
+        false,
+        1550
+      )
+    );
     room = mustOk(leaveRoom(room, "1", 1600));
     expect(room.leaderId).toBeNull();
-    // Joining a leaderless room that only has guests seated restores leadership so it can never be stranded
+    // Joining a leaderless room that only has guests (seated AND first in queue) restores leadership & full manage/close permissions
     room = mustOk(joinQueue(room, u("1", "Lead"), 1700));
     expect(room.leaderId).toBe("1");
+    expect(canManageRoom(room, "1", false)).toBe(true);
+    const closed = closeRoom(room, "1", false, 1800);
+    expect(closed.ok).toBe(true);
   });
 
   it("allows Discord Admins/Mods to claim Party Leader and blocks non-admins", () => {

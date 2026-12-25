@@ -109,11 +109,11 @@ function visibleQueueSignature(state: RoomState): string {
 
 export function isRoomLeader(state: RoomState, userId: string): boolean {
   if (!state.leaderId || state.leaderId !== userId) return false;
-  // Leader must still be a current seated member (or #1 in queue / active offer if all spots are vacant)
+  // Leader must still be a current seated member (or first real player in queue / active offer if no real players are seated)
   if (state.spots.some((s) => s.occupant?.id === userId)) return true;
-  const anySeated = state.spots.some((s) => s.occupant !== null);
+  const anySeated = state.spots.some((s) => s.occupant !== null && !isGuestUserId(s.occupant.id));
   if (anySeated) return false;
-  if (state.queue[0]?.user.id === userId) return true;
+  if (state.queue.find((q) => !isGuestUserId(q.user.id))?.user.id === userId) return true;
   return state.spots.some((s) => s.pendingOffer?.user.id === userId);
 }
 
