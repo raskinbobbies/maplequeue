@@ -51,6 +51,7 @@ export interface RoomState {
   source?: "discord" | "web";
   webCode?: string | null;
   discordLinked?: boolean;
+  publicSalt?: string;
   mapSlug: string;
   mapName: string;
   shortName: string;
@@ -96,10 +97,12 @@ export interface Env {
 }
 
 export const MAX_SPOTS = 8;
+export const MAX_CHANNEL = 40;
 export const MAX_QUEUE = 25;
 export const MAX_VISIBLE_QUEUE = 10;
 export const MAX_VISUAL_QUEUE = 5;
 export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
+export const CLOSED_ROOM_PURGE_MS = 24 * 60 * 60 * 1000;
 export const OFFER_TTL_MS = 3 * 60 * 1000;
 export const OPENING_TIMEOUT_MS = 45 * 1000;
 export const PING_TTL_MS = 10 * 60 * 1000;

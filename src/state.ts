@@ -1,5 +1,5 @@
 import type { PresetSpot, RoomState, UserRef, World } from "./types.ts";
-import { MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
+import { MAX_CHANNEL, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
 import { isGuestUserId, sanitizeLabel, validateAvatarHash } from "./discord-security.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
@@ -179,6 +179,111 @@ function ensureLeaderWhenSeated(state: RoomState, user: UserRef): void {
   }
 }
 
+export function generatePublicSalt(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+export function opaqueRoomUserId(publicSalt: string | undefined, userId: string): string {
+  if (!userId || isGuestUserId(userId)) return userId;
+  const input = `${publicSalt || "ml"}:${userId}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + ((i * 31) & 0xff)), 0x85ebca6b) >>> 0;
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 0x7feb352d) >>> 0;
+  h2 = Math.imul(h2 ^ (h2 >>> 15), 0x846ca68b) >>> 0;
+  return `p_${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+export function resolveRealRoomUserId(state: RoomState, rawTargetId: string): string {
+  if (!rawTargetId || isGuestUserId(rawTargetId)) return rawTargetId;
+  const salt = state.publicSalt;
+  const ids = new Set<string>();
+  if (state.leaderId) ids.add(state.leaderId);
+  for (const s of state.spots) {
+    if (s.occupant) ids.add(s.occupant.id);
+    if (s.pendingOffer) ids.add(s.pendingOffer.user.id);
+  }
+  for (const q of state.queue) ids.add(q.user.id);
+  if (ids.has(rawTargetId)) return rawTargetId;
+  for (const realId of ids) {
+    if (opaqueRoomUserId(salt, realId) === rawTargetId) return realId;
+  }
+  return rawTargetId;
+}
+
+function sanitizeWebUser(salt: string | undefined, user: UserRef): UserRef {
+  return {
+    id: opaqueRoomUserId(salt, user.id),
+    name: user.ign || user.name,
+    avatar: null,
+    ...(user.ign ? { ign: user.ign } : {}),
+    ...(user.maplePhotoUrl ? { maplePhotoUrl: user.maplePhotoUrl } : {}),
+    ...(user.verified ? { verified: true } : {})
+  };
+}
+
+export function serializeRoomForWeb(state: RoomState): RoomState {
+  const salt = state.publicSalt;
+  const discordLinked = Boolean(
+    state.discordLinked || (state.source !== "web" && Boolean(state.messageId))
+  );
+  return {
+    roomId: state.roomId,
+    guildId: "",
+    channelId: "",
+    messageId: null,
+    source: state.source === "web" ? "web" : "discord",
+    webCode: state.webCode ?? null,
+    discordLinked,
+    mapSlug: state.mapSlug,
+    mapName: state.mapName,
+    shortName: state.shortName,
+    ch: state.ch,
+    world: state.world,
+    leaderId: state.leaderId ? opaqueRoomUserId(salt, state.leaderId) : null,
+    leaderName: state.leaderName ?? null,
+    spots: state.spots.map((s) => ({
+      index: s.index,
+      label: s.label,
+      x: s.x,
+      y: s.y,
+      occupant: s.occupant ? sanitizeWebUser(salt, s.occupant) : null,
+      seatedAt: s.seatedAt,
+      pendingOffer: s.pendingOffer
+        ? {
+            user: sanitizeWebUser(salt, s.pendingOffer.user),
+            offeredAt: s.pendingOffer.offeredAt,
+            expiresAt: s.pendingOffer.expiresAt
+          }
+        : null
+    })),
+    queue: state.queue.map((q) => ({
+      user: sanitizeWebUser(salt, q.user),
+      joinedAt: q.joinedAt,
+      ...(q.preferredSpots && q.preferredSpots.length > 0
+        ? { preferredSpots: [...q.preferredSpots] }
+        : {})
+    })),
+    status: state.status,
+    revision: state.revision,
+    visualRevision: state.visualRevision,
+    lastAttachmentId: null,
+    lastAttachmentFilename: null,
+    lastRenderedVisualRevision: 0,
+    createdAt: state.createdAt,
+    updatedAt: state.updatedAt,
+    expiresAt: state.expiresAt
+  };
+}
+
 export function createRoom(input: CreateRoomInput): RoomState {
   const spots = input.spots.slice(0, MAX_SPOTS);
   if (spots.length === 0) {
@@ -190,10 +295,11 @@ export function createRoom(input: CreateRoomInput): RoomState {
     guildId: input.guildId,
     channelId: input.channelId,
     messageId: null,
+    publicSalt: generatePublicSalt(),
     mapSlug: input.mapSlug,
     mapName: sanitizeLabel(input.mapName, 56) || "Custom Map",
     shortName: sanitizeLabel(input.shortName, 16) || "Map",
-    ch: Math.max(1, Math.min(99, Math.trunc(input.ch))),
+    ch: Math.max(1, Math.min(MAX_CHANNEL, Math.trunc(input.ch))),
     world: input.world,
     leaderId: creator.id,
     leaderName: creator.ign || creator.name,
@@ -969,8 +1075,8 @@ export function editChannel(
   if (!canManageRoom(state, actorId, isMod)) {
     return { ok: false, error: "Only the Leader or a Mod can change the channel." };
   }
-  if (!Number.isInteger(newCh) || newCh < 1 || newCh > 99) {
-    return { ok: false, error: "Channel must be a whole number from 1 to 99." };
+  if (!Number.isInteger(newCh) || newCh < 1 || newCh > MAX_CHANNEL) {
+    return { ok: false, error: `Channel must be a whole number from 1 to ${MAX_CHANNEL}.` };
   }
   if (state.ch === newCh) {
     return { ok: false, error: `Channel is already Ch. ${newCh}.` };

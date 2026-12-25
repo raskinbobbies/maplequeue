@@ -1,9 +1,15 @@
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
+import { MAX_CHANNEL } from "./types.ts";
 import { MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import { MAP_PNG_ASSETS } from "./map-assets.ts";
 import { lookupClassicRankCharacter, IGN_RE } from "./classicrank.ts";
 import { sanitizeLabel } from "./discord-security.ts";
-import { canManageRoom } from "./state.ts";
+import {
+  canManageRoom,
+  opaqueRoomUserId,
+  resolveRealRoomUserId,
+  serializeRoomForWeb
+} from "./state.ts";
 import {
   parseBase64DataUrl,
   signVerifiedIgnToken,
@@ -192,7 +198,8 @@ export function buildDiscordWebRoomCode(guildId: string, channelId: string): str
 }
 
 export function buildWebRoomUrl(code: string, token?: string): string {
-  const base = `${WEB_APP_ORIGIN}/queue/${encodeURIComponent(code)}`;
+  // Put personal signed tokens directly in the URL fragment (#) so they never hit server logs
+  const base = `${WEB_APP_ORIGIN}/#queue/${encodeURIComponent(code)}`;
   return token ? `${base}?t=${encodeURIComponent(token)}` : base;
 }
 
@@ -257,6 +264,19 @@ export async function releaseVerifiedIgn(
   await getDirectoryStub(env)
     .fetch(
       `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}&ownerId=${encodeURIComponent(ownerId)}${force ? "&force=1" : ""}`,
+      { method: "DELETE" }
+    )
+    .catch(() => {});
+}
+
+export async function releaseAllVerifiedIgnsForOwner(
+  env: Env,
+  ownerId: string
+): Promise<void> {
+  if (!ownerId) return;
+  await getDirectoryStub(env)
+    .fetch(
+      `https://room.internal/verified-ign?ownerId=${encodeURIComponent(ownerId)}&all=1`,
       { method: "DELETE" }
     )
     .catch(() => {});
@@ -388,13 +408,7 @@ export async function lookupDirectoryEntry(
 }
 
 export function sanitizeRoomForWeb(state: RoomState): RoomState {
-  // Strip internal Discord attachment tracking fields before sending to browsers
-  return {
-    ...state,
-    discordLinked: Boolean(state.discordLinked || (state.source !== "web" && Boolean(state.messageId))),
-    lastAttachmentId: null,
-    lastAttachmentFilename: null
-  };
+  return serializeRoomForWeb(state);
 }
 
 function extractBearerToken(request: Request, url: URL): string | null {
@@ -477,8 +491,7 @@ export async function handleWebApiRequest(
     return jsonWithCors(request, {
       ok: true,
       character: result.character,
-      isVerifiedBySomeone: Boolean(ver),
-      verifiedOwnerId: ver ? ver.ownerId : null
+      isVerifiedBySomeone: Boolean(ver)
     });
   }
 
@@ -592,23 +605,18 @@ export async function handleWebApiRequest(
         400
       );
     }
-    const rawUserKey = typeof body.geminiApiKey === "string" ? body.geminiApiKey.trim() : "";
-    const effectiveGeminiKey =
-      rawUserKey &&
-      rawUserKey.length >= 16 &&
-      rawUserKey.length <= 200 &&
-      /^[\x21-\x7E]+$/.test(rawUserKey)
-        ? rawUserKey
-        : env.GEMINI_API_KEY;
+    // Never accept or proxy user Gemini API keys through MapleLounge servers.
+    const effectiveGeminiKey = env.GEMINI_API_KEY?.trim() || "";
     if (!effectiveGeminiKey) {
       return jsonWithCors(
         request,
         {
           ok: false,
-          code: "NO_API_KEY",
-          error: "Add your free Gemini API key in Settings first to verify your IGN screenshot."
+          code: "VERIFY_UNAVAILABLE",
+          error:
+            "Automated IGN verification is currently unavailable while we move away from user-key proxying. Your Gemini key never leaves your browser."
         },
-        400
+        503
       );
     }
 
@@ -730,8 +738,8 @@ export async function handleWebApiRequest(
     }
 
     const ch = Number(body.ch);
-    if (!Number.isInteger(ch) || ch < 1 || ch > 99) {
-      return jsonWithCors(request, { ok: false, error: "Channel must be 1–99." }, 400);
+    if (!Number.isInteger(ch) || ch < 1 || ch > MAX_CHANNEL) {
+      return jsonWithCors(request, { ok: false, error: `Channel must be 1–${MAX_CHANNEL}.` }, 400);
     }
     const world: World =
       String(body.world ?? "Windia").toLowerCase() === "zenith" ? "Zenith" : "Windia";
@@ -850,7 +858,8 @@ export async function handleWebApiRequest(
         code,
         state: sanitizeRoomForWeb(openData.state),
         leaderToken,
-        userId: creator.id,
+        sessionToken: leaderToken,
+        userId: opaqueRoomUserId(openData.state.publicSalt, creator.id),
         role: "leader"
       },
       201
@@ -907,7 +916,7 @@ export async function handleWebApiRequest(
       state: sanitizeRoomForWeb(state),
       canManage,
       isMod,
-      userId: callerId
+      userId: callerId ? opaqueRoomUserId(state.publicSalt, callerId) : null
     });
   }
 
@@ -949,11 +958,13 @@ export async function handleWebApiRequest(
       ? tokenPayload
       : null;
 
-    // Resolve actor identity:
-    // - Discord-synced rooms require a valid signed token for privileged actions; public web join/leave uses actor IGN or token.
-    // - Standalone web rooms use signed leaderToken for Leader actions, or browser web_<id> + IGN for player actions.
+    // Resolve actor identity strictly:
+    // - All privileged and existing-session actions REQUIRE an HMAC-signed room token (validTok).
+    // - Only initial web-room entry ("join" / "adopt_guest") may establish a new web session without a prior token,
+    //   and can NEVER claim an ID that already belongs to any participant or leader in the room.
     let actor: UserRef;
     let isMod = false;
+    const canEstablishSession = isWebRoom && (body.action === "join" || body.action === "adopt_guest");
     if (validTok) {
       actor = {
         id: validTok.u,
@@ -964,46 +975,58 @@ export async function handleWebApiRequest(
         ...(validTok.v === 1 ? { verified: true } : {})
       };
       isMod = validTok.m === 1;
-    } else if (isWebRoom) {
+    } else if (canEstablishSession) {
       const rawIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
       const rawId = String(body.actor?.id ?? "").trim();
-      if (!rawId || !/^[a-z0-9_-]{4,40}$/i.test(rawId)) {
+      if (!rawId || !/^web_[a-z0-9_-]{2,48}$/i.test(rawId)) {
         return jsonWithCors(request, { ok: false, error: "Missing player session." }, 401);
       }
-      let isVerified = false;
-      if (body.action !== "leave" && body.action !== "set_pref") {
-        if (!IGN_RE.test(rawIgn)) {
-          return jsonWithCors(
-            request,
-            { ok: false, error: "Link your MapleStory Classic IGN before joining." },
-            400
-          );
-        }
-        const ownership = await resolveWebIgnOwnership(
-          env,
-          rawIgn,
-          state.world,
-          body.actor?.verifiedToken
+      const existingIds = new Set<string>();
+      if (state.leaderId) existingIds.add(state.leaderId);
+      for (const s of state.spots) {
+        if (s.occupant) existingIds.add(s.occupant.id);
+        if (s.pendingOffer) existingIds.add(s.pendingOffer.user.id);
+      }
+      for (const q of state.queue) existingIds.add(q.user.id);
+      if (existingIds.has(rawId)) {
+        return jsonWithCors(
+          request,
+          { ok: false, error: "A signed room session token is required for this player." },
+          401
         );
-        if (!ownership.ok) {
-          return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
-        }
-        isVerified = ownership.verified;
+      }
+      if (!IGN_RE.test(rawIgn)) {
+        return jsonWithCors(
+          request,
+          { ok: false, error: "Link your MapleStory Classic IGN before joining." },
+          400
+        );
+      }
+      const ownership = await resolveWebIgnOwnership(
+        env,
+        rawIgn,
+        state.world,
+        body.actor?.verifiedToken
+      );
+      if (!ownership.ok) {
+        return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
       }
       actor = {
         id: rawId,
-        name: sanitizeLabel(rawIgn || "Player", 16) || "Player",
+        name: sanitizeLabel(rawIgn, 16) || "Player",
         avatar: null,
         ign: sanitizeLabel(rawIgn, 16) || null,
         maplePhotoUrl: body.actor?.maplePhotoUrl ?? null,
-        ...(isVerified ? { verified: true } : {})
+        ...(ownership.verified ? { verified: true } : {})
       };
     } else {
       return jsonWithCors(
         request,
         {
           ok: false,
-          error: "Open this room using the Open in Web link from Discord to take actions on a Discord-synced board."
+          error: isWebRoom
+            ? "A signed room session is required for this action. Join the queue or reopen with your leader session."
+            : "Open this room using the Open in Web link from Discord to take actions on a Discord-synced board."
         },
         401
       );
@@ -1063,7 +1086,7 @@ export async function handleWebApiRequest(
           interactionId,
           roomId: state.roomId,
           spotIndex: body.spotIndex,
-          targetUserId: body.targetUserId,
+          targetUserId: body.targetUserId ? resolveRealRoomUserId(state, body.targetUserId) : undefined,
           actor,
           isMod
         };
@@ -1094,7 +1117,7 @@ export async function handleWebApiRequest(
           interactionId,
           roomId: state.roomId,
           spotIndex: body.spotIndex,
-          targetUserId: body.targetUserId,
+          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
           actorId: actor.id,
           isMod
         };
@@ -1147,7 +1170,7 @@ export async function handleWebApiRequest(
           type: "remove",
           interactionId,
           roomId: state.roomId,
-          targetUserId: body.targetUserId,
+          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
           actorId: actor.id,
           isMod
         };
@@ -1160,21 +1183,30 @@ export async function handleWebApiRequest(
           type: "pass_leader",
           interactionId,
           roomId: state.roomId,
-          targetUserId: body.targetUserId,
+          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
           actorId: actor.id,
           isMod
         };
         break;
-      case "edit_ch":
+      case "edit_ch": {
+        const newCh = Number(body.newCh);
+        if (!Number.isInteger(newCh) || newCh < 1 || newCh > MAX_CHANNEL) {
+          return jsonWithCors(
+            request,
+            { ok: false, error: `Channel must be 1–${MAX_CHANNEL}.` },
+            400
+          );
+        }
         cmd = {
           type: "edit_ch",
           interactionId,
           roomId: state.roomId,
-          newCh: Number(body.newCh),
+          newCh,
           actorId: actor.id,
           isMod
         };
         break;
+      }
       case "edit_spots":
         if (!Array.isArray(body.spots) || body.spots.length === 0) {
           return jsonWithCors(request, { ok: false, error: "Provide 1–8 spots." }, 400);
@@ -1227,9 +1259,9 @@ export async function handleWebApiRequest(
       else await updateDir;
     }
 
-    // If a web player just became leader (e.g. room had no leader and they joined), issue them a leader token!
+    // Always issue a signed session token when a new web player joins or adopts a guest seat!
     let nextToken: string | undefined;
-    if (isWebRoom && result.ok && latestState.leaderId === actor.id && !validTok) {
+    if (isWebRoom && result.ok && !validTok) {
       nextToken = await signWebToken(
         {
           code,
@@ -1239,6 +1271,7 @@ export async function handleWebApiRequest(
           name: actor.ign || actor.name,
           ign: actor.ign ?? null,
           photo: actor.maplePhotoUrl ?? null,
+          v: actor.verified ? 1 : 0,
           m: 0,
           exp: Date.now() + WEB_TOKEN_TTL_MS
         },
@@ -1252,7 +1285,8 @@ export async function handleWebApiRequest(
         ok: result.ok,
         reply: result.reply,
         state: sanitizeRoomForWeb(latestState),
-        ...(nextToken ? { leaderToken: nextToken } : {})
+        userId: opaqueRoomUserId(latestState.publicSalt, actor.id),
+        ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})
       },
       result.ok ? 200 : 400
     );

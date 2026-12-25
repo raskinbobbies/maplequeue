@@ -1,8 +1,21 @@
 import type { World } from "./types.ts";
 
 const CLASSICRANK_API_BASE = "https://classicrank.com/api/v1";
-const USER_AGENT = "DiscordBot (https://github.com/maplequeue, 0.1.0)";
+const USER_AGENT = "MapleLounge (+https://maplelounge.app)";
 const LOOKUP_TIMEOUT_MS = 4000;
+const LOOKUP_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_LOOKUP_CACHE = 200;
+
+interface LookupCacheEntry {
+  result: ClassicRankLookupResult;
+  expiresAt: number;
+}
+
+const lookupCache = new Map<string, LookupCacheEntry>();
+
+export function clearClassicRankCache(): void {
+  lookupCache.clear();
+}
 
 export const IGN_RE = /^[A-Za-z0-9]{2,13}$/;
 
@@ -74,7 +87,30 @@ export async function lookupClassicRankCharacter(
   }
 
   const worldSlug = world === "Zenith" ? "zenith" : "windia";
+  const cacheKey = `${worldSlug}:${ign.toLowerCase()}`;
+  const now = Date.now();
+  if (fetchImpl === fetch) {
+    const cached = lookupCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.result;
+    }
+    if (cached) lookupCache.delete(cacheKey);
+  }
   const url = `${CLASSICRANK_API_BASE}/characters/${encodeURIComponent(ign)}?world=${worldSlug}`;
+
+  const cacheAndReturn = (result: ClassicRankLookupResult): ClassicRankLookupResult => {
+    if (fetchImpl === fetch && (result.ok || result.reason === "not_found" || result.reason === "no_photo")) {
+      if (lookupCache.size >= MAX_LOOKUP_CACHE) {
+        const oldestKey = lookupCache.keys().next().value;
+        if (oldestKey) lookupCache.delete(oldestKey);
+      }
+      lookupCache.set(cacheKey, {
+        result,
+        expiresAt: now + (result.ok ? LOOKUP_CACHE_TTL_MS : 60 * 1000)
+      });
+    }
+    return result;
+  };
 
   try {
     const res = await fetchImpl(url, {
@@ -89,41 +125,31 @@ export async function lookupClassicRankCharacter(
 
     if (res.status === 404) {
       await res.body?.cancel().catch(() => {});
-      return { ok: false, reason: "not_found" };
+      return cacheAndReturn({ ok: false, reason: "not_found" });
     }
-    if (res.status === 429 || !res.ok) {
+    if (res.status === 429) {
       await res.body?.cancel().catch(() => {});
-      // Fallback: try ClassicRank's direct avatar redirect endpoint if /api/v1 is busy
-      const directUrl = `https://classicrank.com/api/avatar/${worldSlug}/${encodeURIComponent(ign)}`;
-      const fallbackPhoto = await resolveStaticPhotoUrl(directUrl, fetchImpl);
-      if (fallbackPhoto) {
-        return {
-          ok: true,
-          character: {
-            ign,
-            world: worldSlug === "zenith" ? "Zenith" : "Windia",
-            level: null,
-            job: null,
-            photoUrl: fallbackPhoto
-          }
-        };
-      }
-      return { ok: false, reason: res.status === 429 ? "rate_limited" : "unavailable" };
+      // Respect ClassicRank rate limits — never bypass 429 by hitting another endpoint
+      return { ok: false, reason: "rate_limited" };
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, reason: "unavailable" };
     }
 
     const parsed = (await res.json()) as ClassicRankApiResponse;
     const data = parsed?.data;
     if (!data || typeof data.name !== "string" || !data.name.trim()) {
-      return { ok: false, reason: "not_found" };
+      return cacheAndReturn({ ok: false, reason: "not_found" });
     }
 
     const rawPhoto = typeof data.photo === "string" ? data.photo.trim() : "";
     const photoUrl = rawPhoto ? await resolveStaticPhotoUrl(rawPhoto, fetchImpl) : null;
     if (!photoUrl) {
-      return { ok: false, reason: "no_photo" };
+      return cacheAndReturn({ ok: false, reason: "no_photo" });
     }
 
-    return {
+    return cacheAndReturn({
       ok: true,
       character: {
         ign: data.name.trim(),
@@ -132,7 +158,7 @@ export async function lookupClassicRankCharacter(
         job: typeof data.job === "string" && data.job.trim() ? data.job.trim() : null,
         photoUrl
       }
-    };
+    });
   } catch (err) {
     console.warn("ClassicRank lookup failed:", err instanceof Error ? err.message : String(err));
     return { ok: false, reason: "unavailable" };

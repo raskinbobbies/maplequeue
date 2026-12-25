@@ -167,11 +167,12 @@ export function buildCustomId(
 }
 
 const ACTIONS_WITH_INDEX = new Set(["fill", "take", "claim"]);
-const ACTIONS_WITH_SLUG = new Set(["open_modal", "offer_to", "seat_to"]);
+const ACTIONS_WITH_SLUG = new Set(["open_modal", "offer_to", "seat_to", "ign", "ign_modal"]);
 const ACTIONS_NO_ARG = new Set([
   "join",
   "leave",
   "qpref",
+  "open_web",
   "manage",
   "manage_back",
   "move_menu",
@@ -212,12 +213,11 @@ export function parseCustomId(raw?: string): ParsedCustomId | null {
     if (parts.length !== 4 || !arg || !/^\d+$/.test(arg)) return null;
     return { roomId, action, arg };
   }
-  if (ACTIONS_WITH_SLUG.has(action)) {
-    if (parts.length !== 4 || !arg || !/^[a-z0-9_-]{1,24}$/i.test(arg)) return null;
+  if (ACTIONS_WITH_SLUG.has(action) && parts.length === 4) {
+    if (!arg || !/^[a-z0-9_-]{1,24}$/i.test(arg)) return null;
     return { roomId, action, arg };
   }
-  if (ACTIONS_NO_ARG.has(action)) {
-    if (parts.length !== 3) return null;
+  if (ACTIONS_NO_ARG.has(action) && parts.length === 3) {
     return { roomId, action };
   }
   return null;

@@ -155,7 +155,7 @@ describe("MapleLounge Web Queue API", () => {
     const knownJson = (await knownRes.json()) as { rooms: Array<{ code: string }> };
     expect(knownJson.rooms.some((r) => r.code === created.code)).toBe(true);
 
-    // 3. Another web player joins with specific preferred spots [1, 2]
+    // 3. Another web player joins with specific preferred spots [1, 2] and receives a signed sessionToken
     const joinRes = await worker.fetch(
       new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/action`, {
         method: "POST",
@@ -169,8 +169,48 @@ describe("MapleLounge Web Queue API", () => {
       env
     );
     expect(joinRes.status).toBe(200);
-    const joined = (await joinRes.json()) as { ok: boolean; state: RoomState };
+    const joined = (await joinRes.json()) as {
+      ok: boolean;
+      state: RoomState;
+      sessionToken?: string;
+      userId?: string;
+    };
     expect(joined.state.queue[0]?.preferredSpots).toEqual([1, 2]);
+    expect(joined.sessionToken).toBeTruthy();
+    // Serialized room hides internal IDs & raw user IDs behind per-room pseudonyms
+    expect(joined.state.guildId).toBe("");
+    expect(joined.state.channelId).toBe("");
+    expect(joined.state.leaderId).toMatch(/^p_[0-9a-f]{16}$/);
+    expect(joined.userId).toMatch(/^p_[0-9a-f]{16}$/);
+
+    // 3b. Unauthenticated attacker copying leaderId CANNOT take over or mutate the room!
+    const takeoverRes = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "edit_ch",
+          newCh: 12,
+          actor: { id: "web_p1", ign: "RaskinRobbi" }
+        })
+      }),
+      env
+    );
+    expect(takeoverRes.status).toBe(401);
+
+    // 3c. Channel > 40 is rejected cleanly
+    const badChRes = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${created.leaderToken}`
+        },
+        body: JSON.stringify({ action: "edit_ch", newCh: 45 })
+      }),
+      env
+    );
+    expect(badChRes.status).toBe(400);
 
     // 4. Leader edits channel using signed leaderToken
     const editRes = await worker.fetch(

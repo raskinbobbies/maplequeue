@@ -8,7 +8,7 @@ import type {
   UserRef,
   World
 } from "./types.ts";
-import { DISCORD_EPHEMERAL, MAX_SPOTS } from "./types.ts";
+import { DISCORD_EPHEMERAL, MAX_CHANNEL, MAX_SPOTS } from "./types.ts";
 import { autocompletePresets, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import {
   buildCustomId,
@@ -58,6 +58,7 @@ import {
   handleWebApiRequest,
   lookupDirectoryEntry,
   lookupVerifiedIgn,
+  releaseAllVerifiedIgnsForOwner,
   releaseVerifiedIgn,
   signWebToken,
   startVerifyChallenge,
@@ -80,10 +81,10 @@ function ephemeralReply(content: string): Response {
   });
 }
 
-function ignRequiredReply(): Response {
+function ignRequiredReply(autoJoinRoomId?: string): Response {
   return Response.json({
     type: 4,
-    data: buildIgnRequiredPayload()
+    data: buildIgnRequiredPayload(autoJoinRoomId)
   });
 }
 
@@ -655,6 +656,21 @@ async function handleSlashCommand(
     return ephemeralReply(await postPanel());
   }
 
+  if (sub.name === "deletedata") {
+    const guildId = interaction.guild_id;
+    const channelId = interaction.channel_id;
+    await deleteUserProfile(env, guildId, actor.id).catch(() => {});
+    await releaseAllVerifiedIgnsForOwner(env, `discord:${actor.id}`).catch(() => {});
+    await sendRoomCommand(getRoomStub(env, guildId, channelId), {
+      type: "refresh_user",
+      interactionId: `${interaction.id}:deldata`,
+      actor
+    }).catch(() => {});
+    return ephemeralReply(
+      "Deleted your saved MapleQueue IGN profile in this server and released any Discord-verified IGN claims. (Active queue seats stay until you click Leave or the room closes and purges after 24h.)"
+    );
+  }
+
   if (sub.name === "open") {
     const linkedCreator = await requireLinkedActor(actor, env, interaction.guild_id);
     if (!linkedCreator) return ignRequiredReply();
@@ -671,8 +687,8 @@ async function handleSlashCommand(
     const rawWorld = String(getOptionValue(sub.options, "world") ?? "Windia");
     const rawPlatforms = String(getOptionValue(sub.options, "platforms") ?? "").trim();
 
-    if (!Number.isInteger(rawCh) || rawCh < 1 || rawCh > 99) {
-      return ephemeralReply("`ch` must be a whole number between 1 and 99.");
+    if (!Number.isInteger(rawCh) || rawCh < 1 || rawCh > MAX_CHANNEL) {
+      return ephemeralReply(`\`ch\` must be a whole number between 1 and ${MAX_CHANNEL}.`);
     }
     const world: World = rawWorld === "Zenith" ? "Zenith" : "Windia";
     const preset = resolvePreset(rawMap);
@@ -841,7 +857,7 @@ async function buildSignedDiscordWebLink(
   isMod: boolean
 ): Promise<string> {
   const isWeb = state.source === "web" && Boolean(state.webCode);
-  const code = isWeb ? state.webCode! : buildDiscordWebRoomCode(state.guildId, state.channelId);
+  const code = state.webCode || buildDiscordWebRoomCode(state.guildId, state.channelId);
   const doName = isWeb ? `web:${state.webCode}` : `${state.guildId}:${state.channelId}`;
   await upsertDirectoryEntry(env, state, code, doName, false);
   const token = await signWebToken(
@@ -878,7 +894,7 @@ async function handleComponent(
 
   // Always allow linking IGN and leaving a queue/spot even before linking an IGN
   if (parsed.roomId === "launcher" && parsed.action === "ign") {
-    return Response.json(buildLinkIgnModal());
+    return Response.json(buildLinkIgnModal(parsed.arg));
   }
 
   const stub = getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.roomId);
@@ -899,7 +915,43 @@ async function handleComponent(
   // Require a linked ClassicRank IGN for all other actions (opening maps, joining, managing, claiming)
   const linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
   if (!linkedActor) {
-    return ignRequiredReply();
+    const autoJoinRoomId =
+      parsed.roomId !== "launcher" && parsed.action === "join" ? parsed.roomId : undefined;
+    return ignRequiredReply(autoJoinRoomId);
+  }
+
+  if (parsed.roomId !== "launcher" && parsed.action === "open_web") {
+    const state = await fetchRoomState(stub);
+    if (
+      !state ||
+      state.status !== "active" ||
+      state.roomId !== parsed.roomId ||
+      (sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+    ) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod);
+    return Response.json({
+      type: 4,
+      data: {
+        flags: DISCORD_EPHEMERAL,
+        content: `Open **${state.mapName} (Ch. ${state.ch} · ${state.world})** in MapleLounge Web (signed in as **${linkedActor.ign || linkedActor.name}** — keep this personal link private):`,
+        allowed_mentions: { parse: [] },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                style: 5, // Link
+                label: "🌐 Open in MapleLounge Web",
+                url: webUrl
+              }
+            ]
+          }
+        ]
+      }
+    });
   }
 
   if (parsed.roomId === "launcher") {
@@ -1274,7 +1326,34 @@ async function handleModalSubmit(
     }
     const guildId = interaction.guild_id;
     const channelId = interaction.channel_id;
+    const autoJoinRoomId = parsed.arg;
     const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+
+    const linkAndMaybeJoin = async (): Promise<string> => {
+      const linkReply = await handleIgnUpdate(
+        env,
+        guildId,
+        channelId,
+        interaction.id,
+        actor,
+        rawIgn,
+        world
+      );
+      if (!autoJoinRoomId || !rawIgn) return linkReply;
+      const linked = await requireLinkedActor(actor, env, guildId);
+      if (!linked) return linkReply;
+      const roomStub = getRoomStubForId(env, guildId, channelId, autoJoinRoomId);
+      const joinRes = await sendRoomCommand(roomStub, {
+        type: "join",
+        interactionId: `${interaction.id}:autojoin`,
+        roomId: autoJoinRoomId,
+        actor: linked
+      }).catch(() => null);
+      if (joinRes?.ok) {
+        return `${linkReply}\n${joinRes.reply}`;
+      }
+      return linkReply;
+    };
 
     if (ctx && appId && interaction.token) {
       const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
@@ -1282,15 +1361,7 @@ async function handleModalSubmit(
         (async () => {
           let replyText = "Something went wrong while linking your IGN. Please try again.";
           try {
-            replyText = await handleIgnUpdate(
-              env,
-              guildId,
-              channelId,
-              interaction.id,
-              actor,
-              rawIgn,
-              world
-            );
+            replyText = await linkAndMaybeJoin();
           } catch (err) {
             console.error("Deferred IGN modal failed:", err);
           }
@@ -1304,9 +1375,7 @@ async function handleModalSubmit(
       return deferredEphemeralReply();
     }
 
-    return ephemeralReply(
-      await handleIgnUpdate(env, guildId, channelId, interaction.id, actor, rawIgn, world)
-    );
+    return ephemeralReply(await linkAndMaybeJoin());
   }
 
   // All non-IGN modals require a linked IGN
@@ -1327,8 +1396,8 @@ async function handleModalSubmit(
 
     const rawCh = extractModalField(interaction, "ch").trim();
     const ch = /^\d{1,2}$/.test(rawCh) ? Number(rawCh) : NaN;
-    if (!Number.isInteger(ch) || ch < 1 || ch > 99) {
-      return ephemeralReply("Channel number must be a whole number between 1 and 99.");
+    if (!Number.isInteger(ch) || ch < 1 || ch > MAX_CHANNEL) {
+      return ephemeralReply(`Channel number must be a whole number between 1 and ${MAX_CHANNEL}.`);
     }
 
     const world = parseWorldInput(extractModalField(interaction, "world"));

@@ -1,8 +1,7 @@
 import type { MapPreset, RoomState } from "./types.ts";
 import {
   DISCORD_EPHEMERAL,
-  DISCORD_IS_COMPONENTS_V2,
-  MAX_VISIBLE_QUEUE
+  DISCORD_IS_COMPONENTS_V2
 } from "./types.ts";
 import { buildCustomId, isGuestUserId, truncateCodePoints } from "./discord-security.ts";
 import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
@@ -136,7 +135,7 @@ export function buildQueuePreferencePayload(
 const ACCENT_ACTIVE = 0xe0622d;
 const ACCENT_CLOSED = 0x585b63;
 
-export function buildIgnRequiredPayload(): {
+export function buildIgnRequiredPayload(autoJoinRoomId?: string): {
   flags: number;
   content: string;
   allowed_mentions: { parse: string[] };
@@ -144,9 +143,10 @@ export function buildIgnRequiredPayload(): {
 } {
   return {
     flags: DISCORD_EPHEMERAL,
-    content:
-      "You must link your **MapleStory Classic IGN** before joining queues, opening maps, or managing parties.\n" +
-      "Click **Link My IGN** below to link your character from ClassicRank.",
+    content: autoJoinRoomId
+      ? "Link your **MapleStory Classic IGN** once — we’ll automatically add you to this queue right after!"
+      : "You must link your **MapleStory Classic IGN** before joining queues, opening maps, or managing parties.\n" +
+        "Click **Link My IGN** below to link your character from ClassicRank.",
     allowed_mentions: { parse: [] },
     components: [
       {
@@ -155,8 +155,8 @@ export function buildIgnRequiredPayload(): {
           {
             type: 2,
             style: 3, // Success (green)
-            label: "Link My IGN",
-            custom_id: buildCustomId("launcher", "ign")
+            label: autoJoinRoomId ? "Link IGN & Join Queue" : "Link My IGN",
+            custom_id: buildCustomId("launcher", "ign", autoJoinRoomId)
           }
         ]
       }
@@ -236,7 +236,27 @@ export function buildBoardPayload(
     }
   };
 
+  const getSpotWaiters = (spotIndex: number) =>
+    state.queue.filter(
+      (q) => !q.preferredSpots?.length || q.preferredSpots.includes(spotIndex)
+    );
+
+  const formatSpotQueueLine = (spotIndex: number): string | null => {
+    const waiters = getSpotWaiters(spotIndex);
+    if (waiters.length === 0) return null;
+    const shown = waiters.slice(0, 3).map((q, idx) => {
+      const anyTag = !q.preferredSpots?.length ? " _(Any)_" : "";
+      const since =
+        state.status === "active" ? ` · <t:${Math.floor(q.joinedAt / 1000)}:R>` : "";
+      return `**#${idx + 1}** ${formatBoardUser(q.user)}${anyTag}${since}`;
+    });
+    const extra = waiters.length > 3 ? ` _+${waiters.length - 3} more_` : "";
+    return `↳ Next: ${shown.join(" · ")}${extra}`;
+  };
+
   for (const spot of state.spots) {
+    const queueLine = formatSpotQueueLine(spot.index);
+    const spotWaiters = getSpotWaiters(spot.index);
     if (spot.occupant) {
       const crown = spot.occupant.id === state.leaderId ? " 👑" : "";
       const since =
@@ -244,7 +264,8 @@ export function buildBoardPayload(
           ? ` · <t:${Math.floor(spot.seatedAt / 1000)}:R>`
           : "";
       occupiedBuffer.push(
-        `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}`
+        `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}` +
+          (queueLine ? `\n${queueLine}` : "")
       );
     } else if (spot.pendingOffer && state.status === "active") {
       flushOccupied();
@@ -253,7 +274,9 @@ export function buildBoardPayload(
         components: [
           {
             type: 10,
-            content: `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>`
+            content:
+              `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>` +
+              (queueLine ? `\n${queueLine}` : "")
           }
         ],
         accessory: {
@@ -263,14 +286,16 @@ export function buildBoardPayload(
           custom_id: buildCustomId(state.roomId, "claim", spot.index)
         }
       });
-    } else if (state.status === "active" && state.queue.length > 0) {
+    } else if (state.status === "active" && spotWaiters.length > 0) {
       flushOccupied();
       containerChildren.push({
         type: 9, // Section
         components: [
           {
             type: 10,
-            content: `**${spot.index + 1} · ${spot.label}** — 🟢 Open`
+            content:
+              `**${spot.index + 1} · ${spot.label}** — 🟢 Open` +
+              (queueLine ? `\n${queueLine}` : "")
           }
         ],
         accessory: {
@@ -292,25 +317,16 @@ export function buildBoardPayload(
     containerChildren.push({ type: 14, divider: true, spacing: 1 });
   }
 
-  const visibleQueue = state.queue.slice(0, MAX_VISIBLE_QUEUE);
-  const overflow = state.queue.length - visibleQueue.length;
-  const queueLines =
-    visibleQueue.length > 0
-      ? visibleQueue
-          .map((q, i) => {
-            const pref = formatPreferredSpots(q.preferredSpots, state.spots);
-            const since =
-              state.status === "active" ? ` · <t:${Math.floor(q.joinedAt / 1000)}:R>` : "";
-            return `**#${i + 1}** ${formatBoardUser(q.user)} · _${pref}_${since}`;
-          })
-          .join("\n") + (overflow > 0 ? `\n_+${overflow} more_` : "")
+  const footerText =
+    state.queue.length > 0
+      ? `**Queued (${state.queue.length})** · _Unofficial fan tool · Avatars via ClassicRank_`
       : state.status === "active"
-        ? "_Empty — click Join Queue below_"
+        ? "_No one queued — click + Join Queue below · Avatars via ClassicRank_"
         : "_None_";
 
   containerChildren.push({
     type: 10,
-    content: `**Waitlist (${state.queue.length})**\n${queueLines}`
+    content: footerText
   });
 
   if (state.status === "active") {
@@ -334,6 +350,12 @@ export function buildBoardPayload(
           style: 2,
           label: "My IGN",
           custom_id: buildCustomId("launcher", "ign")
+        },
+        {
+          type: 2,
+          style: 2,
+          label: "🌐 Open in Web",
+          custom_id: buildCustomId(state.roomId, "open_web")
         }
       ]
     });
@@ -883,7 +905,7 @@ export function buildEditChannelModal(roomId: string, currentCh: number): {
               type: 4, // TextInput
               custom_id: "ch",
               style: 1, // Short
-              label: "Channel number (1-99)",
+              label: "Channel number (1-40)",
               value: String(currentCh),
               min_length: 1,
               max_length: 2,
@@ -915,7 +937,8 @@ export function buildLauncherPayload(): DiscordMessagePayload {
             type: 10, // TextDisplay
             content:
               "## MapleQueue — Party Launcher\n" +
-              "Link your **Maple IGN** first, then pick a map below to open a live queue thread."
+              "Link your **Maple IGN** first, then pick a map below to open a live queue thread.\n" +
+              "_Unofficial fan tool · Avatars via ClassicRank · Privacy: maplelounge.app/privacy.html_"
           },
           { type: 14, divider: true, spacing: 1 },
           {
@@ -1014,7 +1037,7 @@ export function buildLauncherOpenModal(preset: MapPreset | null): {
                 type: 4,
                 custom_id: "ch",
                 style: 1,
-                label: "Channel number (1-99)",
+                label: "Channel number (1-40)",
                 placeholder: "e.g. 7",
                 min_length: 1,
                 max_length: 2,
@@ -1088,7 +1111,7 @@ export function buildLauncherOpenModal(preset: MapPreset | null): {
               type: 4,
               custom_id: "ch",
               style: 1,
-              label: "Channel number (1-99)",
+              label: "Channel number (1-40)",
               placeholder: "e.g. 7",
               min_length: 1,
               max_length: 2,
@@ -1132,7 +1155,7 @@ export function buildLauncherOpenModal(preset: MapPreset | null): {
   };
 }
 
-export function buildLinkIgnModal(): {
+export function buildLinkIgnModal(autoJoinRoomId?: string): {
   type: number;
   data: {
     custom_id: string;
@@ -1143,8 +1166,8 @@ export function buildLinkIgnModal(): {
   return {
     type: 9, // MODAL
     data: {
-      custom_id: buildCustomId("launcher", "ign_modal"),
-      title: "Link MapleStory Classic IGN",
+      custom_id: buildCustomId("launcher", "ign_modal", autoJoinRoomId),
+      title: autoJoinRoomId ? "Link IGN & Join Queue" : "Link MapleStory Classic IGN",
       components: [
         {
           type: 1,

@@ -1,6 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserProfile, UserRef, World } from "./types.ts";
-import { MAX_SPOTS, OPENING_TIMEOUT_MS, PING_TTL_MS, SYNC_RECOVERY_ALARM_MS } from "./types.ts";
+import {
+  CLOSED_ROOM_PURGE_MS,
+  MAX_SPOTS,
+  OPENING_TIMEOUT_MS,
+  PING_TTL_MS,
+  SYNC_RECOVERY_ALARM_MS
+} from "./types.ts";
 import {
   addGuestPlayer,
   adoptGuestSeat,
@@ -12,6 +18,7 @@ import {
   editSpots,
   expirePendingOffers,
   expireRoom,
+  generatePublicSalt,
   joinQueue,
   leaveRoom,
   offerSpot,
@@ -19,6 +26,7 @@ import {
   refreshUserInRoom,
   removeUser,
   seatOrMoveUser,
+  serializeRoomForWeb,
   updateQueuePreference,
   type StateOutcome
 } from "./state.ts";
@@ -26,6 +34,7 @@ import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 import {
   generateVerifyCode,
   MAX_VERIFY_ATTEMPTS,
+  VERIFIED_PASS_TTL_MS,
   VERIFY_CODE_TTL_MS
 } from "./verify.ts";
 import { buildBoardPayload, type DiscordMessagePayload } from "./format.ts";
@@ -278,6 +287,7 @@ function normalizeRoomState(raw: RoomState): RoomState {
       : 0;
   return {
     ...raw,
+    publicSalt: raw.publicSalt || generatePublicSalt(),
     lastAttachmentId: raw.lastAttachmentId ?? null,
     lastAttachmentFilename: raw.lastAttachmentFilename ?? null,
     lastRenderedVisualRevision: renderedRev
@@ -500,12 +510,7 @@ export class MapRoomDO extends DurableObject<Env> {
     if (!sockets || sockets.length === 0) return;
     const payload = JSON.stringify({
       type: "state",
-      state: {
-        ...state,
-        discordLinked: Boolean(state.discordLinked || (state.source !== "web" && Boolean(state.messageId))),
-        lastAttachmentId: null,
-        lastAttachmentFilename: null
-      }
+      state: serializeRoomForWeb(state)
     });
     for (const ws of sockets) {
       try {
@@ -729,6 +734,8 @@ export class MapRoomDO extends DurableObject<Env> {
           deadlines.push(spot.pendingOffer.expiresAt);
         }
       }
+    } else if (state && state.status === "closed") {
+      deadlines.push(state.updatedAt + CLOSED_ROOM_PURGE_MS);
     }
     const nextRetry = this.getEarliestPendingRetry();
     if (nextRetry !== null) {
@@ -744,6 +751,20 @@ export class MapRoomDO extends DurableObject<Env> {
   private reconcileExpiry(now: number): RoomState | null {
     const state = this.loadState();
     if (!state) return null;
+
+    if (
+      state.status === "closed" &&
+      now >= state.updatedAt + CLOSED_ROOM_PURGE_MS &&
+      !this.hasPendingWork()
+    ) {
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec("DELETE FROM room");
+        this.ctx.storage.sql.exec("DELETE FROM pending_edits");
+        this.ctx.storage.sql.exec("DELETE FROM pending_pings");
+        this.ctx.storage.sql.exec("DELETE FROM message_attachments");
+      });
+      return null;
+    }
 
     if (state.status === "opening" && now - state.updatedAt >= OPENING_TIMEOUT_MS) {
       const closed = expireRoom(state, now);
@@ -1523,6 +1544,14 @@ export class MapRoomDO extends DurableObject<Env> {
         )
         .toArray();
       const r = rows[0];
+      if (r && r.verified_at + VERIFIED_PASS_TTL_MS <= Date.now()) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM verified_igns WHERE ign_lower = ? AND world = ?",
+          ign.toLowerCase(),
+          world
+        );
+        return Response.json({ record: null });
+      }
       return Response.json({
         record: r
           ? {
@@ -1547,20 +1576,23 @@ export class MapRoomDO extends DurableObject<Env> {
       const ownerId = String(b?.ownerId ?? "").trim();
       if (!ign || !ownerId) return new Response("Invalid verified IGN", { status: 400 });
       const ignLower = ign.toLowerCase();
+      const now = Date.now();
       const existing = this.ctx.storage.sql
-        .exec<{ owner_id: string }>(
-          "SELECT owner_id FROM verified_igns WHERE ign_lower = ? AND world = ? LIMIT 1",
+        .exec<{ owner_id: string; verified_at: number }>(
+          "SELECT owner_id, verified_at FROM verified_igns WHERE ign_lower = ? AND world = ? LIMIT 1",
           ignLower,
           world
         )
         .toArray()[0];
-      if (existing && existing.owner_id !== ownerId && !b.force) {
+      const existingActive =
+        existing && existing.verified_at + VERIFIED_PASS_TTL_MS > now;
+      if (existingActive && existing.owner_id !== ownerId && !b.force) {
         return Response.json(
           { ok: false, error: "IGN is already verified by another player." },
           { status: 409 }
         );
       }
-      const verifiedAt = typeof b.verifiedAt === "number" ? b.verifiedAt : Date.now();
+      const verifiedAt = typeof b.verifiedAt === "number" ? b.verifiedAt : now;
       this.ctx.storage.sql.exec(
         `INSERT INTO verified_igns (ign_lower, world, ign, owner_id, verified_at)
          VALUES (?, ?, ?, ?, ?)
@@ -1581,6 +1613,14 @@ export class MapRoomDO extends DurableObject<Env> {
       const world = (url.searchParams.get("world") ?? "Windia") === "Zenith" ? "Zenith" : "Windia";
       const ownerId = (url.searchParams.get("ownerId") ?? "").trim();
       const force = url.searchParams.get("force") === "1";
+      const all = url.searchParams.get("all") === "1";
+      if (all && ownerId) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM verified_igns WHERE owner_id = ?",
+          ownerId
+        );
+        return Response.json({ ok: true });
+      }
       if (!ign) return new Response("Missing ign", { status: 400 });
       if (force) {
         this.ctx.storage.sql.exec(
@@ -2027,7 +2067,18 @@ export class MapRoomDO extends DurableObject<Env> {
     });
     this.saveState(reservation);
 
-    const activeView: RoomState = { ...reservation, status: "active" };
+    const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+    const codeBytes = new Uint8Array(8);
+    crypto.getRandomValues(codeBytes);
+    let randomWebCode = "dc";
+    for (const b of codeBytes) randomWebCode += alphabet[b % alphabet.length];
+    const activeView: RoomState = {
+      ...reservation,
+      source: "discord",
+      webCode: randomWebCode,
+      discordLinked: true,
+      status: "active"
+    };
     const file =
       cmd.canAttachFiles === false ? undefined : await this.tryRenderBoardImage(activeView);
     const payload = buildBoardPayload(activeView, {

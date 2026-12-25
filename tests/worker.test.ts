@@ -262,8 +262,8 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
           env
         )
       ).json()) as { data: { content: string; components?: unknown[] } };
-      expect(unlinkedJoin.data.content).toContain("must link your **MapleStory Classic IGN**");
-      expect(JSON.stringify(unlinkedJoin.data.components)).toContain("mq:launcher:ign");
+      expect(unlinkedJoin.data.content).toContain("Link your **MapleStory Classic IGN**");
+      expect(JSON.stringify(unlinkedJoin.data.components)).toContain("mq:launcher:ign:room77");
       expect(sentCmds).toHaveLength(0);
 
       const unlinkedLeave = await worker.fetch(

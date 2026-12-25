@@ -31,10 +31,10 @@ const commands = [
           {
             type: 4, // INTEGER
             name: "ch",
-            description: "In-game channel number (1-99)",
+            description: "In-game channel number (1-40)",
             required: true,
             min_value: 1,
-            max_value: 99
+            max_value: 40
           },
           {
             type: 3, // STRING
@@ -112,6 +112,11 @@ const commands = [
             required: false
           }
         ]
+      },
+      {
+        type: 1, // SUB_COMMAND
+        name: "deletedata",
+        description: "Delete your saved MapleQueue IGN profile in this server and release your verified IGN claims"
       }
     ]
   }

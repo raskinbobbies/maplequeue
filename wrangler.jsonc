@@ -15,7 +15,11 @@
     { "pattern": "queue.maplelounge.app", "custom_domain": true }
   ],
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    }
   },
   "durable_objects": {
     "bindings": [

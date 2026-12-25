@@ -316,9 +316,26 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
       const startData = (await startRes.json()) as { ok: boolean; code: string };
       expect(startData.code).toBe("ML-7392");
 
-      // 2. Submit speech-bubble screenshot with BYOK user Gemini key (no server key required!) -> verified + signed verifiedToken!
+      // 2. Without server GEMINI_API_KEY, /verify/submit returns 503 VERIFY_UNAVAILABLE (never proxies user keys!)
       const envNoServerKey = { ...env, GEMINI_API_KEY: undefined } as unknown as Env;
       const missingKeyRes = await worker.fetch(
+        new Request("https://queue.maplelounge.app/api/web/verify/submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ownerId: "web:realowner",
+            ign: "RaskinRobbi",
+            world: "Windia",
+            imageDataUrl: TINY_PNG_URI,
+            geminiApiKey: "AQ.Ab8RN6UserKeyMustNotBeProxied123456"
+          })
+        }),
+        envNoServerKey
+      );
+      expect(missingKeyRes.status).toBe(503);
+
+      // With server GEMINI_API_KEY configured, verification succeeds and returns signed verifiedToken!
+      const subRes = await worker.fetch(
         new Request("https://queue.maplelounge.app/api/web/verify/submit", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -329,23 +346,7 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
             imageDataUrl: TINY_PNG_URI
           })
         }),
-        envNoServerKey
-      );
-      expect(missingKeyRes.status).toBe(400);
-
-      const subRes = await worker.fetch(
-        new Request("https://queue.maplelounge.app/api/web/verify/submit", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ownerId: "web:realowner",
-            ign: "RaskinRobbi",
-            world: "Windia",
-            imageDataUrl: TINY_PNG_URI,
-            geminiApiKey: "AQ.Ab8RN6TestUserProvidedKey_1234567890"
-          })
-        }),
-        envNoServerKey
+        env
       );
       expect(subRes.status).toBe(200);
       const subData = (await subRes.json()) as { ok: boolean; verified: boolean; verifiedToken: string };

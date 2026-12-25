@@ -71,17 +71,11 @@ describe("classicrank character lookup and URL guards", () => {
       }
     });
 
-    // Falls back to /api/avatar redirect on 429
-    const fallback = await lookupClassicRankCharacter("RateLimited", "Zenith", mockFetch);
-    expect(fallback).toEqual({
-      ok: true,
-      character: {
-        ign: "RateLimited",
-        world: "Zenith",
-        level: null,
-        job: null,
-        photoUrl: "https://classicrank.com/photos/20202.png"
-      }
+    // Respects 429 rate limits without bypassing to another endpoint
+    const rateLimited = await lookupClassicRankCharacter("RateLimited", "Zenith", mockFetch);
+    expect(rateLimited).toEqual({
+      ok: false,
+      reason: "rate_limited"
     });
 
     // Rejects off-origin redirect target

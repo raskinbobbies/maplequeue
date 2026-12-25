@@ -10,7 +10,7 @@ const CACHE_TTL_MS = 15 * 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 45 * 1000;
 const MAX_CACHE_ENTRIES = 128;
 const MAX_CONCURRENT_FETCHES = 5;
-const USER_AGENT = "DiscordBot (https://github.com/maplequeue, 0.1.0)";
+const USER_AGENT = "MapleLounge (+https://maplelounge.app)";
 
 interface CacheEntry {
   dataUri: string | null;
