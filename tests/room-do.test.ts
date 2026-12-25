@@ -963,4 +963,59 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       globalThis.fetch = origFetch;
     }
   });
+
+  it("serializes the first /ws frame with opaque aliases (H1/M3) and purges seen_interactions after 24h closed (M4)", async () => {
+    const preset = resolvePreset("rotting2")!;
+    const mock = makeMockDOState();
+    const sentFrames: string[] = [];
+
+    const origWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
+    const origResponse = globalThis.Response;
+    (globalThis as Record<string, unknown>).WebSocketPair = class {
+      0 = {};
+      1 = { send: (msg: string) => sentFrames.push(msg), close: () => {} };
+    };
+    (mock.ctx as unknown as { acceptWebSocket: (ws: unknown) => void }).acceptWebSocket = () => {};
+
+    try {
+      const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "test-token" } as Env);
+      await sendCmd(roomDo, {
+        type: "open_web",
+        interactionId: "ws-open-1",
+        roomId: "w_ws001122",
+        webCode: "ws001122",
+        mapSlug: preset.slug,
+        mapName: preset.name,
+        shortName: preset.shortName,
+        ch: 7,
+        world: "Windia",
+        spots: preset.spots,
+        creator: { id: "web_secret_leader", name: "RaskinRobbi", ign: "RaskinRobbi", avatar: null }
+      });
+
+      // Mock Response to allow status 101 in Node/Vitest
+      (globalThis as unknown as { Response: unknown }).Response = class {
+        status: number;
+        constructor(_body: unknown, init?: { status?: number }) {
+          this.status = init?.status ?? 200;
+        }
+      };
+      const wsRes = await roomDo.fetch(
+        new Request("https://room.internal/ws", { headers: { Upgrade: "websocket" } })
+      );
+      expect(wsRes.status).toBe(101);
+      expect(sentFrames.length).toBe(1);
+      const frame = JSON.parse(sentFrames[0]!) as { type: string; state: Record<string, unknown> };
+      expect(frame.type).toBe("state");
+      expect(frame.state.leaderId).toMatch(/^p_[0-9a-f]{16}$/);
+      expect(frame.state.guildId).toBe("");
+      expect(frame.state.channelId).toBe("");
+      expect(frame.state.publicSalt).toBeUndefined();
+      expect(frame.state.publicAliases).toBeUndefined();
+      expect(sentFrames[0]).not.toContain("web_secret_leader");
+    } finally {
+      (globalThis as Record<string, unknown>).WebSocketPair = origWebSocketPair;
+      globalThis.Response = origResponse;
+    }
+  });
 });

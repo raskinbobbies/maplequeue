@@ -2,7 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index.ts";
 import { createRoom } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
-import { buildDiscordWebRoomCode, extractWebRoomCode, signWebToken, WEB_TOKEN_TTL_MS } from "../src/web-api.ts";
+import {
+  buildDiscordWebRoomCode,
+  extractWebRoomCode,
+  sanitizeWebReply,
+  signWebToken,
+  WEB_TOKEN_TTL_MS
+} from "../src/web-api.ts";
 import { parseCustomId } from "../src/discord-security.ts";
 import type { Env, RoomState } from "../src/types.ts";
 
@@ -211,6 +217,61 @@ describe("MapleLounge Web Queue API", () => {
       env
     );
     expect(badChRes.status).toBe(400);
+
+    // 3d. Rejoining with an existing web_ token & a new IGN updates the actor and reissues the token (M1)
+    const rejoinRes = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${joined.sessionToken}`
+        },
+        body: JSON.stringify({
+          action: "join",
+          preferredSpots: [0],
+          actor: { id: "web_p2", ign: "NewCharX" }
+        })
+      }),
+      env
+    );
+    expect(rejoinRes.status).toBe(200);
+    const rejoined = (await rejoinRes.json()) as {
+      ok: boolean;
+      state: RoomState;
+      sessionToken?: string;
+    };
+    expect(rejoined.sessionToken).toBeTruthy();
+    expect(rejoined.state.queue.some((q) => q.user.ign === "NewCharX")).toBe(true);
+
+    // 3e. GET /api/web/rooms?codes= strips doName and roomId (M2)
+    const codesRes = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms?codes=${created.code}`),
+      env
+    );
+    expect(codesRes.status).toBe(200);
+    const codesJson = (await codesRes.json()) as { rooms: Array<Record<string, unknown>> };
+    expect(codesJson.rooms.length).toBe(1);
+    expect(codesJson.rooms[0]?.doName).toBeUndefined();
+    expect(codesJson.rooms[0]?.roomId).toBeUndefined();
+
+    // 3f. POST /api/web/verify/start fails fast with 503 VERIFY_UNAVAILABLE when GEMINI_API_KEY is unset (M6)
+    const verifyStartRes = await worker.fetch(
+      new Request("https://queue.maplelounge.app/api/web/verify/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ownerId: "web:abc123", ign: "RaskinRobbi", world: "Windia" })
+      }),
+      env
+    );
+    expect(verifyStartRes.status).toBe(503);
+    expect(((await verifyStartRes.json()) as { code?: string }).code).toBe("VERIFY_UNAVAILABLE");
+
+    // 3g. sanitizeWebReply replaces <@rawId> mentions with player IGNs (M2)
+    const rawRoom = rooms.get(`web:${created.code}`)!;
+    const cleanedReply = sanitizeWebReply("Offer belongs to <@web_lead1> and <@999999999>.", rawRoom);
+    expect(cleanedReply).toContain("**RaskinRobbi**");
+    expect(cleanedReply).not.toContain("web_lead1");
+    expect(cleanedReply).not.toContain("999999999");
 
     // 4. Leader edits channel using signed leaderToken
     const editRes = await worker.fetch(

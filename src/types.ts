@@ -52,6 +52,7 @@ export interface RoomState {
   webCode?: string | null;
   discordLinked?: boolean;
   publicSalt?: string;
+  publicAliases?: Record<string, string>;
   mapSlug: string;
   mapName: string;
   shortName: string;

@@ -187,41 +187,67 @@ export function generatePublicSalt(): string {
   return out;
 }
 
-export function opaqueRoomUserId(publicSalt: string | undefined, userId: string): string {
-  if (!userId || isGuestUserId(userId)) return userId;
-  const input = `${publicSalt || "ml"}:${userId}`;
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
-    h2 = Math.imul(h2 ^ (ch + ((i * 31) & 0xff)), 0x85ebca6b) >>> 0;
+function generateOpaqueAlias(): string {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return `p_${out}`;
+}
+
+export function ensureRoomAliases(state: RoomState): boolean {
+  let changed = false;
+  if (!state.publicAliases || typeof state.publicAliases !== "object") {
+    state.publicAliases = {};
+    changed = true;
   }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 0x7feb352d) >>> 0;
-  h2 = Math.imul(h2 ^ (h2 >>> 15), 0x846ca68b) >>> 0;
-  return `p_${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+  const aliases = state.publicAliases;
+  const used = new Set(Object.values(aliases));
+  const ensureOne = (id?: string | null): void => {
+    if (!id || isGuestUserId(id) || aliases[id]) return;
+    let candidate = generateOpaqueAlias();
+    while (used.has(candidate)) candidate = generateOpaqueAlias();
+    aliases[id] = candidate;
+    used.add(candidate);
+    changed = true;
+  };
+  ensureOne(state.leaderId);
+  for (const s of state.spots) {
+    ensureOne(s.occupant?.id);
+    ensureOne(s.pendingOffer?.user.id);
+  }
+  for (const q of state.queue) {
+    ensureOne(q.user.id);
+  }
+  return changed;
+}
+
+export function opaqueRoomUserId(state: RoomState, userId: string): string {
+  if (!userId || isGuestUserId(userId)) return userId;
+  const existing = state.publicAliases?.[userId];
+  if (existing) return existing;
+  if (!state.publicAliases) state.publicAliases = {};
+  const used = new Set(Object.values(state.publicAliases));
+  let candidate = generateOpaqueAlias();
+  while (used.has(candidate)) candidate = generateOpaqueAlias();
+  state.publicAliases[userId] = candidate;
+  return candidate;
 }
 
 export function resolveRealRoomUserId(state: RoomState, rawTargetId: string): string {
   if (!rawTargetId || isGuestUserId(rawTargetId)) return rawTargetId;
-  const salt = state.publicSalt;
-  const ids = new Set<string>();
-  if (state.leaderId) ids.add(state.leaderId);
-  for (const s of state.spots) {
-    if (s.occupant) ids.add(s.occupant.id);
-    if (s.pendingOffer) ids.add(s.pendingOffer.user.id);
-  }
-  for (const q of state.queue) ids.add(q.user.id);
-  if (ids.has(rawTargetId)) return rawTargetId;
-  for (const realId of ids) {
-    if (opaqueRoomUserId(salt, realId) === rawTargetId) return realId;
+  const aliases = state.publicAliases;
+  if (aliases) {
+    for (const [realId, alias] of Object.entries(aliases)) {
+      if (alias === rawTargetId) return realId;
+    }
   }
   return rawTargetId;
 }
 
-function sanitizeWebUser(salt: string | undefined, user: UserRef): UserRef {
+function sanitizeWebUser(state: RoomState, user: UserRef): UserRef {
   return {
-    id: opaqueRoomUserId(salt, user.id),
+    id: opaqueRoomUserId(state, user.id),
     name: user.ign || user.name,
     avatar: null,
     ...(user.ign ? { ign: user.ign } : {}),
@@ -231,7 +257,7 @@ function sanitizeWebUser(salt: string | undefined, user: UserRef): UserRef {
 }
 
 export function serializeRoomForWeb(state: RoomState): RoomState {
-  const salt = state.publicSalt;
+  ensureRoomAliases(state);
   const discordLinked = Boolean(
     state.discordLinked || (state.source !== "web" && Boolean(state.messageId))
   );
@@ -248,25 +274,25 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
     shortName: state.shortName,
     ch: state.ch,
     world: state.world,
-    leaderId: state.leaderId ? opaqueRoomUserId(salt, state.leaderId) : null,
+    leaderId: state.leaderId ? opaqueRoomUserId(state, state.leaderId) : null,
     leaderName: state.leaderName ?? null,
     spots: state.spots.map((s) => ({
       index: s.index,
       label: s.label,
       x: s.x,
       y: s.y,
-      occupant: s.occupant ? sanitizeWebUser(salt, s.occupant) : null,
+      occupant: s.occupant ? sanitizeWebUser(state, s.occupant) : null,
       seatedAt: s.seatedAt,
       pendingOffer: s.pendingOffer
         ? {
-            user: sanitizeWebUser(salt, s.pendingOffer.user),
+            user: sanitizeWebUser(state, s.pendingOffer.user),
             offeredAt: s.pendingOffer.offeredAt,
             expiresAt: s.pendingOffer.expiresAt
           }
         : null
     })),
     queue: state.queue.map((q) => ({
-      user: sanitizeWebUser(salt, q.user),
+      user: sanitizeWebUser(state, q.user),
       joinedAt: q.joinedAt,
       ...(q.preferredSpots && q.preferredSpots.length > 0
         ? { preferredSpots: [...q.preferredSpots] }

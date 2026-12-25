@@ -473,7 +473,7 @@ async function handleSlashCommand(
 
     if (!env.GEMINI_API_KEY) {
       return ephemeralReply(
-        `Verify **${profile.ign}** (${profile.world}) in ~15 seconds on **https://maplelounge.app** using your own free Gemini key (click your IGN in the top-right → **Verify IGN**).`
+        `Automated IGN verification for **${profile.ign}** (${profile.world}) is temporarily unavailable while we upgrade verification. You can still use MapleQueue normally with your linked IGN.`
       );
     }
     const attachmentId = getOptionValue(sub.options, "screenshot");
@@ -659,15 +659,31 @@ async function handleSlashCommand(
   if (sub.name === "deletedata") {
     const guildId = interaction.guild_id;
     const channelId = interaction.channel_id;
-    await deleteUserProfile(env, guildId, actor.id).catch(() => {});
-    await releaseAllVerifiedIgnsForOwner(env, `discord:${actor.id}`).catch(() => {});
+    const failedSteps: string[] = [];
+    try {
+      await deleteUserProfile(env, guildId, actor.id);
+    } catch (err) {
+      console.error("Failed to delete Discord user profile:", err);
+      failedSteps.push("server IGN profile");
+    }
+    try {
+      await releaseAllVerifiedIgnsForOwner(env, `discord:${actor.id}`);
+    } catch (err) {
+      console.error("Failed to release verified IGN claims:", err);
+      failedSteps.push("verified IGN claims");
+    }
     await sendRoomCommand(getRoomStub(env, guildId, channelId), {
       type: "refresh_user",
       interactionId: `${interaction.id}:deldata`,
       actor
     }).catch(() => {});
+    if (failedSteps.length > 0) {
+      return ephemeralReply(
+        `Could not delete your ${failedSteps.join(" and ")} right now. Please try \`/map deletedata\` again in a moment.`
+      );
+    }
     return ephemeralReply(
-      "Deleted your saved MapleQueue IGN profile in this server and released any Discord-verified IGN claims. (Active queue seats stay until you click Leave or the room closes and purges after 24h.)"
+      "Deleted your saved MapleQueue IGN profile in **this server** and released all Discord-verified IGN claims globally. (If you linked an IGN in other Discord servers, run `/map deletedata` in each server. Active queue seats stay until you click Leave or the room closes and purges after 24h.)"
     );
   }
 

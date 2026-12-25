@@ -319,9 +319,9 @@ export function buildBoardPayload(
 
   const footerText =
     state.queue.length > 0
-      ? `**Queued (${state.queue.length})** · _Unofficial fan tool · Avatars via ClassicRank_`
+      ? `**Queued (${state.queue.length})** · _Unofficial fan tool · Data & avatars by [ClassicRank](<https://classicrank.com>)_`
       : state.status === "active"
-        ? "_No one queued — click + Join Queue below · Avatars via ClassicRank_"
+        ? "_No one queued — click + Join Queue below · Data & avatars by [ClassicRank](<https://classicrank.com>)_"
         : "_None_";
 
   containerChildren.push({
@@ -938,7 +938,7 @@ export function buildLauncherPayload(): DiscordMessagePayload {
             content:
               "## MapleQueue — Party Launcher\n" +
               "Link your **Maple IGN** first, then pick a map below to open a live queue thread.\n" +
-              "_Unofficial fan tool · Avatars via ClassicRank · Privacy: maplelounge.app/privacy.html_"
+              "_Unofficial fan tool · Data & avatars by [ClassicRank](<https://classicrank.com>) · [Privacy](<https://maplelounge.app/privacy.html>)_"
           },
           { type: 14, divider: true, spacing: 1 },
           {

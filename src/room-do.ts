@@ -16,6 +16,7 @@ import {
   createRoom,
   editChannel,
   editSpots,
+  ensureRoomAliases,
   expirePendingOffers,
   expireRoom,
   generatePublicSalt,
@@ -285,13 +286,19 @@ function normalizeRoomState(raw: RoomState): RoomState {
     Number.isFinite(raw.lastRenderedVisualRevision)
       ? raw.lastRenderedVisualRevision
       : 0;
-  return {
+  const normalized: RoomState = {
     ...raw,
     publicSalt: raw.publicSalt || generatePublicSalt(),
+    publicAliases:
+      raw.publicAliases && typeof raw.publicAliases === "object"
+        ? { ...raw.publicAliases }
+        : {},
     lastAttachmentId: raw.lastAttachmentId ?? null,
     lastAttachmentFilename: raw.lastAttachmentFilename ?? null,
     lastRenderedVisualRevision: renderedRev
   };
+  ensureRoomAliases(normalized);
+  return normalized;
 }
 
 export class MapRoomDO extends DurableObject<Env> {
@@ -480,7 +487,8 @@ export class MapRoomDO extends DurableObject<Env> {
         ctx.storage.sql.exec("ALTER TABLE user_profiles ADD COLUMN verified_at INTEGER");
       }
 
-      if (this.hasPendingWork()) {
+      const existingState = this.loadState();
+      if (this.hasPendingWork() || existingState?.status === "closed") {
         await this.rescheduleAlarm(Date.now() + 1000);
       }
     });
@@ -491,7 +499,23 @@ export class MapRoomDO extends DurableObject<Env> {
       .exec<{ state_json: string }>("SELECT state_json FROM room WHERE id = 1")
       .toArray();
     const row = rows[0];
-    return row ? normalizeRoomState(JSON.parse(row.state_json) as RoomState) : null;
+    if (!row) return null;
+    const raw = JSON.parse(row.state_json) as RoomState;
+    const hadSalt = Boolean(raw.publicSalt);
+    const prevAliasCount =
+      raw.publicAliases && typeof raw.publicAliases === "object"
+        ? Object.keys(raw.publicAliases).length
+        : 0;
+    const normalized = normalizeRoomState(raw);
+    const nextAliasCount = Object.keys(normalized.publicAliases ?? {}).length;
+    if (!hadSalt || !raw.publicAliases || nextAliasCount !== prevAliasCount) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO room (id, state_json) VALUES (1, ?)
+         ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json`,
+        JSON.stringify(normalized)
+      );
+    }
+    return normalized;
   }
 
   private saveState(state: RoomState): void {
@@ -759,11 +783,17 @@ export class MapRoomDO extends DurableObject<Env> {
     ) {
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec("DELETE FROM room");
+        this.ctx.storage.sql.exec("DELETE FROM seen_interactions");
         this.ctx.storage.sql.exec("DELETE FROM pending_edits");
         this.ctx.storage.sql.exec("DELETE FROM pending_pings");
         this.ctx.storage.sql.exec("DELETE FROM message_attachments");
       });
       return null;
+    }
+
+    if (state.status === "closed") {
+      this.ctx.waitUntil(this.rescheduleAlarm().catch(() => {}));
+      return state;
     }
 
     if (state.status === "opening" && now - state.updatedAt >= OPENING_TIMEOUT_MS) {
@@ -1364,11 +1394,7 @@ export class MapRoomDO extends DurableObject<Env> {
           server.send(
             JSON.stringify({
               type: "state",
-              state: {
-                ...current,
-                lastAttachmentId: null,
-                lastAttachmentFilename: null
-              }
+              state: serializeRoomForWeb(current)
             })
           );
         } catch {

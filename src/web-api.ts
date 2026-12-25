@@ -274,12 +274,13 @@ export async function releaseAllVerifiedIgnsForOwner(
   ownerId: string
 ): Promise<void> {
   if (!ownerId) return;
-  await getDirectoryStub(env)
-    .fetch(
-      `https://room.internal/verified-ign?ownerId=${encodeURIComponent(ownerId)}&all=1`,
-      { method: "DELETE" }
-    )
-    .catch(() => {});
+  const res = await getDirectoryStub(env).fetch(
+    `https://room.internal/verified-ign?ownerId=${encodeURIComponent(ownerId)}&all=1`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) {
+    throw new Error(`Verified IGN release failed: ${res.status}`);
+  }
 }
 
 export async function startVerifyChallenge(
@@ -411,6 +412,27 @@ export function sanitizeRoomForWeb(state: RoomState): RoomState {
   return serializeRoomForWeb(state);
 }
 
+export function sanitizeWebReply(reply: string, state: RoomState): string {
+  if (!reply || !reply.includes("<@")) return reply;
+  const namesById = new Map<string, string>();
+  if (state.leaderId && state.leaderName) {
+    namesById.set(state.leaderId, state.leaderName);
+  }
+  for (const s of state.spots) {
+    if (s.occupant) namesById.set(s.occupant.id, s.occupant.ign || s.occupant.name);
+    if (s.pendingOffer) {
+      namesById.set(s.pendingOffer.user.id, s.pendingOffer.user.ign || s.pendingOffer.user.name);
+    }
+  }
+  for (const q of state.queue) {
+    namesById.set(q.user.id, q.user.ign || q.user.name);
+  }
+  return reply.replace(/<@!?([^>\s]+)>/g, (_m, rawId: string) => {
+    const label = namesById.get(rawId);
+    return label ? `**${label}**` : "another player";
+  });
+}
+
 function extractBearerToken(request: Request, url: URL): string | null {
   const auth = request.headers.get("Authorization");
   if (auth && auth.startsWith("Bearer ")) {
@@ -522,6 +544,18 @@ export async function handleWebApiRequest(
   }
 
   if (request.method === "POST" && url.pathname === "/api/web/verify/start") {
+    if (!env.GEMINI_API_KEY?.trim()) {
+      return jsonWithCors(
+        request,
+        {
+          ok: false,
+          code: "VERIFY_UNAVAILABLE",
+          error:
+            "Automated IGN verification is currently unavailable while we upgrade verification. Your Gemini key never leaves your browser."
+        },
+        503
+      );
+    }
     let body: { ownerId?: string; ign?: string; world?: string; regenerate?: boolean };
     try {
       body = (await request.json()) as typeof body;
@@ -706,10 +740,27 @@ export async function handleWebApiRequest(
     ).slice(0, 12);
     const now = Date.now();
     const resolved = await Promise.all(codes.map((c) => lookupDirectoryEntry(env, c)));
-    const rooms = resolved.filter(
-      (entry): entry is DirectoryRoomEntry =>
-        entry !== null && entry.status === "active" && entry.expiresAt > now
-    );
+    const rooms = resolved
+      .filter(
+        (entry): entry is DirectoryRoomEntry =>
+          entry !== null && entry.status === "active" && entry.expiresAt > now
+      )
+      .map((entry) => ({
+        code: entry.code,
+        source: entry.source,
+        mapSlug: entry.mapSlug,
+        mapName: entry.mapName,
+        shortName: entry.shortName,
+        ch: entry.ch,
+        world: entry.world,
+        activeCount: entry.activeCount,
+        spotCount: entry.spotCount,
+        queueCount: entry.queueCount,
+        isPublic: entry.isPublic,
+        status: entry.status,
+        updatedAt: entry.updatedAt,
+        expiresAt: entry.expiresAt
+      }));
     return jsonWithCors(request, { ok: true, rooms });
   }
 
@@ -859,7 +910,7 @@ export async function handleWebApiRequest(
         state: sanitizeRoomForWeb(openData.state),
         leaderToken,
         sessionToken: leaderToken,
-        userId: opaqueRoomUserId(openData.state.publicSalt, creator.id),
+        userId: opaqueRoomUserId(openData.state, creator.id),
         role: "leader"
       },
       201
@@ -907,8 +958,12 @@ export async function handleWebApiRequest(
     if (!state) {
       return jsonWithCors(request, { ok: false, error: "Room not found." }, 404);
     }
-    const callerId = tokenPayload && tokenPayload.code === code ? tokenPayload.u : null;
-    const isMod = tokenPayload && tokenPayload.code === code ? tokenPayload.m === 1 : false;
+    const validGetTok =
+      tokenPayload && tokenPayload.code === code && tokenPayload.r === state.roomId
+        ? tokenPayload
+        : null;
+    const callerId = validGetTok ? validGetTok.u : null;
+    const isMod = validGetTok ? validGetTok.m === 1 : false;
     const canManage = callerId ? canManageRoom(state, callerId, isMod) : false;
     return jsonWithCors(request, {
       ok: true,
@@ -916,7 +971,7 @@ export async function handleWebApiRequest(
       state: sanitizeRoomForWeb(state),
       canManage,
       isMod,
-      userId: callerId ? opaqueRoomUserId(state.publicSalt, callerId) : null
+      userId: callerId ? opaqueRoomUserId(state, callerId) : null
     });
   }
 
@@ -964,17 +1019,56 @@ export async function handleWebApiRequest(
     //   and can NEVER claim an ID that already belongs to any participant or leader in the room.
     let actor: UserRef;
     let isMod = false;
+    let reissueToken = false;
     const canEstablishSession = isWebRoom && (body.action === "join" || body.action === "adopt_guest");
     if (validTok) {
-      actor = {
-        id: validTok.u,
-        name: validTok.name,
-        avatar: null,
-        ign: validTok.ign ?? validTok.name,
-        maplePhotoUrl: validTok.photo ?? null,
-        ...(validTok.v === 1 ? { verified: true } : {})
-      };
       isMod = validTok.m === 1;
+      const submittedIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
+      const isWebIdentityRefresh =
+        canEstablishSession &&
+        validTok.u.startsWith("web_") &&
+        Boolean(submittedIgn);
+      if (isWebIdentityRefresh) {
+        if (!IGN_RE.test(submittedIgn)) {
+          return jsonWithCors(
+            request,
+            { ok: false, error: "Link your MapleStory Classic IGN before joining." },
+            400
+          );
+        }
+        const ownership = await resolveWebIgnOwnership(
+          env,
+          submittedIgn,
+          state.world,
+          body.actor?.verifiedToken
+        );
+        if (!ownership.ok) {
+          return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
+        }
+        const nextIgn = sanitizeLabel(submittedIgn, 16) || "Player";
+        const nextPhoto =
+          body.actor?.maplePhotoUrl !== undefined
+            ? body.actor.maplePhotoUrl ?? null
+            : validTok.photo ?? null;
+        actor = {
+          id: validTok.u,
+          name: nextIgn,
+          avatar: null,
+          ign: nextIgn,
+          maplePhotoUrl: nextPhoto,
+          ...(ownership.verified ? { verified: true } : {})
+        };
+        reissueToken = true;
+      } else {
+        actor = {
+          id: validTok.u,
+          name: validTok.name,
+          avatar: null,
+          ign: validTok.ign ?? validTok.name,
+          maplePhotoUrl: validTok.photo ?? null,
+          ...(validTok.v === 1 ? { verified: true } : {})
+        };
+      }
     } else if (canEstablishSession) {
       const rawIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
       const rawId = String(body.actor?.id ?? "").trim();
@@ -1259,9 +1353,9 @@ export async function handleWebApiRequest(
       else await updateDir;
     }
 
-    // Always issue a signed session token when a new web player joins or adopts a guest seat!
+    // Issue or refresh a signed session token when a web player joins or adopts a guest seat!
     let nextToken: string | undefined;
-    if (isWebRoom && result.ok && !validTok) {
+    if (isWebRoom && result.ok && (!validTok || reissueToken)) {
       nextToken = await signWebToken(
         {
           code,
@@ -1272,7 +1366,7 @@ export async function handleWebApiRequest(
           ign: actor.ign ?? null,
           photo: actor.maplePhotoUrl ?? null,
           v: actor.verified ? 1 : 0,
-          m: 0,
+          m: isMod ? 1 : 0,
           exp: Date.now() + WEB_TOKEN_TTL_MS
         },
         env.DISCORD_BOT_TOKEN
@@ -1283,9 +1377,9 @@ export async function handleWebApiRequest(
       request,
       {
         ok: result.ok,
-        reply: result.reply,
+        reply: sanitizeWebReply(result.reply, latestState),
         state: sanitizeRoomForWeb(latestState),
-        userId: opaqueRoomUserId(latestState.publicSalt, actor.id),
+        userId: opaqueRoomUserId(latestState, actor.id),
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})
       },
       result.ok ? 200 : 400
