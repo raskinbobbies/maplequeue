@@ -129,7 +129,18 @@ export function buildBoardPayload(
     });
   }
 
-  containerChildren.push({ type: 14, divider: true, spacing: 1 }); // Separator
+  const interactiveSpotRows =
+    state.status === "active"
+      ? state.spots.filter(
+          (s) => !s.occupant && (Boolean(s.pendingOffer) || state.queue.length > 0)
+        ).length
+      : 0;
+  // Keep worst-case 8-open-spot custom boards safely within Discord's 40-component cap
+  const includeDividers = interactiveSpotRows < 7;
+
+  if (includeDividers) {
+    containerChildren.push({ type: 14, divider: true, spacing: 1 }); // Separator
+  }
 
   let occupiedBuffer: string[] = [];
   const flushOccupied = () => {
@@ -194,7 +205,9 @@ export function buildBoardPayload(
   }
   flushOccupied();
 
-  containerChildren.push({ type: 14, divider: true, spacing: 1 });
+  if (includeDividers) {
+    containerChildren.push({ type: 14, divider: true, spacing: 1 });
+  }
 
   const visibleQueue = state.queue.slice(0, MAX_VISIBLE_QUEUE);
   const overflow = state.queue.length - visibleQueue.length;
@@ -241,23 +254,35 @@ export function buildBoardPayload(
       ]
     });
     containerChildren.push({
-      type: 1, // ActionRow — leader & admin controls
+      type: 1, // ActionRow — leader & admin controls (max 5 buttons)
       components: [
         {
           type: 2,
           style: 1, // Primary
-          label: "+ Add Player (IGN)",
+          label: "+ Add Player",
           custom_id: buildCustomId(state.roomId, "addign")
         },
         {
           type: 2,
-          style: 2,
-          label: "Manage",
+          style: 1, // Primary
+          label: "Move / Assign",
+          custom_id: buildCustomId(state.roomId, "move_menu")
+        },
+        {
+          type: 2,
+          style: 4, // Danger
+          label: "Remove Player",
+          custom_id: buildCustomId(state.roomId, "remove_menu")
+        },
+        {
+          type: 2,
+          style: 2, // Secondary
+          label: "Map Settings",
           custom_id: buildCustomId(state.roomId, "manage")
         },
         {
           type: 2,
-          style: 2,
+          style: 2, // Secondary
           label: "👑 Claim Leader",
           custom_id: buildCustomId(state.roomId, "claim_leader")
         }
@@ -291,18 +316,12 @@ export function buildBoardPayload(
   return payload;
 }
 
-export function buildManagePanelPayload(
-  state: RoomState,
-  opts: { isMod?: boolean; actorId?: string } = {}
-): {
+export function buildMovePanelPayload(state: RoomState): {
   flags: number;
   content: string;
   allowed_mentions: { parse: string[] };
   components: DiscordComponent[];
-} {
-  const rows: DiscordComponent[] = [];
-
-  // Select 1: Assign / Offer / Move / Swap player (max 25 options)
+} | null {
   const assignOptions: Array<{ label: string; value: string; description: string }> = [];
   for (const s of state.spots) {
     if (s.occupant) {
@@ -327,21 +346,36 @@ export function buildManagePanelPayload(
       description: `Waitlist #${i + 1}`
     });
   }
-  if (assignOptions.length > 0) {
-    rows.push({
-      type: 1,
-      components: [
-        {
-          type: 3, // StringSelect
-          custom_id: buildCustomId(state.roomId, "assign_user"),
-          placeholder: "Assign / Move / Offer player...",
-          options: assignOptions
-        }
-      ]
-    });
-  }
+  if (assignOptions.length === 0) return null;
 
-  // Select 2: Remove seated player or cancel pending offer (max 8 spots <= 25)
+  return {
+    flags: DISCORD_EPHEMERAL,
+    content: `**Move / Assign Player — ${state.mapName} (Ch. ${state.ch})**`,
+    allowed_mentions: { parse: [] },
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 3, // StringSelect
+            custom_id: buildCustomId(state.roomId, "assign_user"),
+            placeholder: "Pick a player to move, swap, or assign...",
+            options: assignOptions
+          }
+        ]
+      }
+    ]
+  };
+}
+
+export function buildRemovePanelPayload(state: RoomState): {
+  flags: number;
+  content: string;
+  allowed_mentions: { parse: string[] };
+  components: DiscordComponent[];
+} | null {
+  const rows: DiscordComponent[] = [];
+
   const seatedOrOfferedOptions: Array<{ label: string; value: string; description: string }> = [];
   for (const s of state.spots) {
     if (s.occupant) {
@@ -358,7 +392,6 @@ export function buildManagePanelPayload(
       });
     }
   }
-
   if (seatedOrOfferedOptions.length > 0) {
     rows.push({
       type: 1,
@@ -373,13 +406,11 @@ export function buildManagePanelPayload(
     });
   }
 
-  // Select 3: Remove waitlist player (max 25 queue <= 25)
   const queueOptions = state.queue.slice(0, 25).map((q, i) => ({
     label: truncateCodePoints(q.user.ign || q.user.name, 100),
     value: q.user.id,
     description: `Waitlist #${i + 1}`
   }));
-
   if (queueOptions.length > 0) {
     rows.push({
       type: 1,
@@ -394,7 +425,28 @@ export function buildManagePanelPayload(
     });
   }
 
-  // Select 4: Pass Leader (other seated Discord members — never non-Discord guests)
+  if (rows.length === 0) return null;
+
+  return {
+    flags: DISCORD_EPHEMERAL,
+    content: `**Remove Player — ${state.mapName} (Ch. ${state.ch})**`,
+    allowed_mentions: { parse: [] },
+    components: rows
+  };
+}
+
+export function buildManagePanelPayload(
+  state: RoomState,
+  opts: { isMod?: boolean; actorId?: string } = {}
+): {
+  flags: number;
+  content: string;
+  allowed_mentions: { parse: string[] };
+  components: DiscordComponent[];
+} {
+  const rows: DiscordComponent[] = [];
+
+  // Pass Leader (other seated Discord members — never non-Discord guests)
   const leadOptions = state.spots
     .filter(
       (s) => s.occupant !== null && s.occupant.id !== state.leaderId && !isGuestUserId(s.occupant.id)
@@ -462,7 +514,7 @@ export function buildManagePanelPayload(
 
   return {
     flags: DISCORD_EPHEMERAL,
-    content: `**Manage ${state.mapName} (Ch. ${state.ch})**`,
+    content: `**Map Settings — ${state.mapName} (Ch. ${state.ch})**`,
     allowed_mentions: { parse: [] },
     components: rows
   };
@@ -579,8 +631,8 @@ export function buildManageAssignTargetPayload(
       {
         type: 2,
         style: 2,
-        label: "← Back to Manage",
-        custom_id: buildCustomId(state.roomId, "manage_back")
+        label: "← Pick Another Player",
+        custom_id: buildCustomId(state.roomId, "move_back")
       }
     ]
   });

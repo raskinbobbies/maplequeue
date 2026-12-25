@@ -282,6 +282,45 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       expect(unlinkedLeave.status).toBe(200);
       expect(sentCmds[0]?.type).toBe("leave");
 
+      // Separate Move / Assign, Remove Player, and Map Settings panels open focused ephemeral menus
+      const moveMenuRes = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-move-menu",
+            type: 3,
+            token: "t",
+            guild_id: "g1",
+            channel_id: "c1",
+            message: { id: "msg-77" },
+            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
+            data: { custom_id: "mq:room77:move_menu" }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { content: string; components?: unknown[] } };
+      expect(moveMenuRes.type).toBe(4);
+      expect(moveMenuRes.data.content).toContain("Move / Assign Player");
+      expect(JSON.stringify(moveMenuRes.data.components)).toContain("mq:room77:assign_user");
+
+      const removeMenuRes = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-remove-menu",
+            type: 3,
+            token: "t",
+            guild_id: "g1",
+            channel_id: "c1",
+            message: { id: "msg-77" },
+            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
+            data: { custom_id: "mq:room77:remove_menu" }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { content: string; components?: unknown[] } };
+      expect(removeMenuRes.type).toBe(4);
+      expect(removeMenuRes.data.content).toContain("Remove Player");
+      expect(JSON.stringify(removeMenuRes.data.components)).toContain("mq:room77:rmseat");
+
       // Removed Maple Chat custom_id is cleanly rejected
       const removedMaple = (await (
         await worker.fetch(

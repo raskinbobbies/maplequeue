@@ -9,6 +9,8 @@ import {
   buildLauncherPayload,
   buildManageAssignTargetPayload,
   buildManagePanelPayload,
+  buildMovePanelPayload,
+  buildRemovePanelPayload,
   countComponents,
   countTextChars
 } from "../src/format.ts";
@@ -107,6 +109,9 @@ describe("format and Discord limits", () => {
     expect(boardJson).not.toContain("Maple Chat");
     expect(boardJson).toContain("👑 Claim Leader");
     expect(boardJson).toContain("mq:r1:claim_leader");
+    expect(boardJson).toContain("mq:r1:move_menu");
+    expect(boardJson).toContain("mq:r1:remove_menu");
+    expect(boardJson).toContain("Map Settings");
 
     // Manage panel shows Claim Leader button ONLY to Admins/Mods who are not already the leader
     const leaderManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actorId: "1" }).components);
@@ -144,18 +149,26 @@ describe("format and Discord limits", () => {
       room = mustOk(joinQueue(room, u(`q${i}`, `Queued${i}`), 2000 + i));
     }
 
-    const panel = buildManagePanelPayload(room);
-    expect(panel.allowed_mentions).toEqual({ parse: [] });
-    expect(panel.components.length).toBe(5); // assign_user, rmseat, rmq, leadsel, buttons
-    const assignSel = (panel.components[0]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
-    const rmSeat = (panel.components[1]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
-    const rmQ = (panel.components[2]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
+    const movePanel = buildMovePanelPayload(room)!;
+    expect(movePanel.allowed_mentions).toEqual({ parse: [] });
+    expect(movePanel.components.length).toBe(1);
+    const assignSel = (movePanel.components[0]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
     expect(assignSel.custom_id).toBe("mq:r9:assign_user");
     expect(assignSel.options).toHaveLength(25);
+
+    const removePanel = buildRemovePanelPayload(room)!;
+    expect(removePanel.allowed_mentions).toEqual({ parse: [] });
+    expect(removePanel.components.length).toBe(2);
+    const rmSeat = (removePanel.components[0]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
+    const rmQ = (removePanel.components[1]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
     expect(rmSeat.custom_id).toBe("mq:r9:rmseat");
     expect(rmSeat.options).toHaveLength(8);
     expect(rmQ.custom_id).toBe("mq:r9:rmq");
     expect(rmQ.options).toHaveLength(25);
+
+    const panel = buildManagePanelPayload(room);
+    expect(panel.allowed_mentions).toEqual({ parse: [] });
+    expect(panel.components.length).toBe(2); // leadsel + map settings button row
 
     // Step-2 Assign/Swap panel for a seated player offers swapping with the other 7 spots
     const moveSub = buildManageAssignTargetPayload(room, "s1");

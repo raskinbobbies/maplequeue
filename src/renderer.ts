@@ -173,7 +173,9 @@ function drawCircularAvatar(
   }
 
   const ring = isLeader ? "#ffd156" : borderColor;
-  const crown = isLeader ? drawCrown(cx, cy - r - 4, Math.max(0.75, r / 15)) : "";
+  const crown = isLeader
+    ? drawCrown(cx, cy - r - 3, Math.min(1.25, Math.max(0.75, r / 19)))
+    : "";
 
   if (isSafeDataUri(avatarUri)) {
     const x = (cx - r).toFixed(1);
@@ -278,8 +280,8 @@ function drawWaitlistRail(
     }
   } else {
     const rightReserve = hasOverflow ? 102 : 64;
-    const startX = x + 64;
-    const availW = Math.max(100, w - 64 - rightReserve);
+    const startX = x + 72;
+    const availW = Math.max(100, w - 72 - rightReserve);
     const step = Math.min(68, availW / Math.max(1, visible.length));
     const avR = step < 44 ? 17 : step < 54 ? 19 : 21;
     const avCy = y + Math.max(avR + 7, Math.round(h * 0.4));

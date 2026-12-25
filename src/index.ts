@@ -31,7 +31,9 @@ import {
   buildLauncherPayload,
   buildLinkIgnModal,
   buildManageAssignTargetPayload,
-  buildManagePanelPayload
+  buildManagePanelPayload,
+  buildMovePanelPayload,
+  buildRemovePanelPayload
 } from "./format.ts";
 import { canManageRoom } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
@@ -638,6 +640,52 @@ async function handleComponent(
     return ephemeralReply("Invalid button payload.");
   }
 
+  if (parsed.action === "move_menu" || parsed.action === "move_back") {
+    const state = await fetchRoomState(stub);
+    if (
+      !state ||
+      state.status !== "active" ||
+      state.roomId !== parsed.roomId ||
+      (parsed.action === "move_menu" && sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+    ) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, linkedActor.id, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can move or assign players.");
+    }
+    const movePanel = buildMovePanelPayload(state);
+    if (!movePanel) {
+      return ephemeralReply("No players in this room or waitlist to move or assign yet.");
+    }
+    return Response.json({
+      type: parsed.action === "move_back" ? 7 : 4,
+      data: movePanel
+    });
+  }
+
+  if (parsed.action === "remove_menu") {
+    const state = await fetchRoomState(stub);
+    if (
+      !state ||
+      state.status !== "active" ||
+      state.roomId !== parsed.roomId ||
+      (sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+    ) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, linkedActor.id, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can remove players.");
+    }
+    const removePanel = buildRemovePanelPayload(state);
+    if (!removePanel) {
+      return ephemeralReply("No players to remove right now.");
+    }
+    return Response.json({
+      type: 4,
+      data: removePanel
+    });
+  }
+
   if (parsed.action === "manage" || parsed.action === "manage_back") {
     const state = await fetchRoomState(stub);
     if (
@@ -649,7 +697,7 @@ async function handleComponent(
       return ephemeralReply("That map queue is no longer active.");
     }
     if (!canManageRoom(state, linkedActor.id, isMod)) {
-      return ephemeralReply("Only the current Leader or a Mod can open Manage.");
+      return ephemeralReply("Only the current Leader or a Mod can open Map Settings.");
     }
     return Response.json({
       type: parsed.action === "manage_back" ? 7 : 4,
