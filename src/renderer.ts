@@ -372,10 +372,12 @@ export function buildTacticalCardSvg(
       layers.push(drawSchematicPlatforms(state, mapX, mapY, mapW, mapH));
     }
 
-    // Draw colored horizontal zone bands only on narrow vertical shafts with single-column stacked spots
+    // Draw colored horizontal zone bands only on full-height evenly spaced shafts (e.g. Rotting Shaft II)
     const isVerticallyStacked =
       state.spots.length >= 2 &&
-      state.spots.every((s) => Math.abs(s.x - 0.5) < 0.15);
+      state.spots.every((s) => Math.abs(s.x - 0.5) < 0.15) &&
+      state.spots[0]!.y <= 0.25 &&
+      state.spots[state.spots.length - 1]!.y >= 0.78;
     if (aspect < 0.6 && isVerticallyStacked) {
       const bandH = mapH / state.spots.length;
       state.spots.forEach((spot, i) => {
