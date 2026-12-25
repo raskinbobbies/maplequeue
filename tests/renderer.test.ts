@@ -63,7 +63,7 @@ describe("renderer and avatar fetcher", () => {
     const tallPng = await renderTacticalCardPng(tallRoom, avatars, {
       rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
     });
-    expect(readPngSize(tallPng)).toEqual({ width: 640, height: 360 });
+    expect(readPngSize(tallPng)).toEqual({ width: 1280, height: 720 });
 
     // Tall minimap renders circular player avatar directly on the map with pixelated ClassicRank portrait
     const mapleRoom = createRoom({
@@ -114,7 +114,7 @@ describe("renderer and avatar fetcher", () => {
       now: 1000
     });
     const customPng = await renderTacticalCardPng(customRoom, new Map(), {});
-    expect(readPngSize(customPng)).toEqual({ width: 640, height: 360 });
+    expect(readPngSize(customPng)).toEqual({ width: 1280, height: 720 });
 
     // Unsafe data URIs (e.g. SVG) are never interpolated into SVG output
     const badAvatars = new Map<string, string>([
@@ -166,7 +166,7 @@ describe("renderer and avatar fetcher", () => {
         return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0]), { status: 200 });
       }
       if (url.includes("22222222222222222222222222222222")) {
-        return new Response(new Uint8Array(70 * 1024), { status: 200 });
+        return new Response(new Uint8Array(140 * 1024), { status: 200 });
       }
       return new Response(TINY_PNG, { status: 200 });
     }) as unknown as typeof fetch;

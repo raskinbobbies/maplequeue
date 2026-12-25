@@ -5,7 +5,7 @@ import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
 const USER_ID_RE = /^\d{15,22}$/;
 const AVATAR_TIMEOUT_MS = 1500;
-const MAX_AVATAR_BYTES = 64 * 1024;
+const MAX_AVATAR_BYTES = 128 * 1024;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 45 * 1000;
 const MAX_CACHE_ENTRIES = 128;
@@ -77,8 +77,8 @@ function buildAvatarUrl(user: UserRef): string | null {
   if (!USER_ID_RE.test(user.id)) return null;
   const hash = validateAvatarHash(user.avatar);
   if (!hash) return null;
-  // Always request PNG (even for Nitro a_* animated hashes) — resvg does not decode GIF or WebP
-  return `https://cdn.discordapp.com/avatars/${user.id}/${hash}.png?size=64`;
+  // Always request 128px PNG (even for Nitro a_* animated hashes) — crisp on 1280x720 cards
+  return `https://cdn.discordapp.com/avatars/${user.id}/${hash}.png?size=128`;
 }
 
 async function readCappedBytes(res: Response, maxBytes: number): Promise<Uint8Array | null> {

@@ -7,6 +7,7 @@ import { MAP_PNG_ASSETS, type MapPngAsset } from "./map-assets.ts";
 
 const CANVAS_W = 640;
 const CANVAS_H = 360;
+const OUTPUT_W = 1280; // 2x HiDPI Retina crispness (~350 KB, ~105ms in WASM)
 const SAFE_DATA_URI_RE = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/;
 
 const SPOT_COLORS = [
@@ -629,7 +630,7 @@ export async function renderTacticalCardPng(
   await ensureWasm();
   const svg = buildTacticalCardSvg(state, avatars, mapAssets);
   const resvg = new Resvg(svg, {
-    fitTo: { mode: "width", value: CANVAS_W },
+    fitTo: { mode: "width", value: OUTPUT_W },
     font: { loadSystemFonts: false }
   });
   let rendered: { asPng(): Uint8Array; free(): void } | null = null;
