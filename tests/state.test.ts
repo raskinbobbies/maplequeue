@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   addGuestPlayer,
+  adoptGuestSeat,
   canManageRoom,
   claimLeader,
   claimSpot,
@@ -362,5 +363,64 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     // Leader can still manually override by specifying targetUserId
     const override = offerSpot(room, 4, "1", false, 1850, "5");
     expect(override.ok).toBe(true);
+  });
+
+  it("lets a verified player adopt their matching in-game guest seat so leadership can be passed to them", () => {
+    const preset = resolvePreset("rotting2")!;
+    let room = createRoom({
+      roomId: "adopt1",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: preset.slug,
+      mapName: preset.name,
+      shortName: preset.shortName,
+      ch: 7,
+      world: "Windia",
+      spots: preset.spots,
+      creator: { id: "web_lead", name: "RaskinRobbi", ign: "RaskinRobbi", avatar: null, verified: true },
+      now: 1000
+    });
+
+    // Leader adds BoboPotato as an in-game guest in Spot 1
+    room = mustOk(
+      addGuestPlayer(
+        room,
+        { id: "guest_bobopotato", name: "BoboPotato", ign: "BoboPotato", avatar: null },
+        1,
+        "web_lead",
+        false,
+        1100
+      )
+    );
+    expect(room.spots[1]?.occupant?.id).toBe("guest_bobopotato");
+    expect(passLeader(room, "guest_bobopotato", "web_lead", false, 1150).ok).toBe(false);
+
+    // Unverified user CANNOT adopt the guest seat
+    const unverifiedTry = adoptGuestSeat(
+      room,
+      { id: "web_impostor", name: "BoboPotato", ign: "BoboPotato", avatar: null, verified: false },
+      1200
+    );
+    expect(unverifiedTry).toBeNull();
+
+    // Verified BoboPotato adopts their guest seat in place, preserving seatedAt!
+    const adopted = adoptGuestSeat(
+      room,
+      { id: "web_bobo", name: "BoboPotato", ign: "BoboPotato", avatar: null, verified: true },
+      1300
+    );
+    expect(adopted?.ok).toBe(true);
+    room = adopted!.state;
+    expect(room.spots[1]?.occupant?.id).toBe("web_bobo");
+    expect(room.spots[1]?.occupant?.verified).toBe(true);
+    expect(room.spots[1]?.seatedAt).toBe(1100);
+
+    // Now the leader CAN pass leadership to BoboPotato!
+    const passed = passLeader(room, "web_bobo", "web_lead", false, 1400);
+    expect(passed.ok).toBe(true);
+    if (passed.ok) {
+      expect(passed.state.leaderId).toBe("web_bobo");
+      expect(canManageRoom(passed.state, "web_bobo", false)).toBe(true);
+    }
   });
 });

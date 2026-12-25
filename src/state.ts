@@ -270,6 +270,11 @@ export function joinQueue(
     return { ok: false, error: `You are already **#${qIdx + 1}** in the waitlist.` };
   }
 
+  const adopted = adoptGuestSeat(state, rawUser, now);
+  if (adopted) {
+    return adopted;
+  }
+
   const next = cloneState(state);
   if (next.queue.length >= MAX_QUEUE) {
     return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
@@ -294,6 +299,81 @@ export function joinQueue(
     visualChanged,
     reply: `Joined waitlist at **#${next.queue.length}** (${formatSpotPrefList(prefs, next.spots)}). The Party Leader will bump you when a spot opens.`
   };
+}
+
+export function adoptGuestSeat(
+  state: RoomState,
+  rawActor: UserRef,
+  now: number
+): MutationResult | null {
+  if (state.status !== "active") return null;
+  const actor = normalizeUser(rawActor);
+  if (!actor.verified || !actor.ign || isGuestUserId(actor.id)) return null;
+  if (
+    state.spots.some((s) => s.occupant?.id === actor.id || s.pendingOffer?.user.id === actor.id) ||
+    state.queue.some((q) => q.user.id === actor.id)
+  ) {
+    return null;
+  }
+  const ignLower = actor.ign.toLowerCase();
+  const matchesGuest = (u: UserRef | null | undefined): boolean =>
+    Boolean(u && isGuestUserId(u.id) && (u.ign || u.name).toLowerCase() === ignLower);
+
+  const next = cloneState(state);
+  const seated = next.spots.find((s) => matchesGuest(s.occupant));
+  if (seated && seated.occupant) {
+    seated.occupant = {
+      ...actor,
+      maplePhotoUrl: actor.maplePhotoUrl ?? seated.occupant.maplePhotoUrl ?? null
+    };
+    if (!next.leaderId) {
+      next.leaderId = actor.id;
+      next.leaderName = actor.ign || actor.name;
+    }
+    bumpRevision(next, now, true);
+    return {
+      ok: true,
+      state: next,
+      visualChanged: true,
+      reply: `Linked your verified IGN **${actor.ign}** to **${seated.index + 1} · ${seated.label}**.`
+    };
+  }
+
+  const offered = next.spots.find((s) => matchesGuest(s.pendingOffer?.user));
+  if (offered?.pendingOffer) {
+    offered.pendingOffer.user = {
+      ...actor,
+      maplePhotoUrl: actor.maplePhotoUrl ?? offered.pendingOffer.user.maplePhotoUrl ?? null
+    };
+    bumpRevision(next, now, true);
+    return {
+      ok: true,
+      state: next,
+      visualChanged: true,
+      reply: `Linked your verified IGN **${actor.ign}** to your active offer on **${offered.index + 1} · ${offered.label}**.`
+    };
+  }
+
+  const qEntry = next.queue.find((q) => matchesGuest(q.user));
+  if (qEntry) {
+    qEntry.user = {
+      ...actor,
+      maplePhotoUrl: actor.maplePhotoUrl ?? qEntry.user.maplePhotoUrl ?? null
+    };
+    if (!next.leaderId && !next.spots.some((s) => s.occupant !== null)) {
+      next.leaderId = actor.id;
+      next.leaderName = actor.ign || actor.name;
+    }
+    bumpRevision(next, now, true);
+    return {
+      ok: true,
+      state: next,
+      visualChanged: true,
+      reply: `Linked your verified IGN **${actor.ign}** to your queue spot.`
+    };
+  }
+
+  return null;
 }
 
 export function updateQueuePreference(

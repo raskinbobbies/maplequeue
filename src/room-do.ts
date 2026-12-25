@@ -3,6 +3,7 @@ import type { Env, PresetSpot, RoomState, UserProfile, UserRef, World } from "./
 import { MAX_SPOTS, OPENING_TIMEOUT_MS, PING_TTL_MS, SYNC_RECOVERY_ALARM_MS } from "./types.ts";
 import {
   addGuestPlayer,
+  adoptGuestSeat,
   claimLeader,
   claimSpot,
   closeRoom,
@@ -74,6 +75,12 @@ export type RoomCommand =
       guildId: string;
       channelId: string;
       canAttachFiles?: boolean;
+    }
+  | {
+      type: "adopt_guest";
+      interactionId: string;
+      roomId: string;
+      actor: UserRef;
     }
   | {
       type: "join";
@@ -2351,6 +2358,20 @@ export class MapRoomDO extends DurableObject<Env> {
 
     let outcome: StateOutcome;
     switch (cmd.type) {
+      case "adopt_guest": {
+        const adopted = adoptGuestSeat(current, cmd.actor, now);
+        if (!adopted) {
+          const res: RoomCommandResponse = {
+            ok: true,
+            reply: "No matching guest slot to link.",
+            state: current
+          };
+          this.recordSeen(cmd.interactionId, res, now);
+          return res;
+        }
+        outcome = adopted;
+        break;
+      }
       case "join":
         outcome = joinQueue(current, cmd.actor, now, cmd.preferredSpots);
         break;

@@ -1013,6 +1013,21 @@ export async function handleWebApiRequest(
     let cmd: RoomCommand | null = null;
 
     switch (body.action) {
+      case "adopt_guest":
+        if (!actor.verified) {
+          return jsonWithCors(
+            request,
+            { ok: false, error: "Verify your IGN first to claim an in-game guest seat." },
+            403
+          );
+        }
+        cmd = {
+          type: "adopt_guest",
+          interactionId,
+          roomId: state.roomId,
+          actor
+        };
+        break;
       case "join":
         cmd = {
           type: "join",
