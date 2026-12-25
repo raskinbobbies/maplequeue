@@ -6,6 +6,7 @@ export interface UserRef {
   avatar: string | null;
   ign?: string | null;
   maplePhotoUrl?: string | null;
+  verified?: boolean;
 }
 
 export interface UserProfile {
@@ -15,6 +16,8 @@ export interface UserProfile {
   job: string | null;
   level: number | null;
   photoUrl: string;
+  verified?: boolean;
+  verifiedAt?: number | null;
   updatedAt: number;
 }
 
@@ -88,6 +91,7 @@ export interface Env {
   DISCORD_PUBLIC_KEY: string;
   DISCORD_BOT_TOKEN: string;
   DISCORD_APPLICATION_ID: string;
+  GEMINI_API_KEY?: string;
 }
 
 export const MAX_SPOTS = 8;
@@ -124,6 +128,15 @@ export interface DiscordOption {
   focused?: boolean;
 }
 
+export interface DiscordAttachment {
+  id: string;
+  url: string;
+  proxy_url?: string;
+  filename?: string;
+  content_type?: string;
+  size?: number;
+}
+
 export interface DiscordInteraction {
   id: string;
   application_id?: string;
@@ -141,6 +154,9 @@ export interface DiscordInteraction {
     custom_id?: string;
     values?: string[];
     options?: DiscordOption[];
+    resolved?: {
+      attachments?: Record<string, DiscordAttachment>;
+    };
     components?: Array<{
       type: number;
       component?: { type: number; custom_id?: string; value?: string };

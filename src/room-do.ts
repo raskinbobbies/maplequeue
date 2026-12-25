@@ -22,6 +22,11 @@ import {
   type StateOutcome
 } from "./state.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
+import {
+  generateVerifyCode,
+  MAX_VERIFY_ATTEMPTS,
+  VERIFY_CODE_TTL_MS
+} from "./verify.ts";
 import { buildBoardPayload, type DiscordMessagePayload } from "./format.ts";
 import {
   createDiscordClient,
@@ -362,6 +367,24 @@ export class MapRoomDO extends DurableObject<Env> {
           updated_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS verified_igns (
+          ign_lower TEXT NOT NULL,
+          world TEXT NOT NULL,
+          ign TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          verified_at INTEGER NOT NULL,
+          PRIMARY KEY (ign_lower, world)
+        );
+        CREATE TABLE IF NOT EXISTS verify_challenges (
+          owner_id TEXT NOT NULL,
+          ign_lower TEXT NOT NULL,
+          world TEXT NOT NULL,
+          ign TEXT NOT NULL,
+          code TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (owner_id, ign_lower, world)
+        );
       `);
 
       // Migrate PR 1 pending_edits schema (payload_json -> state_json + legacy_payload_json)
@@ -419,6 +442,18 @@ export class MapRoomDO extends DurableObject<Env> {
         ctx.storage.sql.exec(
           "ALTER TABLE message_attachments ADD COLUMN image_retry_after INTEGER NOT NULL DEFAULT 0"
         );
+      }
+
+      const profCols = ctx.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(user_profiles)")
+        .toArray();
+      if (profCols.length > 0 && !profCols.some((c) => c.name === "verified")) {
+        ctx.storage.sql.exec(
+          "ALTER TABLE user_profiles ADD COLUMN verified INTEGER NOT NULL DEFAULT 0"
+        );
+      }
+      if (profCols.length > 0 && !profCols.some((c) => c.name === "verified_at")) {
+        ctx.storage.sql.exec("ALTER TABLE user_profiles ADD COLUMN verified_at INTEGER");
       }
 
       if (this.hasPendingWork()) {
@@ -1460,6 +1495,244 @@ export class MapRoomDO extends DurableObject<Env> {
       );
       return Response.json({ ok: true });
     }
+    if (url.pathname === "/verified-ign" && request.method === "GET") {
+      const ign = (url.searchParams.get("ign") ?? "").trim();
+      const world = (url.searchParams.get("world") ?? "Windia") === "Zenith" ? "Zenith" : "Windia";
+      if (!ign) return Response.json({ record: null });
+      const rows = this.ctx.storage.sql
+        .exec<{ ign: string; world: string; owner_id: string; verified_at: number }>(
+          "SELECT ign, world, owner_id, verified_at FROM verified_igns WHERE ign_lower = ? AND world = ? LIMIT 1",
+          ign.toLowerCase(),
+          world
+        )
+        .toArray();
+      const r = rows[0];
+      return Response.json({
+        record: r
+          ? {
+              ign: r.ign,
+              world: r.world === "Zenith" ? "Zenith" : "Windia",
+              ownerId: r.owner_id,
+              verifiedAt: r.verified_at
+            }
+          : null
+      });
+    }
+    if (url.pathname === "/verified-ign" && request.method === "PUT") {
+      const b = (await request.json()) as {
+        ign?: string;
+        world?: string;
+        ownerId?: string;
+        verifiedAt?: number;
+        force?: boolean;
+      };
+      const ign = String(b?.ign ?? "").trim();
+      const world = b?.world === "Zenith" ? "Zenith" : "Windia";
+      const ownerId = String(b?.ownerId ?? "").trim();
+      if (!ign || !ownerId) return new Response("Invalid verified IGN", { status: 400 });
+      const ignLower = ign.toLowerCase();
+      const existing = this.ctx.storage.sql
+        .exec<{ owner_id: string }>(
+          "SELECT owner_id FROM verified_igns WHERE ign_lower = ? AND world = ? LIMIT 1",
+          ignLower,
+          world
+        )
+        .toArray()[0];
+      if (existing && existing.owner_id !== ownerId && !b.force) {
+        return Response.json(
+          { ok: false, error: "IGN is already verified by another player." },
+          { status: 409 }
+        );
+      }
+      const verifiedAt = typeof b.verifiedAt === "number" ? b.verifiedAt : Date.now();
+      this.ctx.storage.sql.exec(
+        `INSERT INTO verified_igns (ign_lower, world, ign, owner_id, verified_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(ign_lower, world) DO UPDATE SET
+           ign = excluded.ign,
+           owner_id = excluded.owner_id,
+           verified_at = excluded.verified_at`,
+        ignLower,
+        world,
+        ign,
+        ownerId,
+        verifiedAt
+      );
+      return Response.json({ ok: true, record: { ign, world, ownerId, verifiedAt } });
+    }
+    if (url.pathname === "/verified-ign" && request.method === "DELETE") {
+      const ign = (url.searchParams.get("ign") ?? "").trim();
+      const world = (url.searchParams.get("world") ?? "Windia") === "Zenith" ? "Zenith" : "Windia";
+      const ownerId = (url.searchParams.get("ownerId") ?? "").trim();
+      const force = url.searchParams.get("force") === "1";
+      if (!ign) return new Response("Missing ign", { status: 400 });
+      if (force) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM verified_igns WHERE ign_lower = ? AND world = ?",
+          ign.toLowerCase(),
+          world
+        );
+      } else if (ownerId) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM verified_igns WHERE ign_lower = ? AND world = ? AND owner_id = ?",
+          ign.toLowerCase(),
+          world,
+          ownerId
+        );
+      }
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/verify-challenge" && request.method === "POST") {
+      const b = (await request.json()) as {
+        ownerId?: string;
+        ign?: string;
+        world?: string;
+        regenerate?: boolean;
+      };
+      const ownerId = String(b?.ownerId ?? "").trim();
+      const ign = String(b?.ign ?? "").trim();
+      const world = b?.world === "Zenith" ? "Zenith" : "Windia";
+      if (!ownerId || !ign) return new Response("Invalid challenge", { status: 400 });
+      const now = Date.now();
+      this.ctx.storage.sql.exec("DELETE FROM verify_challenges WHERE expires_at < ?", now);
+      const ignLower = ign.toLowerCase();
+      if (!b.regenerate) {
+        const prev = this.ctx.storage.sql
+          .exec<{ ign: string; code: string; expires_at: number; attempts: number }>(
+            "SELECT ign, code, expires_at, attempts FROM verify_challenges WHERE owner_id = ? AND ign_lower = ? AND world = ? LIMIT 1",
+            ownerId,
+            ignLower,
+            world
+          )
+          .toArray()[0];
+        if (prev && prev.expires_at > now && prev.attempts < MAX_VERIFY_ATTEMPTS) {
+          return Response.json({
+            ok: true,
+            challenge: {
+              ownerId,
+              ign: prev.ign,
+              world,
+              code: prev.code,
+              expiresAt: prev.expires_at,
+              attempts: prev.attempts
+            }
+          });
+        }
+      }
+      const code = generateVerifyCode();
+      const expiresAt = now + VERIFY_CODE_TTL_MS;
+      this.ctx.storage.sql.exec(
+        `INSERT INTO verify_challenges (owner_id, ign_lower, world, ign, code, expires_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, 0)
+         ON CONFLICT(owner_id, ign_lower, world) DO UPDATE SET
+           ign = excluded.ign,
+           code = excluded.code,
+           expires_at = excluded.expires_at,
+           attempts = 0`,
+        ownerId,
+        ignLower,
+        world,
+        ign,
+        code,
+        expiresAt
+      );
+      return Response.json({
+        ok: true,
+        challenge: { ownerId, ign, world, code, expiresAt, attempts: 0 }
+      });
+    }
+    if (url.pathname === "/verify-challenge" && request.method === "GET") {
+      const ownerId = (url.searchParams.get("ownerId") ?? "").trim();
+      const ign = (url.searchParams.get("ign") ?? "").trim();
+      const world = (url.searchParams.get("world") ?? "Windia") === "Zenith" ? "Zenith" : "Windia";
+      if (!ownerId) return Response.json({ challenge: null });
+      const now = Date.now();
+      this.ctx.storage.sql.exec("DELETE FROM verify_challenges WHERE expires_at < ?", now);
+      const rows = ign
+        ? this.ctx.storage.sql
+            .exec<{ ign: string; world: string; code: string; expires_at: number; attempts: number }>(
+              "SELECT ign, world, code, expires_at, attempts FROM verify_challenges WHERE owner_id = ? AND ign_lower = ? AND world = ? LIMIT 1",
+              ownerId,
+              ign.toLowerCase(),
+              world
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<{ ign: string; world: string; code: string; expires_at: number; attempts: number }>(
+              "SELECT ign, world, code, expires_at, attempts FROM verify_challenges WHERE owner_id = ? ORDER BY expires_at DESC LIMIT 1",
+              ownerId
+            )
+            .toArray();
+      const r = rows[0];
+      return Response.json({
+        challenge: r
+          ? {
+              ownerId,
+              ign: r.ign,
+              world: r.world === "Zenith" ? "Zenith" : "Windia",
+              code: r.code,
+              expiresAt: r.expires_at,
+              attempts: r.attempts
+            }
+          : null
+      });
+    }
+    if (url.pathname === "/verify-challenge/attempt" && request.method === "POST") {
+      const b = (await request.json()) as { ownerId?: string; ign?: string; world?: string };
+      const ownerId = String(b?.ownerId ?? "").trim();
+      const ign = String(b?.ign ?? "").trim();
+      const world = b?.world === "Zenith" ? "Zenith" : "Windia";
+      if (!ownerId || !ign) return new Response("Invalid attempt", { status: 400 });
+      const now = Date.now();
+      const ignLower = ign.toLowerCase();
+      const row = this.ctx.storage.sql
+        .exec<{ ign: string; code: string; expires_at: number; attempts: number }>(
+          "SELECT ign, code, expires_at, attempts FROM verify_challenges WHERE owner_id = ? AND ign_lower = ? AND world = ? LIMIT 1",
+          ownerId,
+          ignLower,
+          world
+        )
+        .toArray()[0];
+      if (!row || row.expires_at <= now) {
+        return Response.json({ ok: false, reason: "expired" }, { status: 404 });
+      }
+      if (row.attempts >= MAX_VERIFY_ATTEMPTS) {
+        return Response.json({ ok: false, reason: "too_many_attempts" }, { status: 429 });
+      }
+      const nextAttempts = row.attempts + 1;
+      this.ctx.storage.sql.exec(
+        "UPDATE verify_challenges SET attempts = ? WHERE owner_id = ? AND ign_lower = ? AND world = ?",
+        nextAttempts,
+        ownerId,
+        ignLower,
+        world
+      );
+      return Response.json({
+        ok: true,
+        challenge: {
+          ownerId,
+          ign: row.ign,
+          world,
+          code: row.code,
+          expiresAt: row.expires_at,
+          attempts: nextAttempts
+        }
+      });
+    }
+    if (url.pathname === "/verify-challenge" && request.method === "DELETE") {
+      const ownerId = (url.searchParams.get("ownerId") ?? "").trim();
+      const ign = (url.searchParams.get("ign") ?? "").trim();
+      const world = (url.searchParams.get("world") ?? "Windia") === "Zenith" ? "Zenith" : "Windia";
+      if (ownerId && ign) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM verify_challenges WHERE owner_id = ? AND ign_lower = ? AND world = ?",
+          ownerId,
+          ign.toLowerCase(),
+          world
+        );
+      }
+      return Response.json({ ok: true });
+    }
     if (url.pathname === "/state" && request.method === "GET") {
       const state = this.reconcileExpiry(Date.now());
       return Response.json({ state });
@@ -1480,9 +1753,11 @@ export class MapRoomDO extends DurableObject<Env> {
           job: string | null;
           level: number | null;
           photo_url: string;
+          verified: number | null;
+          verified_at: number | null;
           updated_at: number;
         }>(
-          "SELECT user_id, ign, world, job, level, photo_url, updated_at FROM user_profiles WHERE user_id = ? LIMIT 1",
+          "SELECT user_id, ign, world, job, level, photo_url, verified, verified_at, updated_at FROM user_profiles WHERE user_id = ? LIMIT 1",
           userId
         )
         .toArray();
@@ -1496,6 +1771,8 @@ export class MapRoomDO extends DurableObject<Env> {
               job: r.job,
               level: r.level,
               photoUrl: r.photo_url,
+              verified: r.verified === 1,
+              verifiedAt: r.verified_at ?? null,
               updatedAt: r.updated_at
             }
           : null;
@@ -1507,14 +1784,16 @@ export class MapRoomDO extends DurableObject<Env> {
         return new Response("Invalid profile", { status: 400 });
       }
       this.ctx.storage.sql.exec(
-        `INSERT INTO user_profiles (user_id, ign, world, job, level, photo_url, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO user_profiles (user_id, ign, world, job, level, photo_url, verified, verified_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE SET
            ign = excluded.ign,
            world = excluded.world,
            job = excluded.job,
            level = excluded.level,
            photo_url = excluded.photo_url,
+           verified = excluded.verified,
+           verified_at = excluded.verified_at,
            updated_at = excluded.updated_at`,
         body.userId,
         body.ign,
@@ -1522,6 +1801,8 @@ export class MapRoomDO extends DurableObject<Env> {
         body.job ?? null,
         body.level ?? null,
         body.photoUrl,
+        body.verified ? 1 : 0,
+        body.verifiedAt ?? null,
         body.updatedAt || Date.now()
       );
       return Response.json({ ok: true });

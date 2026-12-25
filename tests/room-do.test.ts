@@ -113,6 +113,11 @@ function makeMockDOState(
           toArray: () => [{ name: "message_id" }, { name: "image_retry_after" }]
         };
       }
+      if (q.startsWith("PRAGMA TABLE_INFO(USER_PROFILES)")) {
+        return {
+          toArray: () => [{ name: "user_id" }, { name: "verified" }, { name: "verified_at" }]
+        };
+      }
       if (q.startsWith("ALTER TABLE")) {
         return { toArray: () => [] };
       }

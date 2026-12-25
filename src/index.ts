@@ -50,11 +50,18 @@ import {
 import {
   buildDiscordWebRoomCode,
   buildWebRoomUrl,
+  claimVerifiedIgn,
+  clearVerifyChallenge,
+  consumeVerifyAttempt,
   handleWebApiRequest,
+  lookupVerifiedIgn,
+  releaseVerifiedIgn,
   signWebToken,
+  startVerifyChallenge,
   upsertDirectoryEntry,
   WEB_TOKEN_TTL_MS
 } from "./web-api.ts";
+import { fetchDiscordAttachmentImage, verifyScreenshotWithGemini } from "./verify.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export { MapRoomDO } from "./room-do.ts";
@@ -273,7 +280,8 @@ async function requireLinkedActor(
   return {
     ...actor,
     ign: profile.ign,
-    maplePhotoUrl: profile.photoUrl
+    maplePhotoUrl: profile.photoUrl,
+    ...(profile.verified ? { verified: true } : {})
   };
 }
 
@@ -288,8 +296,13 @@ async function handleIgnUpdate(
 ): Promise<string> {
   const trimmed = rawIgn.trim();
   const roomStub = getRoomStub(env, guildId, channelId);
+  const discordOwnerId = `discord:${baseActor.id}`;
+  const prevProfile = await fetchUserProfile(env, guildId, baseActor.id);
 
   if (!trimmed) {
+    if (prevProfile?.verified) {
+      await releaseVerifiedIgn(env, prevProfile.ign, prevProfile.world, discordOwnerId);
+    }
     await deleteUserProfile(env, guildId, baseActor.id);
     await sendRoomCommand(roomStub, {
       type: "refresh_user",
@@ -316,6 +329,19 @@ async function handleIgnUpdate(
   }
 
   const c = lookup.character;
+  const verifiedRec = await lookupVerifiedIgn(env, c.ign, c.world);
+  if (verifiedRec && verifiedRec.ownerId !== discordOwnerId) {
+    return `**${c.ign}** (${c.world}) is already **✓ Verified** by another player and cannot be claimed.`;
+  }
+  const alreadyOwnedVerified = Boolean(verifiedRec && verifiedRec.ownerId === discordOwnerId);
+
+  if (
+    prevProfile?.verified &&
+    (prevProfile.ign.toLowerCase() !== c.ign.toLowerCase() || prevProfile.world !== c.world)
+  ) {
+    await releaseVerifiedIgn(env, prevProfile.ign, prevProfile.world, discordOwnerId);
+  }
+
   await saveUserProfile(env, guildId, {
     userId: baseActor.id,
     ign: c.ign,
@@ -323,13 +349,16 @@ async function handleIgnUpdate(
     job: c.job,
     level: c.level,
     photoUrl: c.photoUrl,
+    verified: alreadyOwnedVerified,
+    verifiedAt: alreadyOwnedVerified ? verifiedRec!.verifiedAt : null,
     updatedAt: Date.now()
   });
 
   const enriched: UserRef = {
     ...baseActor,
     ign: c.ign,
-    maplePhotoUrl: c.photoUrl
+    maplePhotoUrl: c.photoUrl,
+    ...(alreadyOwnedVerified ? { verified: true } : {})
   };
   await sendRoomCommand(roomStub, {
     type: "refresh_user",
@@ -341,7 +370,10 @@ async function handleIgnUpdate(
   if (c.level !== null) metaParts.push(`Lv.${c.level}`);
   if (c.job) metaParts.push(c.job);
   const meta = metaParts.length > 0 ? ` (${metaParts.join(" ")})` : "";
-  return `Linked **${c.ign}**${meta} · ${c.world}! Your MapleStory character avatar will now show on map boards.`;
+  const verifyTip = alreadyOwnedVerified
+    ? " Your **✓ Verified** badge is active!"
+    : "\nWant a **✓ Verified** badge and 1-to-1 IGN lock? Run `/map verify` (~15s in-game speech bubble screenshot).";
+  return `Linked **${c.ign}**${meta} · ${c.world}! Your MapleStory character avatar will now show on map boards.${verifyTip}`;
 }
 
 async function fetchRoomState(stub: DurableObjectStub): Promise<RoomState | null> {
@@ -401,6 +433,113 @@ async function handleSlashCommand(
       isMod
     });
     return ephemeralReply(res.reply);
+  }
+
+  if (sub.name === "verify") {
+    const guildId = interaction.guild_id;
+    const profile = await fetchUserProfile(env, guildId, actor.id);
+    if (!profile || !profile.ign) {
+      return ignRequiredReply();
+    }
+    const ownerId = `discord:${actor.id}`;
+    const existingVerified = await lookupVerifiedIgn(env, profile.ign, profile.world);
+    if (existingVerified && existingVerified.ownerId === ownerId) {
+      return ephemeralReply(
+        `**${profile.ign}** (${profile.world}) is already **✓ Verified** and locked to your Discord account!`
+      );
+    }
+    if (existingVerified && existingVerified.ownerId !== ownerId) {
+      return ephemeralReply(
+        `**${profile.ign}** (${profile.world}) is already **✓ Verified** by another player.`
+      );
+    }
+
+    const attachmentId = getOptionValue(sub.options, "screenshot");
+    if (!attachmentId || typeof attachmentId !== "string") {
+      const challenge = await startVerifyChallenge(env, ownerId, profile.ign, profile.world);
+      if (!challenge) {
+        return ephemeralReply("Could not generate a verification code right now. Please try again.");
+      }
+      const expSec = Math.floor(challenge.expiresAt / 1000);
+      return ephemeralReply(
+        `**Verify ${profile.ign} (${profile.world}) — 15-Second Speech Bubble Check**\n` +
+          `1. Stand in a clear spot in MapleStory Classic and type \`${challenge.code}\` in **All Chat** so your **speech bubble** and **character nameplate** are both visible.\n` +
+          `2. Snap a screenshot and run:\n` +
+          `\`/map verify screenshot:<attach your image>\`\n` +
+          `_(Code expires <t:${expSec}:R>.)_`
+      );
+    }
+
+    const attachment = interaction.data?.resolved?.attachments?.[attachmentId];
+    if (!attachment?.url) {
+      return ephemeralReply("Could not read your attached screenshot. Please attach a PNG, JPEG, or WebP image.");
+    }
+
+    const runVerify = async (): Promise<string> => {
+      const attempt = await consumeVerifyAttempt(env, ownerId, profile.ign, profile.world);
+      if (!attempt.ok) {
+        return attempt.reason === "too_many_attempts"
+          ? "Too many tries on this code. Run `/map verify` without an attachment to get a fresh code."
+          : "No active verification code found (or it expired). Run `/map verify` first to get your code.";
+      }
+      const img = await fetchDiscordAttachmentImage(attachment.url);
+      if (!img.ok) return img.reason;
+
+      const vision = await verifyScreenshotWithGemini(
+        img.bytes,
+        img.mime,
+        attempt.challenge.ign,
+        attempt.challenge.code,
+        env.GEMINI_API_KEY
+      );
+      if (!vision.ok) return vision.reason;
+
+      const claimed = await claimVerifiedIgn(env, attempt.challenge.ign, profile.world, ownerId);
+      if (!claimed.ok) return claimed.error;
+      await clearVerifyChallenge(env, ownerId, attempt.challenge.ign, profile.world);
+
+      await saveUserProfile(env, guildId, {
+        ...profile,
+        verified: true,
+        verifiedAt: claimed.record.verifiedAt,
+        updatedAt: Date.now()
+      });
+      await sendRoomCommand(stub, {
+        type: "refresh_user",
+        interactionId: `${interaction.id}:verified`,
+        actor: {
+          ...actor,
+          ign: profile.ign,
+          maplePhotoUrl: profile.photoUrl,
+          verified: true
+        }
+      }).catch(() => {});
+
+      return `**✓ Verified ${profile.ign} (${profile.world})!** Your IGN is now locked to your account and displays a **✓** badge on boards.`;
+    };
+
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+    if (ctx && appId && interaction.token) {
+      const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+      ctx.waitUntil(
+        (async () => {
+          let replyText = "Verification failed unexpectedly. Please try again.";
+          try {
+            replyText = await runVerify();
+          } catch (err) {
+            console.error("Deferred /map verify failed:", err);
+          }
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred /map verify reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(await runVerify());
   }
 
   if (sub.name === "ign") {
@@ -610,6 +749,7 @@ async function buildSignedDiscordWebLink(
       name: actor.ign || actor.name,
       ign: actor.ign ?? null,
       photo: actor.maplePhotoUrl ?? null,
+      v: actor.verified ? 1 : 0,
       m: isMod ? 1 : 0,
       exp: Date.now() + WEB_TOKEN_TTL_MS
     },

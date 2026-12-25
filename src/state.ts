@@ -43,7 +43,8 @@ function normalizeUser(user: UserRef): UserRef {
     name: sanitizeLabel(user.name, 32) || "Player",
     avatar: validateAvatarHash(user.avatar),
     ...(ign ? { ign } : {}),
-    ...(maplePhotoUrl ? { maplePhotoUrl } : {})
+    ...(maplePhotoUrl ? { maplePhotoUrl } : {}),
+    ...(user.verified ? { verified: true } : {})
   };
 }
 
@@ -1014,7 +1015,8 @@ export function refreshUserInRoom(
         spot.occupant.name !== actor.name ||
         spot.occupant.avatar !== actor.avatar ||
         (spot.occupant.ign ?? null) !== (actor.ign ?? null) ||
-        (spot.occupant.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null)
+        (spot.occupant.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null) ||
+        Boolean(spot.occupant.verified) !== Boolean(actor.verified)
       ) {
         spot.occupant = actor;
         changed = true;
@@ -1027,7 +1029,8 @@ export function refreshUserInRoom(
         pu.name !== actor.name ||
         pu.avatar !== actor.avatar ||
         (pu.ign ?? null) !== (actor.ign ?? null) ||
-        (pu.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null)
+        (pu.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null) ||
+        Boolean(pu.verified) !== Boolean(actor.verified)
       ) {
         spot.pendingOffer.user = actor;
         changed = true;
@@ -1043,7 +1046,8 @@ export function refreshUserInRoom(
         entry.user.name !== actor.name ||
         entry.user.avatar !== actor.avatar ||
         (entry.user.ign ?? null) !== (actor.ign ?? null) ||
-        (entry.user.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null)
+        (entry.user.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null) ||
+        Boolean(entry.user.verified) !== Boolean(actor.verified)
       ) {
         entry.user = actor;
         changed = true;

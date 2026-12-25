@@ -7,12 +7,18 @@ import {
 import { buildCustomId, isGuestUserId, truncateCodePoints } from "./discord-security.ts";
 import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
 
-function formatBoardUser(user: { id: string; name: string; ign?: string | null }): string {
+function formatBoardUser(user: {
+  id: string;
+  name: string;
+  ign?: string | null;
+  verified?: boolean;
+}): string {
+  const badge = user.verified ? " ✓" : "";
   if (isGuestUserId(user.id)) {
-    return `**${user.ign || user.name}** _(in-game)_`;
+    return `**${user.ign || user.name}**${badge} _(in-game)_`;
   }
   if (user.ign) {
-    return `**${user.ign}**`;
+    return `**${user.ign}**${badge}`;
   }
   return `<@${user.id}>`;
 }

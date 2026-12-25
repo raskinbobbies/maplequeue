@@ -4,6 +4,15 @@ import { MAP_PNG_ASSETS } from "./map-assets.ts";
 import { lookupClassicRankCharacter, IGN_RE } from "./classicrank.ts";
 import { sanitizeLabel } from "./discord-security.ts";
 import { canManageRoom } from "./state.ts";
+import {
+  parseBase64DataUrl,
+  signVerifiedIgnToken,
+  VERIFIED_PASS_TTL_MS,
+  verifyScreenshotWithGemini,
+  verifyVerifiedIgnToken,
+  type VerifiedIgnRecord,
+  type VerifyChallenge
+} from "./verify.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export const WEB_APP_ORIGIN = "https://maplelounge.app";
@@ -42,6 +51,7 @@ export interface WebRoomTokenPayload {
   name: string;
   ign?: string | null;
   photo?: string | null;
+  v?: 0 | 1; // verified IGN badge
   m: 0 | 1; // isMod / web leader override
   exp: number;
 }
@@ -150,6 +160,7 @@ export async function verifyWebToken(
       name: parsed.name,
       ign: parsed.ign ?? null,
       photo: parsed.photo ?? null,
+      v: parsed.v === 1 ? 1 : 0,
       m: parsed.m === 1 ? 1 : 0,
       exp: parsed.exp
     };
@@ -187,6 +198,130 @@ export function buildWebRoomUrl(code: string, token?: string): string {
 
 export function getDirectoryStub(env: Env): DurableObjectStub {
   return env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName("global:web_directory"));
+}
+
+export async function lookupVerifiedIgn(
+  env: Env,
+  ign: string,
+  world: World
+): Promise<VerifiedIgnRecord | null> {
+  if (!ign) return null;
+  try {
+    const res = await getDirectoryStub(env).fetch(
+      `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { record?: VerifiedIgnRecord | null };
+    return data.record ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function claimVerifiedIgn(
+  env: Env,
+  ign: string,
+  world: World,
+  ownerId: string,
+  force = false
+): Promise<{ ok: true; record: VerifiedIgnRecord } | { ok: false; error: string }> {
+  const res = await getDirectoryStub(env).fetch("https://room.internal/verified-ign", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ign, world, ownerId, verifiedAt: Date.now(), force })
+  });
+  const data = (await res.json()) as { ok?: boolean; record?: VerifiedIgnRecord; error?: string };
+  if (!res.ok || !data.ok || !data.record) {
+    return { ok: false, error: data.error ?? "IGN is already verified by another player." };
+  }
+  return { ok: true, record: data.record };
+}
+
+export async function releaseVerifiedIgn(
+  env: Env,
+  ign: string,
+  world: World,
+  ownerId: string,
+  force = false
+): Promise<void> {
+  await getDirectoryStub(env)
+    .fetch(
+      `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}&ownerId=${encodeURIComponent(ownerId)}${force ? "&force=1" : ""}`,
+      { method: "DELETE" }
+    )
+    .catch(() => {});
+}
+
+export async function startVerifyChallenge(
+  env: Env,
+  ownerId: string,
+  ign: string,
+  world: World,
+  regenerate = false
+): Promise<VerifyChallenge | null> {
+  const res = await getDirectoryStub(env).fetch("https://room.internal/verify-challenge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ownerId, ign, world, regenerate })
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { challenge?: VerifyChallenge | null };
+  return data.challenge ?? null;
+}
+
+export async function consumeVerifyAttempt(
+  env: Env,
+  ownerId: string,
+  ign: string,
+  world: World
+): Promise<{ ok: true; challenge: VerifyChallenge } | { ok: false; reason: string }> {
+  const res = await getDirectoryStub(env).fetch("https://room.internal/verify-challenge/attempt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ownerId, ign, world })
+  });
+  const data = (await res.json()) as { ok?: boolean; challenge?: VerifyChallenge; reason?: string };
+  if (!res.ok || !data.ok || !data.challenge) {
+    return { ok: false, reason: data.reason ?? "expired" };
+  }
+  return { ok: true, challenge: data.challenge };
+}
+
+export async function clearVerifyChallenge(
+  env: Env,
+  ownerId: string,
+  ign: string,
+  world: World
+): Promise<void> {
+  await getDirectoryStub(env)
+    .fetch(
+      `https://room.internal/verify-challenge?ownerId=${encodeURIComponent(ownerId)}&ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`,
+      { method: "DELETE" }
+    )
+    .catch(() => {});
+}
+
+async function resolveWebIgnOwnership(
+  env: Env,
+  ign: string,
+  world: World,
+  verifiedToken?: string | null
+): Promise<{ ok: true; verified: boolean } | { ok: false; error: string }> {
+  const rec = await lookupVerifiedIgn(env, ign, world);
+  if (!rec) return { ok: true, verified: false };
+  const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
+  if (
+    tok &&
+    tok.ownerId === rec.ownerId &&
+    tok.world === rec.world &&
+    tok.ign.toLowerCase() === rec.ign.toLowerCase()
+  ) {
+    return { ok: true, verified: true };
+  }
+  return {
+    ok: false,
+    error: `**${rec.ign}** (${rec.world}) is a ✓ Verified character owned by another player.`
+  };
 }
 
 export async function upsertDirectoryEntry(
@@ -318,7 +453,7 @@ export async function handleWebApiRequest(
     });
   }
 
-  // 3. ClassicRank character lookup proxy
+  // 3. ClassicRank character lookup proxy (+ verified status)
   if (request.method === "GET" && url.pathname === "/api/web/classicrank") {
     const rawIgn = (url.searchParams.get("ign") ?? "").trim();
     const rawWorld = (url.searchParams.get("world") ?? "Windia").trim();
@@ -327,7 +462,180 @@ export async function handleWebApiRequest(
     if (!result.ok) {
       return jsonWithCors(request, { ok: false, reason: result.reason }, 200);
     }
-    return jsonWithCors(request, { ok: true, character: result.character });
+    const ver = await lookupVerifiedIgn(env, result.character.ign, result.character.world);
+    return jsonWithCors(request, {
+      ok: true,
+      character: result.character,
+      isVerifiedBySomeone: Boolean(ver),
+      verifiedOwnerId: ver ? ver.ownerId : null
+    });
+  }
+
+  // 3b. Speech-bubble IGN verification endpoints (Web)
+  if (request.method === "GET" && url.pathname === "/api/web/verify/status") {
+    const rawIgn = (url.searchParams.get("ign") ?? "").trim();
+    const world: World =
+      (url.searchParams.get("world") ?? "Windia").toLowerCase() === "zenith" ? "Zenith" : "Windia";
+    const verifiedToken = extractBearerToken(request, url);
+    if (!IGN_RE.test(rawIgn)) {
+      return jsonWithCors(request, { ok: false, error: "Invalid IGN." }, 400);
+    }
+    const rec = await lookupVerifiedIgn(env, rawIgn, world);
+    const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
+    const ownedByCaller = Boolean(
+      rec &&
+        tok &&
+        tok.ownerId === rec.ownerId &&
+        tok.world === rec.world &&
+        tok.ign.toLowerCase() === rec.ign.toLowerCase()
+    );
+    return jsonWithCors(request, {
+      ok: true,
+      verified: Boolean(rec),
+      ownedByCaller,
+      verifiedAt: rec?.verifiedAt ?? null
+    });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/web/verify/start") {
+    let body: { ownerId?: string; ign?: string; world?: string; regenerate?: boolean };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonWithCors(request, { ok: false, error: "Invalid JSON body." }, 400);
+    }
+    const rawIgn = String(body.ign ?? "").trim();
+    const world: World =
+      String(body.world ?? "Windia").toLowerCase() === "zenith" ? "Zenith" : "Windia";
+    const ownerId = String(body.ownerId ?? "").trim();
+    if (!IGN_RE.test(rawIgn)) {
+      return jsonWithCors(request, { ok: false, error: "Enter a valid 2–13 character IGN." }, 400);
+    }
+    if (!ownerId || !/^[a-z0-9_:-]{4,56}$/i.test(ownerId)) {
+      return jsonWithCors(request, { ok: false, error: "Missing session ID." }, 400);
+    }
+    const lookup = await lookupClassicRankCharacter(rawIgn, world);
+    if (!lookup.ok) {
+      return jsonWithCors(
+        request,
+        { ok: false, error: `Could not find ${rawIgn} on ${world} in ClassicRank.` },
+        404
+      );
+    }
+    const canonicalIgn = lookup.character.ign;
+    const existing = await lookupVerifiedIgn(env, canonicalIgn, world);
+    if (existing && existing.ownerId !== ownerId) {
+      return jsonWithCors(
+        request,
+        {
+          ok: false,
+          error: `${canonicalIgn} (${world}) is already ✓ Verified by another player.`
+        },
+        409
+      );
+    }
+    const challenge = await startVerifyChallenge(
+      env,
+      ownerId,
+      canonicalIgn,
+      world,
+      Boolean(body.regenerate)
+    );
+    if (!challenge) {
+      return jsonWithCors(request, { ok: false, error: "Could not start verification challenge." }, 500);
+    }
+    return jsonWithCors(request, {
+      ok: true,
+      ign: challenge.ign,
+      world: challenge.world,
+      code: challenge.code,
+      expiresAt: challenge.expiresAt
+    });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/web/verify/submit") {
+    let body: { ownerId?: string; ign?: string; world?: string; imageDataUrl?: string };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonWithCors(request, { ok: false, error: "Invalid JSON body." }, 400);
+    }
+    const rawIgn = String(body.ign ?? "").trim();
+    const world: World =
+      String(body.world ?? "Windia").toLowerCase() === "zenith" ? "Zenith" : "Windia";
+    const ownerId = String(body.ownerId ?? "").trim();
+    if (!IGN_RE.test(rawIgn) || !ownerId || !/^[a-z0-9_:-]{4,56}$/i.test(ownerId)) {
+      return jsonWithCors(request, { ok: false, error: "Invalid verification submission." }, 400);
+    }
+    const parsedImg = parseBase64DataUrl(String(body.imageDataUrl ?? ""));
+    if (!parsedImg) {
+      return jsonWithCors(
+        request,
+        { ok: false, error: "Upload or paste a valid PNG, JPEG, or WebP screenshot (max 4 MB)." },
+        400
+      );
+    }
+
+    const attempt = await consumeVerifyAttempt(env, ownerId, rawIgn, world);
+    if (!attempt.ok) {
+      const msg =
+        attempt.reason === "too_many_attempts"
+          ? "Too many tries on this code. Click New Code to generate a fresh verification code."
+          : "Verification code expired or not found. Start verification again for a fresh code.";
+      return jsonWithCors(request, { ok: false, error: msg }, attempt.reason === "too_many_attempts" ? 429 : 400);
+    }
+
+    const vision = await verifyScreenshotWithGemini(
+      parsedImg.bytes,
+      parsedImg.mime,
+      attempt.challenge.ign,
+      attempt.challenge.code,
+      env.GEMINI_API_KEY
+    );
+    if (!vision.ok) {
+      return jsonWithCors(request, { ok: false, error: vision.reason }, 200);
+    }
+
+    const claimed = await claimVerifiedIgn(env, attempt.challenge.ign, world, ownerId);
+    if (!claimed.ok) {
+      return jsonWithCors(request, { ok: false, error: claimed.error }, 409);
+    }
+    await clearVerifyChallenge(env, ownerId, attempt.challenge.ign, world);
+
+    const verifiedToken = await signVerifiedIgnToken(
+      {
+        ign: claimed.record.ign,
+        world: claimed.record.world,
+        ownerId: claimed.record.ownerId,
+        verifiedAt: claimed.record.verifiedAt,
+        exp: Date.now() + VERIFIED_PASS_TTL_MS
+      },
+      env.DISCORD_BOT_TOKEN
+    );
+
+    return jsonWithCors(request, {
+      ok: true,
+      verified: true,
+      ign: claimed.record.ign,
+      world: claimed.record.world,
+      verifiedAt: claimed.record.verifiedAt,
+      verifiedToken
+    });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/web/verify/release") {
+    let body: { verifiedToken?: string };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonWithCors(request, { ok: false, error: "Invalid JSON body." }, 400);
+    }
+    const tok = await verifyVerifiedIgnToken(body.verifiedToken, env.DISCORD_BOT_TOKEN);
+    if (!tok) {
+      return jsonWithCors(request, { ok: false, error: "Invalid verified token." }, 401);
+    }
+    await releaseVerifiedIgn(env, tok.ign, tok.world, tok.ownerId);
+    return jsonWithCors(request, { ok: true });
   }
 
   // 4. Private link-only lookup for caller's own known room codes (no public global lobby)
@@ -363,7 +671,13 @@ export async function handleWebApiRequest(
       platforms?: string;
       spots?: PresetSpot[];
       isPublic?: boolean;
-      creator?: { id?: string; ign?: string; name?: string; maplePhotoUrl?: string | null };
+      creator?: {
+        id?: string;
+        ign?: string;
+        name?: string;
+        maplePhotoUrl?: string | null;
+        verifiedToken?: string | null;
+      };
     };
     try {
       body = (await request.json()) as typeof body;
@@ -403,6 +717,16 @@ export async function handleWebApiRequest(
       );
     }
 
+    const ownership = await resolveWebIgnOwnership(
+      env,
+      rawIgn,
+      world,
+      body.creator?.verifiedToken
+    );
+    if (!ownership.ok) {
+      return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
+    }
+
     const code = generateRoomCode();
     const doName = `web:${code}`;
     const creatorId =
@@ -414,7 +738,8 @@ export async function handleWebApiRequest(
       name: sanitizeLabel(rawIgn, 16) || "Player",
       avatar: null,
       ign: sanitizeLabel(rawIgn, 16) || "Player",
-      maplePhotoUrl: body.creator?.maplePhotoUrl ?? null
+      maplePhotoUrl: body.creator?.maplePhotoUrl ?? null,
+      ...(ownership.verified ? { verified: true } : {})
     };
     const mapName = preset
       ? preset.name
@@ -467,6 +792,7 @@ export async function handleWebApiRequest(
         name: creator.ign || creator.name,
         ign: creator.ign ?? null,
         photo: creator.maplePhotoUrl ?? null,
+        v: creator.verified ? 1 : 0,
         m: 0,
         exp: Date.now() + WEB_TOKEN_TTL_MS
       },
@@ -545,7 +871,13 @@ export async function handleWebApiRequest(
   if (subAction === "action" && request.method === "POST") {
     let body: {
       action?: string;
-      actor?: { id?: string; ign?: string; name?: string; maplePhotoUrl?: string | null };
+      actor?: {
+        id?: string;
+        ign?: string;
+        name?: string;
+        maplePhotoUrl?: string | null;
+        verifiedToken?: string | null;
+      };
       preferredSpots?: number[];
       spotIndex?: number | null;
       targetUserId?: string;
@@ -584,7 +916,8 @@ export async function handleWebApiRequest(
         name: validTok.name,
         avatar: null,
         ign: validTok.ign ?? validTok.name,
-        maplePhotoUrl: validTok.photo ?? null
+        maplePhotoUrl: validTok.photo ?? null,
+        ...(validTok.v === 1 ? { verified: true } : {})
       };
       isMod = validTok.m === 1;
     } else if (isWebRoom) {
@@ -593,19 +926,33 @@ export async function handleWebApiRequest(
       if (!rawId || !/^[a-z0-9_-]{4,40}$/i.test(rawId)) {
         return jsonWithCors(request, { ok: false, error: "Missing player session." }, 401);
       }
-      if (body.action !== "leave" && body.action !== "set_pref" && !IGN_RE.test(rawIgn)) {
-        return jsonWithCors(
-          request,
-          { ok: false, error: "Link your MapleStory Classic IGN before joining." },
-          400
+      let isVerified = false;
+      if (body.action !== "leave" && body.action !== "set_pref") {
+        if (!IGN_RE.test(rawIgn)) {
+          return jsonWithCors(
+            request,
+            { ok: false, error: "Link your MapleStory Classic IGN before joining." },
+            400
+          );
+        }
+        const ownership = await resolveWebIgnOwnership(
+          env,
+          rawIgn,
+          state.world,
+          body.actor?.verifiedToken
         );
+        if (!ownership.ok) {
+          return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
+        }
+        isVerified = ownership.verified;
       }
       actor = {
         id: rawId,
         name: sanitizeLabel(rawIgn || "Player", 16) || "Player",
         avatar: null,
         ign: sanitizeLabel(rawIgn, 16) || null,
-        maplePhotoUrl: body.actor?.maplePhotoUrl ?? null
+        maplePhotoUrl: body.actor?.maplePhotoUrl ?? null,
+        ...(isVerified ? { verified: true } : {})
       };
     } else {
       return jsonWithCors(
