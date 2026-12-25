@@ -142,10 +142,17 @@ describe("MapleLounge Web Queue API", () => {
     expect(created.ok).toBe(true);
     expect(created.state.source).toBe("web");
 
-    // Public lobby lists the active room
+    // Public listing is disabled (private link-only queues); caller can refresh only known codes
     const listRes = await worker.fetch(new Request("https://queue.maplelounge.app/api/web/rooms"), env);
     const listJson = (await listRes.json()) as { rooms: Array<{ code: string }> };
-    expect(listJson.rooms.some((r) => r.code === created.code)).toBe(true);
+    expect(listJson.rooms).toHaveLength(0);
+
+    const knownRes = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms?codes=${created.code}`),
+      env
+    );
+    const knownJson = (await knownRes.json()) as { rooms: Array<{ code: string }> };
+    expect(knownJson.rooms.some((r) => r.code === created.code)).toBe(true);
 
     // 3. Another web player joins with specific preferred spots [1, 2]
     const joinRes = await worker.fetch(

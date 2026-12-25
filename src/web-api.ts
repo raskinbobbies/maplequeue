@@ -242,17 +242,6 @@ export async function lookupDirectoryEntry(
   }
 }
 
-async function listPublicDirectoryRooms(env: Env): Promise<DirectoryRoomEntry[]> {
-  try {
-    const res = await getDirectoryStub(env).fetch("https://room.internal/directory");
-    if (!res.ok) return [];
-    const data = (await res.json()) as { rooms?: DirectoryRoomEntry[] };
-    return Array.isArray(data.rooms) ? data.rooms : [];
-  } catch {
-    return [];
-  }
-}
-
 export function sanitizeRoomForWeb(state: RoomState): RoomState {
   // Strip internal Discord attachment tracking fields before sending to browsers
   return {
@@ -341,9 +330,26 @@ export async function handleWebApiRequest(
     return jsonWithCors(request, { ok: true, character: result.character });
   }
 
-  // 4. List public active rooms
+  // 4. Private link-only lookup for caller's own known room codes (no public global lobby)
   if (request.method === "GET" && url.pathname === "/api/web/rooms") {
-    const rooms = await listPublicDirectoryRooms(env);
+    const rawCodes = (url.searchParams.get("codes") ?? "").trim();
+    if (!rawCodes) {
+      return jsonWithCors(request, { ok: true, rooms: [] });
+    }
+    const codes = Array.from(
+      new Set(
+        rawCodes
+          .split(",")
+          .map((c) => c.trim())
+          .filter((c) => /^[a-z0-9_-]{4,24}$/i.test(c))
+      )
+    ).slice(0, 12);
+    const now = Date.now();
+    const resolved = await Promise.all(codes.map((c) => lookupDirectoryEntry(env, c)));
+    const rooms = resolved.filter(
+      (entry): entry is DirectoryRoomEntry =>
+        entry !== null && entry.status === "active" && entry.expiresAt > now
+    );
     return jsonWithCors(request, { ok: true, rooms });
   }
 
@@ -417,7 +423,8 @@ export async function handleWebApiRequest(
       ? preset.shortName
       : sanitizeLabel(String(body.mapName ?? ""), 14) || "Map";
     const mapSlug = preset ? preset.slug : "custom";
-    const isPublic = body.isPublic !== false;
+    // Queues are strictly private to each party (accessible only via link/code)
+    const isPublic = false;
     const roomId = `w_${code}`;
 
     const stub = env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName(doName));
@@ -808,7 +815,7 @@ export async function handleWebApiRequest(
         result.state,
         code,
         doName,
-        dirEntry ? dirEntry.isPublic : isWebRoom
+        false
       );
       if (ctx) ctx.waitUntil(updateDir);
       else await updateDir;
