@@ -142,6 +142,10 @@ export function validateAvatarHash(hash?: string | null): string | null {
   return AVATAR_HASH_RE.test(hash) ? hash : null;
 }
 
+export function isGuestUserId(userId?: string | null): boolean {
+  return typeof userId === "string" && userId.startsWith("guest_");
+}
+
 export interface ParsedCustomId {
   roomId: string;
   action: string;
@@ -177,6 +181,8 @@ const ACTIONS_NO_ARG = new Set([
   "editspots",
   "editspots_text",
   "editspots_modal",
+  "addign",
+  "addign_modal",
   "rmseat",
   "rmq",
   "leadsel",

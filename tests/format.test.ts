@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildAddGuestModal,
   buildBoardPayload,
   buildEditChannelModal,
   buildEditSpotsModal,
@@ -11,7 +12,7 @@ import {
   countTextChars,
   formatMapleChat
 } from "../src/format.ts";
-import { createRoom, joinQueue, leaveRoom, offerSpot, seatOrMoveUser } from "../src/state.ts";
+import { addGuestPlayer, createRoom, joinQueue, leaveRoom, offerSpot, seatOrMoveUser } from "../src/state.ts";
 import { autocompletePresets, MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
 import { DISCORD_IS_COMPONENTS_V2, MAX_QUEUE, type RoomState, type UserRef } from "../src/types.ts";
 
@@ -155,6 +156,38 @@ describe("format and Discord limits", () => {
     expect(spotsModal.type).toBe(9);
     expect(spotsModal.data.custom_id).toBe("mq:r9:editspots_modal");
     expect(JSON.stringify(spotsModal.data.components)).toContain("S1@");
+
+    // In-game guests render bold IGN (never broken <@guest_...>) and + Add IGN modal works
+    const dv2 = resolvePreset("dv2")!;
+    let gRoom = createRoom({
+      roomId: "rg",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: dv2.slug,
+      mapName: dv2.name,
+      shortName: dv2.shortName,
+      ch: 5,
+      world: "Windia",
+      spots: dv2.spots,
+      creator: u("1", "Lead"),
+      now: 1000
+    });
+    gRoom = mustOk(
+      addGuestPlayer(
+        gRoom,
+        { id: "guest_asianeu", name: "Asianeu", avatar: null, ign: "Asianeu" },
+        1,
+        "1",
+        false,
+        1100
+      )
+    );
+    const gBoardJson = JSON.stringify(buildBoardPayload(gRoom).components);
+    expect(gBoardJson).toContain("**Asianeu** _(in-game)_");
+    expect(gBoardJson).not.toContain("<@guest_asianeu>");
+    const addModal = buildAddGuestModal(gRoom);
+    expect(addModal.type).toBe(9);
+    expect(addModal.data.custom_id).toBe("mq:rg:addign_modal");
 
     const choices = autocompletePresets("rotting");
     expect(choices[0]?.value).toBe("rotting2");

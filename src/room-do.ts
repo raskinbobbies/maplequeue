@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserProfile, UserRef, World } from "./types.ts";
 import { MAX_SPOTS, OPENING_TIMEOUT_MS, PING_TTL_MS, SYNC_RECOVERY_ALARM_MS } from "./types.ts";
 import {
+  addGuestPlayer,
   claimSpot,
   closeRoom,
   createRoom,
@@ -85,6 +86,15 @@ export type RoomCommand =
       roomId: string;
       spotIndex: number;
       targetUserId: string;
+      actorId: string;
+      isMod: boolean;
+    }
+  | {
+      type: "add_guest";
+      interactionId: string;
+      roomId: string;
+      guest: UserRef;
+      spotIndex: number | null;
       actorId: string;
       isMod: boolean;
     }
@@ -1625,6 +1635,16 @@ export class MapRoomDO extends DurableObject<Env> {
         outcome = seatOrMoveUser(
           current,
           cmd.targetUserId,
+          cmd.spotIndex,
+          cmd.actorId,
+          cmd.isMod,
+          now
+        );
+        break;
+      case "add_guest":
+        outcome = addGuestPlayer(
+          current,
+          cmd.guest,
           cmd.spotIndex,
           cmd.actorId,
           cmd.isMod,

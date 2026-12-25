@@ -86,11 +86,29 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       waitUntil: vi.fn((p: Promise<unknown>) => bgTasks.push(p))
     } as unknown as ExecutionContext;
 
-    const origFetch = globalThis.fetch;
+      const origFetch = globalThis.fetch;
     const webhookEdits: string[] = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes("/webhooks/app1/")) {
+      const url = String(input);
+      if (url.includes("/webhooks/app1/")) {
         webhookEdits.push(String(init?.body));
+      }
+      if (url.includes("classicrank.com/api/v1/characters/Asianeu")) {
+        return Response.json({
+          data: {
+            world: "windia",
+            name: "Asianeu",
+            level: 94,
+            job: "Hunter",
+            photo: "https://classicrank.com/api/avatar/windia/Asianeu?v=1"
+          }
+        });
+      }
+      if (url.includes("classicrank.com/api/avatar/windia/Asianeu")) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "https://classicrank.com/photos/10171.png?v=1" }
+        });
       }
       return Response.json({ id: "orig-1" });
     }) as unknown as typeof fetch;
@@ -384,6 +402,60 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       expect(sentCmds[0]).toMatchObject({ type: "edit_spots" });
       expect(savedTemplates.has("pd3")).toBe(true);
       expect(editSpotsSub.data.content).toContain("Saved as this server's default");
+
+      // + Add IGN opens modal and submitting adds ClassicRank guest directly to Spot 2
+      const addIgnBtn = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-addign",
+            type: 3,
+            token: "t",
+            guild_id: "g1",
+            channel_id: "c1",
+            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
+            data: { custom_id: "mq:room77:addign" }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { custom_id: string } };
+      expect(addIgnBtn.type).toBe(9);
+      expect(addIgnBtn.data.custom_id).toBe("mq:room77:addign_modal");
+
+      sentCmds.length = 0;
+      webhookEdits.length = 0;
+      const addIgnSub = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-addign-sub",
+            type: 5,
+            token: "t-guest",
+            guild_id: "g1",
+            channel_id: "c1",
+            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
+            data: {
+              custom_id: "mq:room77:addign_modal",
+              components: [
+                { type: 1, components: [{ type: 4, custom_id: "ign", value: "Asianeu" }] },
+                { type: 1, components: [{ type: 4, custom_id: "spot", value: "2" }] }
+              ]
+            }
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { type: number; data: { flags: number } };
+      expect(addIgnSub.type).toBe(5);
+      await Promise.all(bgTasks.splice(0));
+      expect(sentCmds[0]).toMatchObject({
+        type: "add_guest",
+        spotIndex: 1,
+        guest: {
+          id: "guest_asianeu",
+          ign: "Asianeu",
+          maplePhotoUrl: "https://classicrank.com/photos/10171.png?v=1"
+        }
+      });
+      expect(webhookEdits[0]).toContain("ClassicRank portrait loaded");
 
       // DO failure returns clean ephemeral reply instead of unhandled 500
       failDO = true;

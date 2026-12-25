@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  addGuestPlayer,
   canManageRoom,
   claimSpot,
   closeRoom,
@@ -253,5 +254,49 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
       expect(edited.state.spots[4]?.x).toBe(0.75);
       expect(edited.state.spots[4]?.y).toBe(0.9);
     }
+  });
+
+  it("supports in-game guest players (direct seat, waitlist, instant bump, never Discord leader)", () => {
+    let room = makeRoom(1000);
+    const guest1: UserRef = {
+      id: "guest_asianeu",
+      name: "Asianeu",
+      avatar: null,
+      ign: "Asianeu",
+      maplePhotoUrl: "https://classicrank.com/photos/10171.png"
+    };
+    const guest2: UserRef = {
+      id: "guest_randy",
+      name: "Randy",
+      avatar: null,
+      ign: "Randy"
+    };
+
+    // Non-leader cannot add guest
+    expect(addGuestPlayer(room, guest1, 1, "999", false, 1100).ok).toBe(false);
+
+    // Leader seats guest1 directly on Spot 2 and queues guest2 in Waitlist
+    room = mustOk(addGuestPlayer(room, guest1, 1, "1", false, 1200));
+    expect(room.spots[1]?.occupant?.id).toBe("guest_asianeu");
+    room = mustOk(addGuestPlayer(room, guest2, null, "1", false, 1300));
+    expect(room.queue[0]?.user.id).toBe("guest_randy");
+
+    // Duplicate IGN blocked (case-insensitive)
+    expect(addGuestPlayer(room, { ...guest1, id: "guest_asianeu" }, 2, "1", false, 1350).ok).toBe(false);
+
+    // Offering Spot 3 to waitlisted guest2 seats immediately (no 3m Discord claim or ping)
+    const offeredGuest = offerSpot(room, 2, "1", false, 1400);
+    expect(offeredGuest.ok).toBe(true);
+    if (offeredGuest.ok) {
+      expect(offeredGuest.promoted).toBeUndefined();
+      expect(offeredGuest.state.spots[2]?.occupant?.id).toBe("guest_randy");
+      expect(offeredGuest.state.spots[2]?.pendingOffer).toBeNull();
+      room = offeredGuest.state;
+    }
+
+    // Leadership can NEVER be passed to a non-Discord guest, nor auto-passed on Leader leave
+    expect(passLeader(room, "guest_asianeu", "1", false, 1500).ok).toBe(false);
+    room = mustOk(leaveRoom(room, "1", 1600));
+    expect(room.leaderId).toBeNull();
   });
 });

@@ -23,6 +23,7 @@ import {
   verifyDiscordSignature
 } from "./discord-security.ts";
 import {
+  buildAddGuestModal,
   buildEditChannelModal,
   buildEditSpotsModal,
   buildLauncherOpenModal,
@@ -34,7 +35,7 @@ import {
 } from "./format.ts";
 import { canManageRoom } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
-import { lookupClassicRankCharacter } from "./classicrank.ts";
+import { IGN_RE, lookupClassicRankCharacter } from "./classicrank.ts";
 import {
   EDITOR_TOKEN_TTL_MS,
   editorHeaders,
@@ -768,6 +769,17 @@ async function handleComponent(
     return Response.json(buildEditSpotsModal(state));
   }
 
+  if (parsed.action === "addign") {
+    const state = await fetchRoomState(stub);
+    if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, actor.id, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can add in-game players.");
+    }
+    return Response.json(buildAddGuestModal(state));
+  }
+
   if (parsed.action === "join") {
     const enriched = await enrichActorWithProfile(actor, env, interaction.guild_id);
     const res = await sendRoomCommand(stub, {
@@ -1037,6 +1049,102 @@ async function handleModalSubmit(
     }
 
     return ephemeralReply(await launchThread());
+  }
+
+  if (parsed.action === "addign_modal" && parsed.roomId !== "launcher") {
+    const rawIgn = extractModalField(interaction, "ign").trim();
+    const rawSpot = extractModalField(interaction, "spot").trim();
+    if (!IGN_RE.test(rawIgn)) {
+      return ephemeralReply("IGN must be 2–13 letters or numbers (no spaces or symbols).");
+    }
+    const isMod = hasModPermission(interaction.member?.permissions);
+    const guildId = interaction.guild_id;
+    const channelId = interaction.channel_id;
+    const roomId = parsed.roomId;
+    const stub = getRoomStub(env, guildId, channelId);
+
+    const resolveGuestAndAdd = async (): Promise<string> => {
+      const current = await fetchRoomState(stub);
+      if (!current || current.status !== "active" || current.roomId !== roomId) {
+        return "That map queue is no longer active.";
+      }
+      if (!canManageRoom(current, actor.id, isMod)) {
+        return "Only the current Leader or a Mod can add in-game players.";
+      }
+
+      let spotIndex: number | null = null;
+      if (rawSpot && !/^(q|queue|wait|waitlist)$/i.test(rawSpot)) {
+        if (/^\d{1,2}$/.test(rawSpot)) {
+          const num = Number(rawSpot);
+          if (num < 1 || num > current.spots.length) {
+            return `Spot number must be between 1 and ${current.spots.length} (or leave blank for Waitlist).`;
+          }
+          spotIndex = num - 1;
+        } else {
+          const lower = rawSpot.toLowerCase();
+          const matched =
+            current.spots.find((s) => s.label.toLowerCase() === lower) ??
+            current.spots.find((s) => s.label.toLowerCase().startsWith(lower));
+          if (!matched) {
+            return `Unknown spot "${sanitizeLabel(rawSpot, 24)}". Enter a spot number (1–${current.spots.length}), spot name, or leave blank for Waitlist.`;
+          }
+          spotIndex = matched.index;
+        }
+      }
+
+      const lookup = await lookupClassicRankCharacter(rawIgn, current.world);
+      const resolvedIgn = lookup.ok ? lookup.character.ign : rawIgn;
+      const guest: UserRef = {
+        id: `guest_${resolvedIgn.toLowerCase()}`,
+        name: resolvedIgn,
+        avatar: null,
+        ign: resolvedIgn,
+        maplePhotoUrl: lookup.ok ? lookup.character.photoUrl : null
+      };
+
+      const res = await sendRoomCommand(stub, {
+        type: "add_guest",
+        interactionId: interaction.id,
+        roomId,
+        guest,
+        spotIndex,
+        actorId: actor.id,
+        isMod
+      });
+      if (!res.ok) return res.reply;
+
+      if (lookup.ok) {
+        const metaParts: string[] = [];
+        if (lookup.character.level !== null) metaParts.push(`Lv.${lookup.character.level}`);
+        if (lookup.character.job) metaParts.push(lookup.character.job);
+        const meta = metaParts.length > 0 ? ` (${metaParts.join(" ")})` : "";
+        return `${res.reply} ClassicRank portrait loaded${meta}.`;
+      }
+      return `${res.reply} *(Not found on ClassicRank ${current.world} — using fallback icon; check spelling if you expected their portrait.)*`;
+    };
+
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+    if (ctx && appId && interaction.token) {
+      const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+      ctx.waitUntil(
+        (async () => {
+          let replyText = "Something went wrong adding that in-game player. Please try again.";
+          try {
+            replyText = await resolveGuestAndAdd();
+          } catch (err) {
+            console.error("Deferred addign_modal failed:", err);
+          }
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred addign_modal reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(await resolveGuestAndAdd());
   }
 
   if (parsed.action === "editspots_modal" && parsed.roomId !== "launcher") {

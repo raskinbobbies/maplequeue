@@ -4,8 +4,15 @@ import {
   DISCORD_IS_COMPONENTS_V2,
   MAX_VISIBLE_QUEUE
 } from "./types.ts";
-import { buildCustomId, truncateCodePoints } from "./discord-security.ts";
+import { buildCustomId, isGuestUserId, truncateCodePoints } from "./discord-security.ts";
 import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
+
+function formatBoardUser(user: { id: string; name: string; ign?: string | null }): string {
+  if (isGuestUserId(user.id)) {
+    return `**${user.ign || user.name}** _(in-game)_`;
+  }
+  return `<@${user.id}>`;
+}
 
 export interface DiscordComponent {
   type: number;
@@ -186,7 +193,7 @@ export function buildBoardPayload(
           ? ` · <t:${Math.floor(spot.seatedAt / 1000)}:R>`
           : "";
       occupiedBuffer.push(
-        `**${spot.index + 1} · ${spot.label}** — <@${spot.occupant.id}>${crown}${since}`
+        `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}`
       );
     } else if (spot.pendingOffer && state.status === "active") {
       flushOccupied();
@@ -195,7 +202,7 @@ export function buildBoardPayload(
         components: [
           {
             type: 10,
-            content: `**${spot.index + 1} · ${spot.label}** — ⏳ <@${spot.pendingOffer.user.id}> · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>`
+            content: `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>`
           }
         ],
         accessory: {
@@ -240,7 +247,7 @@ export function buildBoardPayload(
           .map((q, i) => {
             const since =
               state.status === "active" ? ` · <t:${Math.floor(q.joinedAt / 1000)}:R>` : "";
-            return `**#${i + 1}** <@${q.user.id}>${since}`;
+            return `**#${i + 1}** ${formatBoardUser(q.user)}${since}`;
           })
           .join("\n") + (overflow > 0 ? `\n_+${overflow} more_` : "")
       : state.status === "active"
@@ -416,9 +423,11 @@ export function buildManagePanelPayload(state: RoomState): {
     });
   }
 
-  // Select 4: Pass Leader (other seated members)
+  // Select 4: Pass Leader (other seated Discord members — never non-Discord guests)
   const leadOptions = state.spots
-    .filter((s) => s.occupant !== null && s.occupant.id !== state.leaderId)
+    .filter(
+      (s) => s.occupant !== null && s.occupant.id !== state.leaderId && !isGuestUserId(s.occupant.id)
+    )
     .slice(0, 25)
     .map((s) => ({
       label: truncateCodePoints(s.occupant!.ign || s.occupant!.name, 100),
@@ -445,8 +454,14 @@ export function buildManagePanelPayload(state: RoomState): {
     components: [
       {
         type: 2,
+        style: 3, // Success (green)
+        label: "+ Add IGN",
+        custom_id: buildCustomId(state.roomId, "addign")
+      },
+      {
+        type: 2,
         style: 1, // Primary
-        label: `Edit Ch (Ch. ${state.ch})`,
+        label: `Edit Ch (${state.ch})`,
         custom_id: buildCustomId(state.roomId, "editch")
       },
       {
@@ -458,7 +473,7 @@ export function buildManagePanelPayload(state: RoomState): {
       {
         type: 2,
         style: 2, // Secondary
-        label: "↓ Bump Board",
+        label: "↓ Bump",
         custom_id: buildCustomId(state.roomId, "bump")
       },
       {
@@ -556,17 +571,19 @@ export function buildManageAssignTargetPayload(
         description: "Open platform"
       }));
     if (openOptions.length > 0) {
-      rows.push({
-        type: 1,
-        components: [
-          {
-            type: 3,
-            custom_id: buildCustomId(state.roomId, "offer_to", targetUserId),
-            placeholder: `⏳ Offer spot (3m claim) to ${truncateCodePoints(displayName, 30)}...`,
-            options: openOptions
-          }
-        ]
-      });
+      if (!isGuestUserId(targetUserId)) {
+        rows.push({
+          type: 1,
+          components: [
+            {
+              type: 3,
+              custom_id: buildCustomId(state.roomId, "offer_to", targetUserId),
+              placeholder: `⏳ Offer spot (3m claim) to ${truncateCodePoints(displayName, 30)}...`,
+              options: openOptions
+            }
+          ]
+        });
+      }
       rows.push({
         type: 1,
         components: [
@@ -601,9 +618,65 @@ export function buildManageAssignTargetPayload(
 
   return {
     flags: DISCORD_EPHEMERAL,
-    content: `**Assign / Move <@${targetUserId}>** (${where})${rows.length === 1 ? "\n_No open spots available right now._" : ""}`,
+    content: `**Assign / Move ${formatBoardUser(targetUser)}** (${where})${rows.length === 1 ? "\n_No open spots available right now._" : ""}`,
     allowed_mentions: { parse: [] },
     components: rows
+  };
+}
+
+export function buildAddGuestModal(state: RoomState): {
+  type: number;
+  data: {
+    custom_id: string;
+    title: string;
+    components: DiscordComponent[];
+  };
+} {
+  const openSpots = state.spots
+    .filter((s) => !s.occupant && !s.pendingOffer)
+    .map((s) => `${s.index + 1} (${s.label})`);
+  const spotHint =
+    openSpots.length > 0
+      ? truncateCodePoints(`Open: ${openSpots.join(", ")} — or blank for Q`, 100)
+      : "All spots full — leave blank to add to Waitlist";
+
+  return {
+    type: 9, // MODAL
+    data: {
+      custom_id: buildCustomId(state.roomId, "addign_modal"),
+      title: "Add In-Game Player (ClassicRank)",
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "ign",
+              style: 1,
+              label: "Exact In-Game Name (ClassicRank)",
+              placeholder: "e.g. Asianeu",
+              min_length: 2,
+              max_length: 13,
+              required: true
+            }
+          ]
+        },
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "spot",
+              style: 1,
+              label: `Spot # (1-${state.spots.length}) or leave blank for Waitlist`,
+              placeholder: spotHint,
+              max_length: 24,
+              required: false
+            }
+          ]
+        }
+      ]
+    }
   };
 }
 
