@@ -50,6 +50,81 @@ export interface DiscordMessagePayload {
   enforce_nonce?: boolean;
 }
 
+function formatPreferredSpots(
+  preferredSpots: number[] | undefined,
+  spots: RoomState["spots"]
+): string {
+  if (!preferredSpots || preferredSpots.length === 0) return "Any";
+  const labels = preferredSpots
+    .filter((idx) => idx >= 0 && idx < spots.length)
+    .map((idx) => spots[idx]?.label ?? `#${idx + 1}`);
+  return labels.length > 0 ? labels.join(", ") : "Any";
+}
+
+export function buildQueuePreferencePayload(
+  state: RoomState,
+  content: string,
+  currentPrefs?: number[],
+  webUrl?: string
+): {
+  flags: number;
+  content: string;
+  allowed_mentions: { parse: string[] };
+  components: DiscordComponent[];
+} {
+  const prefSet = new Set(currentPrefs ?? []);
+  const options: Array<{ label: string; value: string; description: string; default?: boolean }> = [
+    {
+      label: "Any Spot (fastest)",
+      value: "any",
+      description: "Queue for the first open platform",
+      default: prefSet.size === 0
+    },
+    ...state.spots.map((s) => ({
+      label: truncateCodePoints(`${s.index + 1} · ${s.label}`, 100),
+      value: String(s.index),
+      description: s.occupant ? `Occupied by ${s.occupant.ign || s.occupant.name}` : "Currently open",
+      default: prefSet.has(s.index)
+    }))
+  ];
+
+  const rows: DiscordComponent[] = [
+    {
+      type: 1,
+      components: [
+        {
+          type: 3, // StringSelect (multi-select)
+          custom_id: buildCustomId(state.roomId, "qpref"),
+          placeholder: "Choose preferred spot(s)...",
+          min_values: 1,
+          max_values: options.length,
+          options
+        }
+      ]
+    }
+  ];
+
+  if (webUrl) {
+    rows.push({
+      type: 1,
+      components: [
+        {
+          type: 2,
+          style: 5, // Link
+          label: "🌐 Open in MapleLounge Web",
+          url: webUrl
+        }
+      ]
+    });
+  }
+
+  return {
+    flags: DISCORD_EPHEMERAL,
+    content,
+    allowed_mentions: { parse: [] },
+    components: rows
+  };
+}
 const ACCENT_ACTIVE = 0xe0622d;
 const ACCENT_CLOSED = 0x585b63;
 
@@ -215,9 +290,10 @@ export function buildBoardPayload(
     visibleQueue.length > 0
       ? visibleQueue
           .map((q, i) => {
+            const pref = formatPreferredSpots(q.preferredSpots, state.spots);
             const since =
               state.status === "active" ? ` · <t:${Math.floor(q.joinedAt / 1000)}:R>` : "";
-            return `**#${i + 1}** ${formatBoardUser(q.user)}${since}`;
+            return `**#${i + 1}** ${formatBoardUser(q.user)} · _${pref}_${since}`;
           })
           .join("\n") + (overflow > 0 ? `\n_+${overflow} more_` : "")
       : state.status === "active"
@@ -340,10 +416,11 @@ export function buildMovePanelPayload(state: RoomState): {
   }
   for (let i = 0; i < state.queue.length && assignOptions.length < 25; i++) {
     const q = state.queue[i]!;
+    const pref = formatPreferredSpots(q.preferredSpots, state.spots);
     assignOptions.push({
       label: truncateCodePoints(q.user.ign || q.user.name, 100),
       value: q.user.id,
-      description: `Waitlist #${i + 1}`
+      description: truncateCodePoints(`Waitlist #${i + 1} · Wants: ${pref}`, 100)
     });
   }
   if (assignOptions.length === 0) return null;
@@ -437,7 +514,7 @@ export function buildRemovePanelPayload(state: RoomState): {
 
 export function buildManagePanelPayload(
   state: RoomState,
-  opts: { isMod?: boolean; actorId?: string } = {}
+  opts: { isMod?: boolean; actorId?: string; webUrl?: string } = {}
 ): {
   flags: number;
   content: string;
@@ -511,6 +588,20 @@ export function buildManagePanelPayload(
     type: 1,
     components: actionButtons
   });
+
+  if (opts.webUrl) {
+    rows.push({
+      type: 1,
+      components: [
+        {
+          type: 2,
+          style: 5, // Link
+          label: "🌐 Open Synced Web Room (MapleLounge)",
+          url: opts.webUrl
+        }
+      ]
+    });
+  }
 
   return {
     flags: DISCORD_EPHEMERAL,

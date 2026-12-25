@@ -15,7 +15,8 @@ import {
   offerSpot,
   passLeader,
   removeUser,
-  seatOrMoveUser
+  seatOrMoveUser,
+  updateQueuePreference
 } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
 import { MAX_QUEUE, OFFER_TTL_MS, type RoomState, type UserRef } from "../src/types.ts";
@@ -317,5 +318,49 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
         claimLeader(claimed.state, { id: "99", name: "AdminNick", ign: "AdminIGN", avatar: null }, true, 1300).ok
       ).toBe(false);
     }
+  });
+
+  it("supports per-spot queue preferences, updates without losing FIFO rank, and matches Offer #1 by spot", () => {
+    let room = makeRoom(1000);
+    // Spot 0 occupied by BabyMilo (Leader); Spots 1..4 open.
+    // u2 wants ONLY Spot 3 (Bot-Left); u3 wants Spots 1 or 2; u4 wants Any.
+    room = mustOk(joinQueue(room, u("2", "BotOnly"), 1100, [3]));
+    room = mustOk(joinQueue(room, u("3", "MidOrLow"), 1200, [1, 2]));
+    room = mustOk(joinQueue(room, u("4", "Flex"), 1300));
+
+    expect(room.queue[0]?.preferredSpots).toEqual([3]);
+    expect(room.queue[1]?.preferredSpots).toEqual([1, 2]);
+    expect(room.queue[2]?.preferredSpots).toBeUndefined();
+
+    // Offering Spot 1 skips BotOnly (#1) and offers MidOrLow (#2)!
+    const offerSpot1 = offerSpot(room, 1, "1", false, 1400);
+    expect(offerSpot1.ok).toBe(true);
+    if (offerSpot1.ok) {
+      expect(offerSpot1.promoted?.user.id).toBe("3");
+      room = offerSpot1.state;
+    }
+
+    // Now queue is [BotOnly (wants [3]), Flex (Any)].
+    // Update BotOnly's preference to [2, 3] without losing #1 rank!
+    room = mustOk(updateQueuePreference(room, "2", [2, 3], 1500));
+    expect(room.queue[0]?.user.id).toBe("2");
+    expect(room.queue[0]?.preferredSpots).toEqual([2, 3]);
+
+    // Offering Spot 2 now matches BotOnly (#1) first!
+    const offerSpot2 = offerSpot(room, 2, "1", false, 1600);
+    expect(offerSpot2.ok).toBe(true);
+    if (offerSpot2.ok) {
+      expect(offerSpot2.promoted?.user.id).toBe("2");
+      room = offerSpot2.state;
+    }
+
+    // If ONLY a waiter wanting Spot 3 remains, offering Spot 4 gives a clear mismatch error
+    room = mustOk(leaveRoom(room, "4", 1650));
+    room = mustOk(joinQueue(room, u("5", "OnlyBotL"), 1700, [3]));
+    const mismatch = offerSpot(room, 4, "1", false, 1800);
+    expect(mismatch.ok).toBe(false);
+    // Leader can still manually override by specifying targetUserId
+    const override = offerSpot(room, 4, "1", false, 1850, "5");
+    expect(override.ok).toBe(true);
   });
 });

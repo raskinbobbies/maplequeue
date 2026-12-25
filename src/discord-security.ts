@@ -171,6 +171,7 @@ const ACTIONS_WITH_SLUG = new Set(["open_modal", "offer_to", "seat_to"]);
 const ACTIONS_NO_ARG = new Set([
   "join",
   "leave",
+  "qpref",
   "manage",
   "manage_back",
   "move_menu",

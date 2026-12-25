@@ -59,9 +59,34 @@ function cloneState(state: RoomState): RoomState {
     })),
     queue: state.queue.map((q) => ({
       ...q,
-      user: { ...q.user }
+      user: { ...q.user },
+      ...(q.preferredSpots && q.preferredSpots.length > 0
+        ? { preferredSpots: [...q.preferredSpots] }
+        : {})
     }))
   };
+}
+
+export function normalizePreferredSpots(
+  raw: number[] | undefined,
+  spotCount: number
+): number[] {
+  if (!Array.isArray(raw) || raw.length === 0 || spotCount <= 0) return [];
+  const unique = new Set<number>();
+  for (const val of raw) {
+    if (Number.isInteger(val) && val >= 0 && val < spotCount) {
+      unique.add(val);
+    }
+  }
+  if (unique.size === 0 || unique.size >= spotCount) return [];
+  return Array.from(unique).sort((a, b) => a - b);
+}
+
+function formatSpotPrefList(indices: number[], spots: RoomState["spots"]): string {
+  if (indices.length === 0) return "**Any spot**";
+  return indices
+    .map((idx) => `**${idx + 1} · ${spots[idx]?.label ?? `Spot ${idx + 1}`}**`)
+    .join(", ");
 }
 
 function bumpRevision(state: RoomState, now: number, visualChanged: boolean): RoomState {
@@ -218,7 +243,12 @@ export function expirePendingOffers(state: RoomState, now: number): RoomState | 
   return next;
 }
 
-export function joinQueue(state: RoomState, rawUser: UserRef, now: number): StateOutcome {
+export function joinQueue(
+  state: RoomState,
+  rawUser: UserRef,
+  now: number,
+  preferredSpots?: number[]
+): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
   }
@@ -244,8 +274,13 @@ export function joinQueue(state: RoomState, rawUser: UserRef, now: number): Stat
     return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
   }
 
+  const prefs = normalizePreferredSpots(preferredSpots, next.spots.length);
   const beforeVis = visibleQueueSignature(next);
-  next.queue.push({ user, joinedAt: now });
+  next.queue.push({
+    user,
+    joinedAt: now,
+    ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
+  });
   if (!next.leaderId && !next.spots.some((s) => s.occupant !== null) && !isGuestUserId(user.id)) {
     next.leaderId = user.id;
     next.leaderName = user.ign || user.name;
@@ -256,7 +291,47 @@ export function joinQueue(state: RoomState, rawUser: UserRef, now: number): Stat
     ok: true,
     state: next,
     visualChanged,
-    reply: `Joined waitlist at **#${next.queue.length}**. The Party Leader will bump you when a spot opens.`
+    reply: `Joined waitlist at **#${next.queue.length}** (${formatSpotPrefList(prefs, next.spots)}). The Party Leader will bump you when a spot opens.`
+  };
+}
+
+export function updateQueuePreference(
+  state: RoomState,
+  userId: string,
+  preferredSpots: number[],
+  now: number
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue is already closed." };
+  }
+  const qIdx = state.queue.findIndex((q) => q.user.id === userId);
+  if (qIdx === -1) {
+    return { ok: false, error: "You are not currently in the waitlist." };
+  }
+  const next = cloneState(state);
+  const prefs = normalizePreferredSpots(preferredSpots, next.spots.length);
+  const entry = next.queue[qIdx]!;
+  const prevKey = (entry.preferredSpots ?? []).join(",");
+  const nextKey = prefs.join(",");
+  if (prevKey === nextKey) {
+    return {
+      ok: true,
+      state: next,
+      visualChanged: false,
+      reply: `Your waitlist preference is already set to ${formatSpotPrefList(prefs, next.spots)}.`
+    };
+  }
+  if (prefs.length > 0) {
+    entry.preferredSpots = prefs;
+  } else {
+    delete entry.preferredSpots;
+  }
+  bumpRevision(next, now, false);
+  return {
+    ok: true,
+    state: next,
+    visualChanged: false,
+    reply: `Updated your waitlist spot preference to ${formatSpotPrefList(prefs, next.spots)} (still **#${qIdx + 1}** in queue).`
   };
 }
 
@@ -294,9 +369,16 @@ export function offerSpot(
 
   const qIdx = targetUserId
     ? next.queue.findIndex((q) => q.user.id === targetUserId)
-    : 0;
+    : next.queue.findIndex(
+        (q) => !q.preferredSpots || q.preferredSpots.length === 0 || q.preferredSpots.includes(spotIndex)
+      );
   if (qIdx === -1) {
-    return { ok: false, error: "That player is no longer in the waitlist." };
+    return {
+      ok: false,
+      error: targetUserId
+        ? "That player is no longer in the waitlist."
+        : `No one in the waitlist is queued for **${nextSpot.index + 1} · ${nextSpot.label}** — use **Move / Assign** to offer someone manually.`
+    };
   }
 
   const [entry] = next.queue.splice(qIdx, 1);
@@ -512,7 +594,8 @@ export function addGuestPlayer(
   spotIndex: number | null,
   actorId: string,
   isMod: boolean,
-  now: number
+  now: number,
+  preferredSpots?: number[]
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -580,15 +663,20 @@ export function addGuestPlayer(
   if (next.queue.length >= MAX_QUEUE) {
     return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
   }
+  const prefs = normalizePreferredSpots(preferredSpots, next.spots.length);
   const beforeVis = visibleQueueSignature(next);
-  next.queue.push({ user: guest, joinedAt: now });
+  next.queue.push({
+    user: guest,
+    joinedAt: now,
+    ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
+  });
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {
     ok: true,
     state: next,
     visualChanged,
-    reply: `Added **${guest.ign || guest.name}** (in-game) to waitlist at **#${next.queue.length}**.`
+    reply: `Added **${guest.ign || guest.name}** (in-game) to waitlist at **#${next.queue.length}** (${formatSpotPrefList(prefs, next.spots)}).`
   };
 }
 
@@ -866,6 +954,14 @@ export function editSpots(
       pendingOffer: prev?.pendingOffer ?? null
     };
   });
+  for (const entry of next.queue) {
+    const filtered = normalizePreferredSpots(entry.preferredSpots, next.spots.length);
+    if (filtered.length > 0) {
+      entry.preferredSpots = filtered;
+    } else {
+      delete entry.preferredSpots;
+    }
+  }
   bumpRevision(next, now, true);
   return {
     ok: true,

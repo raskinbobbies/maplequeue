@@ -33,6 +33,7 @@ import {
   buildManageAssignTargetPayload,
   buildManagePanelPayload,
   buildMovePanelPayload,
+  buildQueuePreferencePayload,
   buildRemovePanelPayload
 } from "./format.ts";
 import { canManageRoom } from "./state.ts";
@@ -46,6 +47,14 @@ import {
   signEditorToken,
   verifyEditorToken
 } from "./editor.ts";
+import {
+  buildDiscordWebRoomCode,
+  buildWebRoomUrl,
+  handleWebApiRequest,
+  signWebToken,
+  upsertDirectoryEntry,
+  WEB_TOKEN_TTL_MS
+} from "./web-api.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export { MapRoomDO } from "./room-do.ts";
@@ -583,6 +592,32 @@ async function handleSlashCommand(
   return ephemeralReply("Unsupported subcommand.");
 }
 
+async function buildSignedDiscordWebLink(
+  env: Env,
+  state: RoomState,
+  actor: UserRef,
+  isMod: boolean
+): Promise<string> {
+  const code = buildDiscordWebRoomCode(state.guildId, state.channelId);
+  const doName = `${state.guildId}:${state.channelId}`;
+  await upsertDirectoryEntry(env, state, code, doName, false);
+  const token = await signWebToken(
+    {
+      code,
+      doName,
+      r: state.roomId,
+      u: actor.id,
+      name: actor.ign || actor.name,
+      ign: actor.ign ?? null,
+      photo: actor.maplePhotoUrl ?? null,
+      m: isMod ? 1 : 0,
+      exp: Date.now() + WEB_TOKEN_TTL_MS
+    },
+    env.DISCORD_BOT_TOKEN
+  );
+  return buildWebRoomUrl(code, token);
+}
+
 async function handleComponent(
   interaction: DiscordInteraction,
   env: Env,
@@ -699,9 +734,10 @@ async function handleComponent(
     if (!canManageRoom(state, linkedActor.id, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can open Map Settings.");
     }
+    const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod).catch(() => undefined);
     return Response.json({
       type: parsed.action === "manage_back" ? 7 : 4,
-      data: buildManagePanelPayload(state, { isMod, actorId: linkedActor.id })
+      data: buildManagePanelPayload(state, { isMod, actorId: linkedActor.id, webUrl })
     });
   }
 
@@ -864,6 +900,37 @@ async function handleComponent(
       roomId: parsed.roomId,
       sourceMessageId,
       actor: linkedActor
+    });
+    const state = await fetchRoomState(stub).catch(() => null);
+    const inQueue = state?.queue.find((q) => q.user.id === linkedActor.id);
+    if (state && state.status === "active" && state.roomId === parsed.roomId && inQueue) {
+      const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod).catch(() => undefined);
+      return Response.json({
+        type: 4,
+        data: buildQueuePreferencePayload(
+          state,
+          `${res.reply}\nWant specific spot(s)? Pick below (or leave as **Any Spot**):`,
+          inQueue.preferredSpots,
+          webUrl
+        )
+      });
+    }
+    return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "qpref") {
+    const values = interaction.data?.values ?? [];
+    const preferredSpots = values.includes("any")
+      ? []
+      : values
+          .filter((v) => /^\d+$/.test(v))
+          .map((v) => Number(v));
+    const res = await sendRoomCommand(stub, {
+      type: "set_pref",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      actorId: linkedActor.id,
+      preferredSpots
     });
     return ephemeralReply(res.reply);
   }
@@ -1397,6 +1464,9 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/api/editor/save") {
       return handleEditorSave(request, env);
+    }
+    if (url.pathname.startsWith("/api/web/")) {
+      return handleWebApiRequest(request, url, env, ctx);
     }
     if (request.method !== "POST" || url.pathname !== "/interactions") {
       return new Response("Not Found", { status: 404 });

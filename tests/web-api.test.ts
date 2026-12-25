@@ -1,0 +1,238 @@
+import { describe, expect, it, vi } from "vitest";
+import worker from "../src/index.ts";
+import { createRoom } from "../src/state.ts";
+import { resolvePreset } from "../src/presets.ts";
+import { buildDiscordWebRoomCode, signWebToken, WEB_TOKEN_TTL_MS } from "../src/web-api.ts";
+import type { Env, RoomState } from "../src/types.ts";
+
+describe("MapleLounge Web Queue API", () => {
+  it("handles presets, CORS, standalone web room lifecycle, per-spot queueing, and Discord-synced token auth", async () => {
+    const rooms = new Map<string, RoomState>();
+    const directory = new Map<string, Record<string, unknown>>();
+
+    const makeStub = (doName: string) => ({
+      fetch: vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        if (parsed.pathname === "/directory") {
+          if (init?.method === "PUT") {
+            const b = JSON.parse(String(init.body)) as { code: string };
+            directory.set(b.code, b);
+            return Response.json({ ok: true });
+          }
+          const code = parsed.searchParams.get("code");
+          if (code) return Response.json({ entry: directory.get(code) ?? null });
+          return Response.json({
+            rooms: Array.from(directory.values()).filter((r) => r.isPublic && r.status === "active")
+          });
+        }
+        if (parsed.pathname === "/state") {
+          return Response.json({ state: rooms.get(doName) ?? null });
+        }
+        if (parsed.pathname === "/command") {
+          const cmd = JSON.parse(String(init?.body)) as { type: string; [k: string]: unknown };
+          if (cmd.type === "open_web") {
+            const created = createRoom({
+              roomId: String(cmd.roomId),
+              guildId: "web",
+              channelId: String(cmd.webCode),
+              mapSlug: String(cmd.mapSlug),
+              mapName: String(cmd.mapName),
+              shortName: String(cmd.shortName),
+              ch: Number(cmd.ch),
+              world: cmd.world === "Zenith" ? "Zenith" : "Windia",
+              spots: cmd.spots as Array<{ label: string; x: number; y: number }>,
+              creator: cmd.creator as RoomState["spots"][0]["occupant"] & object,
+              now: Date.now()
+            });
+            created.source = "web";
+            created.webCode = String(cmd.webCode);
+            rooms.set(doName, created);
+            return Response.json({ ok: true, reply: "Opened!", state: created });
+          }
+          const current = rooms.get(doName);
+          if (!current) return Response.json({ ok: false, reply: "Not found" });
+          if (cmd.type === "join") {
+            const actor = cmd.actor as { id: string; name: string; ign?: string };
+            const prefs = cmd.preferredSpots as number[] | undefined;
+            current.queue.push({
+              user: { id: actor.id, name: actor.name, avatar: null, ign: actor.ign },
+              joinedAt: Date.now(),
+              ...(prefs && prefs.length > 0 ? { preferredSpots: prefs } : {})
+            });
+            current.revision += 1;
+            return Response.json({ ok: true, reply: "Joined!", state: current });
+          }
+          if (cmd.type === "edit_ch") {
+            if (!cmd.isMod && current.leaderId !== cmd.actorId) {
+              return Response.json({ ok: false, reply: "Leader only" });
+            }
+            current.ch = Number(cmd.newCh);
+            current.revision += 1;
+            return Response.json({ ok: true, reply: `Ch ${current.ch}`, state: current });
+          }
+          return Response.json({ ok: true, reply: `ok:${cmd.type}`, state: current });
+        }
+        return new Response("Not Found", { status: 404 });
+      })
+    });
+
+    const stubs = new Map<string, ReturnType<typeof makeStub>>();
+    const env = {
+      DISCORD_PUBLIC_KEY: "00".repeat(32),
+      DISCORD_BOT_TOKEN: "web-test-secret",
+      DISCORD_APPLICATION_ID: "app1",
+      MAP_ROOMS: {
+        idFromName: vi.fn((name: string) => name),
+        get: vi.fn((name: string) => {
+          let s = stubs.get(name);
+          if (!s) {
+            s = makeStub(name);
+            stubs.set(name, s);
+          }
+          return s;
+        })
+      }
+    } as unknown as Env;
+
+    // 1. Preflight + Presets with MapleLounge CORS
+    const preflight = await worker.fetch(
+      new Request("https://queue.maplelounge.app/api/web/presets", {
+        method: "OPTIONS",
+        headers: { Origin: "https://maplelounge.app" }
+      }),
+      env
+    );
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("Access-Control-Allow-Origin")).toBe("https://maplelounge.app");
+
+    const presetsRes = await worker.fetch(
+      new Request("https://queue.maplelounge.app/api/web/presets", {
+        headers: { Origin: "https://maplelounge.app" }
+      }),
+      env
+    );
+    expect(presetsRes.status).toBe(200);
+    const presetsJson = (await presetsRes.json()) as { presets: Array<{ slug: string }> };
+    expect(presetsJson.presets.map((p) => p.slug)).toContain("rotting2");
+
+    // 2. Create standalone web room
+    const createRes = await worker.fetch(
+      new Request("https://queue.maplelounge.app/api/web/rooms", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://maplelounge.app"
+        },
+        body: JSON.stringify({
+          mapSlug: "rotting2",
+          ch: 15,
+          world: "Windia",
+          creator: { id: "web_lead1", ign: "RaskinRobbi" }
+        })
+      }),
+      env
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      ok: boolean;
+      code: string;
+      leaderToken: string;
+      state: RoomState;
+    };
+    expect(created.ok).toBe(true);
+    expect(created.state.source).toBe("web");
+
+    // Public lobby lists the active room
+    const listRes = await worker.fetch(new Request("https://queue.maplelounge.app/api/web/rooms"), env);
+    const listJson = (await listRes.json()) as { rooms: Array<{ code: string }> };
+    expect(listJson.rooms.some((r) => r.code === created.code)).toBe(true);
+
+    // 3. Another web player joins with specific preferred spots [1, 2]
+    const joinRes = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "join",
+          actor: { id: "web_p2", ign: "Asianeu" },
+          preferredSpots: [1, 2]
+        })
+      }),
+      env
+    );
+    expect(joinRes.status).toBe(200);
+    const joined = (await joinRes.json()) as { ok: boolean; state: RoomState };
+    expect(joined.state.queue[0]?.preferredSpots).toEqual([1, 2]);
+
+    // 4. Leader edits channel using signed leaderToken
+    const editRes = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${created.leaderToken}`
+        },
+        body: JSON.stringify({ action: "edit_ch", newCh: 9 })
+      }),
+      env
+    );
+    expect(editRes.status).toBe(200);
+    expect(((await editRes.json()) as { state: RoomState }).state.ch).toBe(9);
+
+    // 5. Discord-synced room blocks unauthenticated actions, allows valid HMAC Discord token
+    const rs2 = resolvePreset("rotting2")!;
+    const dcRoom = createRoom({
+      roomId: "dc-room-1",
+      guildId: "g1",
+      channelId: "ch1",
+      mapSlug: rs2.slug,
+      mapName: rs2.name,
+      shortName: rs2.shortName,
+      ch: 7,
+      world: "Windia",
+      spots: rs2.spots,
+      creator: { id: "u-discord-1", name: "Jin", ign: "RaskinRobbi", avatar: null },
+      now: Date.now()
+    });
+    const dcCode = buildDiscordWebRoomCode("g1", "ch1");
+    rooms.set("g1:ch1", dcRoom);
+    directory.set(dcCode, { code: dcCode, doName: "g1:ch1", isPublic: false, status: "active" });
+
+    const unauthDc = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms/${dcCode}/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "edit_ch", newCh: 11 })
+      }),
+      env
+    );
+    expect(unauthDc.status).toBe(401);
+
+    const dcToken = await signWebToken(
+      {
+        code: dcCode,
+        doName: "g1:ch1",
+        r: "dc-room-1",
+        u: "u-discord-1",
+        name: "RaskinRobbi",
+        ign: "RaskinRobbi",
+        m: 0,
+        exp: Date.now() + WEB_TOKEN_TTL_MS
+      },
+      env.DISCORD_BOT_TOKEN
+    );
+    const authDc = await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms/${dcCode}/action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${dcToken}`
+        },
+        body: JSON.stringify({ action: "edit_ch", newCh: 11 })
+      }),
+      env
+    );
+    expect(authDc.status).toBe(200);
+    expect(((await authDc.json()) as { state: RoomState }).state.ch).toBe(11);
+  });
+});

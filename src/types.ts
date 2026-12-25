@@ -37,6 +37,7 @@ export interface Spot {
 export interface QueueEntry {
   user: UserRef;
   joinedAt: number;
+  preferredSpots?: number[];
 }
 
 export interface RoomState {
@@ -44,6 +45,8 @@ export interface RoomState {
   guildId: string;
   channelId: string;
   messageId: string | null;
+  source?: "discord" | "web";
+  webCode?: string | null;
   mapSlug: string;
   mapName: string;
   shortName: string;

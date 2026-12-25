@@ -18,6 +18,7 @@ import {
   refreshUserInRoom,
   removeUser,
   seatOrMoveUser,
+  updateQueuePreference,
   type StateOutcome
 } from "./state.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
@@ -49,11 +50,33 @@ export type RoomCommand =
       canAttachFiles?: boolean;
     }
   | {
+      type: "open_web";
+      interactionId: string;
+      roomId: string;
+      webCode: string;
+      mapSlug: string;
+      mapName: string;
+      shortName: string;
+      ch: number;
+      world: World;
+      spots: PresetSpot[];
+      creator: UserRef;
+      isPublic?: boolean;
+    }
+  | {
       type: "join";
       interactionId: string;
       roomId: string;
       sourceMessageId?: string;
       actor: UserRef;
+      preferredSpots?: number[];
+    }
+  | {
+      type: "set_pref";
+      interactionId: string;
+      roomId: string;
+      actorId: string;
+      preferredSpots: number[];
     }
   | {
       type: "leave";
@@ -96,6 +119,7 @@ export type RoomCommand =
       roomId: string;
       guest: UserRef;
       spotIndex: number | null;
+      preferredSpots?: number[];
       actorId: string;
       isMod: boolean;
     }
@@ -162,6 +186,7 @@ export type RoomCommand =
 export interface RoomCommandResponse {
   ok: boolean;
   reply: string;
+  state?: RoomState;
 }
 
 type PendingEditRow = {
@@ -319,6 +344,24 @@ export class MapRoomDO extends DurableObject<Env> {
           spots_json TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS web_rooms (
+          code TEXT PRIMARY KEY,
+          do_name TEXT NOT NULL,
+          room_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          map_slug TEXT NOT NULL,
+          map_name TEXT NOT NULL,
+          short_name TEXT NOT NULL,
+          ch INTEGER NOT NULL,
+          world TEXT NOT NULL,
+          active_count INTEGER NOT NULL,
+          spot_count INTEGER NOT NULL,
+          queue_count INTEGER NOT NULL,
+          is_public INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
       `);
 
       // Migrate PR 1 pending_edits schema (payload_json -> state_json + legacy_payload_json)
@@ -393,11 +436,52 @@ export class MapRoomDO extends DurableObject<Env> {
   }
 
   private saveState(state: RoomState): void {
+    const normalized = normalizeRoomState(state);
     this.ctx.storage.sql.exec(
       `INSERT INTO room (id, state_json) VALUES (1, ?)
        ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json`,
-      JSON.stringify(normalizeRoomState(state))
+      JSON.stringify(normalized)
     );
+    this.broadcastState(normalized);
+  }
+
+  private broadcastState(state: RoomState): void {
+    if (typeof this.ctx.getWebSockets !== "function") return;
+    const sockets = this.ctx.getWebSockets();
+    if (!sockets || sockets.length === 0) return;
+    const payload = JSON.stringify({
+      type: "state",
+      state: {
+        ...state,
+        lastAttachmentId: null,
+        lastAttachmentFilename: null
+      }
+    });
+    for (const ws of sockets) {
+      try {
+        ws.send(payload);
+      } catch {
+        // Ignore disconnected sockets
+      }
+    }
+  }
+
+  override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    if (message === "ping") {
+      try {
+        ws.send("pong");
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  override webSocketClose(ws: WebSocket): void {
+    try {
+      ws.close();
+    } catch {
+      // Ignore
+    }
   }
 
   private getMessageAttachment(messageId: string): MessageAttachmentRow | null {
@@ -522,6 +606,7 @@ export class MapRoomDO extends DurableObject<Env> {
     promoted: { user: UserRef; spotIndex: number; spotLabel: string; offerExpiresAt?: number },
     now: number
   ): void {
+    if (state.source === "web" || !state.messageId) return;
     const earliest = Math.max(now, this.getBlockedUntil());
     const spot = state.spots[promoted.spotIndex];
     const markerTs = spot?.pendingOffer?.offeredAt ?? spot?.seatedAt ?? now;
@@ -1197,6 +1282,184 @@ export class MapRoomDO extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/ws" && request.method === "GET") {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+      this.ctx.acceptWebSocket(server);
+      const current = this.reconcileExpiry(Date.now());
+      if (current) {
+        try {
+          server.send(
+            JSON.stringify({
+              type: "state",
+              state: {
+                ...current,
+                lastAttachmentId: null,
+                lastAttachmentFilename: null
+              }
+            })
+          );
+        } catch {
+          // Ignore send error on freshly opened socket
+        }
+      }
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (url.pathname === "/directory" && request.method === "GET") {
+      const now = Date.now();
+      this.ctx.storage.sql.exec("DELETE FROM web_rooms WHERE expires_at < ?", now - 3600_000);
+      const code = url.searchParams.get("code");
+      if (code) {
+        const rows = this.ctx.storage.sql
+          .exec<{
+            code: string;
+            do_name: string;
+            room_id: string;
+            source: string;
+            map_slug: string;
+            map_name: string;
+            short_name: string;
+            ch: number;
+            world: string;
+            active_count: number;
+            spot_count: number;
+            queue_count: number;
+            is_public: number;
+            status: string;
+            updated_at: number;
+            expires_at: number;
+          }>("SELECT * FROM web_rooms WHERE code = ? LIMIT 1", code)
+          .toArray();
+        const r = rows[0];
+        return Response.json({
+          entry: r
+            ? {
+                code: r.code,
+                doName: r.do_name,
+                roomId: r.room_id,
+                source: r.source === "web" ? "web" : "discord",
+                mapSlug: r.map_slug,
+                mapName: r.map_name,
+                shortName: r.short_name,
+                ch: r.ch,
+                world: r.world === "Zenith" ? "Zenith" : "Windia",
+                activeCount: r.active_count,
+                spotCount: r.spot_count,
+                queueCount: r.queue_count,
+                isPublic: r.is_public === 1,
+                status: r.status === "active" ? "active" : "closed",
+                updatedAt: r.updated_at,
+                expiresAt: r.expires_at
+              }
+            : null
+        });
+      }
+      const rows = this.ctx.storage.sql
+        .exec<{
+          code: string;
+          do_name: string;
+          room_id: string;
+          source: string;
+          map_slug: string;
+          map_name: string;
+          short_name: string;
+          ch: number;
+          world: string;
+          active_count: number;
+          spot_count: number;
+          queue_count: number;
+          is_public: number;
+          status: string;
+          updated_at: number;
+          expires_at: number;
+        }>(
+          "SELECT * FROM web_rooms WHERE is_public = 1 AND status = 'active' AND expires_at > ? ORDER BY updated_at DESC LIMIT 30",
+          now
+        )
+        .toArray();
+      return Response.json({
+        rooms: rows.map((r) => ({
+          code: r.code,
+          doName: r.do_name,
+          roomId: r.room_id,
+          source: r.source === "web" ? "web" : "discord",
+          mapSlug: r.map_slug,
+          mapName: r.map_name,
+          shortName: r.short_name,
+          ch: r.ch,
+          world: r.world === "Zenith" ? "Zenith" : "Windia",
+          activeCount: r.active_count,
+          spotCount: r.spot_count,
+          queueCount: r.queue_count,
+          isPublic: r.is_public === 1,
+          status: "active",
+          updatedAt: r.updated_at,
+          expiresAt: r.expires_at
+        }))
+      });
+    }
+    if (url.pathname === "/directory" && request.method === "PUT") {
+      const b = (await request.json()) as {
+        code?: string;
+        doName?: string;
+        roomId?: string;
+        source?: string;
+        mapSlug?: string;
+        mapName?: string;
+        shortName?: string;
+        ch?: number;
+        world?: string;
+        activeCount?: number;
+        spotCount?: number;
+        queueCount?: number;
+        isPublic?: boolean;
+        status?: string;
+        updatedAt?: number;
+        expiresAt?: number;
+      };
+      if (!b?.code || !b.doName || !b.roomId) {
+        return new Response("Invalid directory entry", { status: 400 });
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO web_rooms (
+           code, do_name, room_id, source, map_slug, map_name, short_name,
+           ch, world, active_count, spot_count, queue_count, is_public, status, updated_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(code) DO UPDATE SET
+           do_name = excluded.do_name,
+           room_id = excluded.room_id,
+           source = excluded.source,
+           map_slug = excluded.map_slug,
+           map_name = excluded.map_name,
+           short_name = excluded.short_name,
+           ch = excluded.ch,
+           world = excluded.world,
+           active_count = excluded.active_count,
+           spot_count = excluded.spot_count,
+           queue_count = excluded.queue_count,
+           is_public = excluded.is_public,
+           status = excluded.status,
+           updated_at = excluded.updated_at,
+           expires_at = excluded.expires_at`,
+        b.code,
+        b.doName,
+        b.roomId,
+        b.source === "web" ? "web" : "discord",
+        b.mapSlug ?? "custom",
+        b.mapName ?? "Map",
+        b.shortName ?? "Map",
+        b.ch ?? 1,
+        b.world === "Zenith" ? "Zenith" : "Windia",
+        b.activeCount ?? 0,
+        b.spotCount ?? 1,
+        b.queueCount ?? 0,
+        b.isPublic ? 1 : 0,
+        b.status === "active" ? "active" : "closed",
+        b.updatedAt ?? Date.now(),
+        b.expiresAt ?? Date.now() + 86_400_000
+      );
+      return Response.json({ ok: true });
+    }
     if (url.pathname === "/state" && request.method === "GET") {
       const state = this.reconcileExpiry(Date.now());
       return Response.json({ state });
@@ -1550,6 +1813,43 @@ export class MapRoomDO extends DurableObject<Env> {
       return this.handleOpen(cmd);
     }
 
+    if (cmd.type === "open_web") {
+      const existing = this.reconcileExpiry(now);
+      if (existing && existing.status === "active") {
+        return {
+          ok: false,
+          reply: "A room with that code is already active."
+        };
+      }
+      const created = createRoom({
+        roomId: cmd.roomId,
+        guildId: "web",
+        channelId: cmd.webCode,
+        mapSlug: cmd.mapSlug,
+        mapName: cmd.mapName,
+        shortName: cmd.shortName,
+        ch: cmd.ch,
+        world: cmd.world,
+        spots: cmd.spots,
+        creator: cmd.creator,
+        now,
+        status: "active"
+      });
+      created.source = "web";
+      created.webCode = cmd.webCode;
+      const res: RoomCommandResponse = {
+        ok: true,
+        reply: `Opened **${created.mapName}** (Ch. ${created.ch} · ${created.world}).`,
+        state: created
+      };
+      this.ctx.storage.transactionSync(() => {
+        this.saveState(created);
+        this.recordSeen(cmd.interactionId, res, now);
+      });
+      await this.rescheduleAlarm();
+      return res;
+    }
+
     if (cmd.type === "refresh_user") {
       const current = this.reconcileExpiry(now);
       if (!current || current.status !== "active") {
@@ -1628,7 +1928,10 @@ export class MapRoomDO extends DurableObject<Env> {
     let outcome: StateOutcome;
     switch (cmd.type) {
       case "join":
-        outcome = joinQueue(current, cmd.actor, now);
+        outcome = joinQueue(current, cmd.actor, now, cmd.preferredSpots);
+        break;
+      case "set_pref":
+        outcome = updateQueuePreference(current, cmd.actorId, cmd.preferredSpots, now);
         break;
       case "leave":
         outcome = leaveRoom(current, cmd.actorId, now);
@@ -1656,7 +1959,8 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.spotIndex,
           cmd.actorId,
           cmd.isMod,
-          now
+          now,
+          cmd.preferredSpots
         );
         break;
       case "remove":
@@ -1685,22 +1989,28 @@ export class MapRoomDO extends DurableObject<Env> {
       return res;
     }
 
-    const res: RoomCommandResponse = { ok: true, reply: outcome.reply };
+    const res: RoomCommandResponse = { ok: true, reply: outcome.reply, state: outcome.state };
 
     this.ctx.storage.transactionSync(() => {
       this.saveState(outcome.state);
-      this.enqueueBoardEdit(outcome.state, now);
-      if (outcome.promoted) {
-        this.enqueuePromotionPing(cmd.interactionId, outcome.state, outcome.promoted, now);
+      if (outcome.state.source !== "web") {
+        this.enqueueBoardEdit(outcome.state, now);
+        if (outcome.promoted) {
+          this.enqueuePromotionPing(cmd.interactionId, outcome.state, outcome.promoted, now);
+        }
       }
       this.recordSeen(cmd.interactionId, res, now);
     });
 
-    this.ctx.waitUntil(
-      this.armRecoveryAndSync(now).catch((err) => {
-        console.error("Post-commit sync failed:", err);
-      })
-    );
+    if (outcome.state.source !== "web") {
+      this.ctx.waitUntil(
+        this.armRecoveryAndSync(now).catch((err) => {
+          console.error("Post-commit sync failed:", err);
+        })
+      );
+    } else {
+      await this.rescheduleAlarm();
+    }
 
     return res;
   }
