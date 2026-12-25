@@ -277,8 +277,8 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
         return origStubFetch(url, init);
       });
 
-      // Edit Spots modal returns prefilled Label@X/Y lines, and submit updates + saves guild template
-      const editSpotsModal = (await (
+      // Edit Spots returns ephemeral Link Button to Visual Pin Editor + Text Edit fallback
+      const editSpotsLink = (await (
         await worker.fetch(
           await signedRequest(kp, {
             id: "i-editspots",
@@ -291,11 +291,67 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
           }),
           env
         )
+      ).json()) as {
+        type: number;
+        data: { components: Array<{ components: Array<{ url?: string; custom_id?: string }> }> };
+      };
+      expect(editSpotsLink.type).toBe(4);
+      const editorUrl = editSpotsLink.data.components[0]?.components[0]?.url;
+      expect(editorUrl).toMatch(/^https:\/\/worker\.test\/editor\?token=/);
+
+      // Opening the signed Visual Pin Editor URL renders HTML; bad/missing token returns 401
+      const pageRes = await worker.fetch(new Request(editorUrl!), env);
+      expect(pageRes.status).toBe(200);
+      const html = await pageRes.text();
+      expect(html).toContain("Visual Pin Editor");
+      expect(html).toContain("Perilous Descent III");
+
+      const badPage = await worker.fetch(new Request("https://worker.test/editor?token=tampered.sig"), env);
+      expect(badPage.status).toBe(401);
+
+      // Saving dragged spots via POST /api/editor/save updates the room and saves guild template
+      const parsedToken = new URL(editorUrl!).searchParams.get("token")!;
+      sentCmds.length = 0;
+      const saveRes = await worker.fetch(
+        new Request("https://worker.test/api/editor/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: parsedToken,
+            saveDefault: true,
+            spots: [
+              { label: "Top", x: 0.35, y: 0.2 },
+              { label: "Bot-L", x: 0.25, y: 0.9 },
+              { label: "Bot-R", x: 0.75, y: 0.9 }
+            ]
+          })
+        }),
+        env
+      );
+      expect(saveRes.status).toBe(200);
+      expect(sentCmds[0]).toMatchObject({ type: "edit_spots" });
+      expect(savedTemplates.has("pd3")).toBe(true);
+
+      // Text Edit button still opens the prefilled Label@X/Y Discord modal
+      const editSpotsModal = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-editspots-text",
+            type: 3,
+            token: "t",
+            guild_id: "g1",
+            channel_id: "c1",
+            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
+            data: { custom_id: "mq:room77:editspots_text" }
+          }),
+          env
+        )
       ).json()) as { type: number; data: { custom_id: string } };
       expect(editSpotsModal.type).toBe(9);
       expect(editSpotsModal.data.custom_id).toBe("mq:room77:editspots_modal");
 
       sentCmds.length = 0;
+      savedTemplates.clear();
       const editSpotsSub = (await (
         await worker.fetch(
           await signedRequest(kp, {

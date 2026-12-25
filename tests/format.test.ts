@@ -80,30 +80,30 @@ describe("format and Discord limits", () => {
     expect(containerChildren.some((c) => c.type === 12)).toBe(true);
   });
 
-  it("formats MapleStory ASCII chat <= 88 chars and distinguishes Mid-Left from Mid-Right", () => {
-    const ant1 = resolvePreset("ant1")!;
+  it("formats MapleStory ASCII chat <= 88 chars and distinguishes Bot-Left from Bot-Right", () => {
+    const dv2 = resolvePreset("dv2")!;
     let room = createRoom({
       roomId: "r1",
       guildId: "g1",
       channelId: "c1",
-      mapSlug: ant1.slug,
-      mapName: ant1.name,
-      shortName: ant1.shortName,
+      mapSlug: dv2.slug,
+      mapName: dv2.name,
+      shortName: dv2.shortName,
       ch: 14,
       world: "Windia",
-      spots: ant1.spots,
+      spots: dv2.spots,
       creator: u("1", "Milo👑日本語"),
       now: 1000
     });
     room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
-    room = mustOk(seatOrMoveUser(room, "2", 1, "1", false, 1150));
+    room = mustOk(seatOrMoveUser(room, "2", 2, "1", false, 1150));
 
     const line = formatMapleChat(room);
     expect(line.length).toBeLessThanOrEqual(88);
     expect(/^[\x20-\x7e]+$/.test(line)).toBe(true);
-    expect(line).toContain("Ch14 Ant1 |");
-    expect(line).toContain("MidR:OPEN");
-    expect(line).toContain("MidL:Aimie");
+    expect(line).toContain("Ch14 DV2 |");
+    expect(line).toContain("BotR:OPEN");
+    expect(line).toContain("BotL:Aimie");
   });
 
   it("allows removing every member in a full 8-seated + 25-queued Manage panel", () => {

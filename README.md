@@ -6,11 +6,11 @@ Runs serverless on **Cloudflare Workers + SQLite Durable Objects** using Discord
 
 ## Features (v1)
 
-- `/map open <map> <ch> [world] [platforms]` — Opens a live queue board in the current channel or thread (autocomplete for Classic World presets like `Perilous Descent III`, `Rotting Shaft II`, `Himes`, `FoG`, `GS2`, `Coolies`, `Gobies`, `Skeles`, or custom comma-separated spots).
-- `/map panel` — Posts a permanent clickable **Party Launcher** card in a dedicated queue channel; picking a map spawns a public thread with its own live queue board so multiple parties can run concurrently.
+- `/map open <map> <ch> [world] [platforms]` — Opens a live queue board in the current channel or thread (autocomplete for Classic World presets: `Perilous Descent III`, `Rotting Shaft II`, `Golem's Temple III`, `Golem's Temple IV`, `Dangerous Valley II`, or custom spots).
+- `/map panel` — Posts a permanent sticky **Party Launcher** card in a dedicated queue channel; picking a map spawns a public thread with its own live queue board so multiple parties can run concurrently.
 - `/map ign [name] [world]` (or click **Link Maple IGN** / **Set IGN**) — Links your exact MapleStory Classic World IGN via [ClassicRank](https://classicrank.com) so your in-game character portrait renders directly on the minimap, spot cards, and waitlist rail (automatically falls back to your Discord avatar if unlinked).
 - `/map close` — Ends the active map queue in the channel.
-- **1-click Join / Leave / Fill #1 / Take Spot** — FIFO waitlist (up to 25), automatic promotion `@mention` ping, and auto-passing leadership to the longest-seated member when the Leader leaves.
+- **Leader-Only Roster + 3-Min Soft Claim** — Players join the FIFO waitlist; the Party Leader offers spots (3-min auto-expiring `✓ Claim Spot` ping), force-seats, moves/swaps spots, removes no-shows, edits channel, or opens the **1-Click Visual Drag-and-Drop Pin Editor** (`Manage` → `Edit Spots`) with optional per-server saved defaults.
 - **Maple Chat** — Ephemeral `<= 88`-character ASCII summary ready to paste in-game.
 - **Manage (Leader / Mod)** — Remove no-shows, pass leadership, edit channel (Discord Modal), or end the map.
 - **24h sliding expiry** — Durable Object alarm closes stale boards automatically.

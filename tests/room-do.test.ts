@@ -622,7 +622,7 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
 
     try {
       const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
-      const preset = resolvePreset("fog")!;
+      const preset = resolvePreset("golems3")!;
 
       await sendCmd(roomDo, {
         type: "open",
@@ -742,7 +742,7 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
 
     try {
       const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
-      const preset = resolvePreset("gs2")!;
+      const preset = resolvePreset("dv2")!;
 
       // Open board-1 (gal-open-1)
       await sendCmd(roomDo, {

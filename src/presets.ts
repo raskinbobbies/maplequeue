@@ -11,11 +11,11 @@ export const MAP_PRESETS: readonly MapPreset[] = [
     shortName: "PD3",
     aliases: ["perilous descent 3", "perilous", "pd3"],
     spots: [
-      { label: "Top", x: 0.36, y: 0.21 },
-      { label: "Mid-Right", x: 0.8, y: 0.42 },
-      { label: "Lower", x: 0.56, y: 0.68 },
-      { label: "Bot-Left", x: 0.3, y: 0.89 },
-      { label: "Bot-Right", x: 0.72, y: 0.89 }
+      { label: "Top", x: 0.36, y: 0.22 },
+      { label: "Mid-Right", x: 0.8, y: 0.38 },
+      { label: "Lower", x: 0.64, y: 0.74 },
+      { label: "Bot-Left", x: 0.32, y: 0.89 },
+      { label: "Bot-Right", x: 0.74, y: 0.89 }
     ]
   },
   {
@@ -23,7 +23,7 @@ export const MAP_PRESETS: readonly MapPreset[] = [
     mapId: "010006142",
     aspect: 0.41,
     name: "Rotting Shaft II",
-    shortName: "Rot2",
+    shortName: "RS2",
     aliases: ["rotting shaft 2", "rotting2", "rot2", "rs2"],
     spots: [
       { label: "Top", x: 0.5, y: 0.16 },
@@ -33,158 +33,45 @@ export const MAP_PRESETS: readonly MapPreset[] = [
     ]
   },
   {
-    slug: "rotting1",
-    mapId: "010006141",
-    aspect: 0.41,
-    name: "Rotting Shaft I",
-    shortName: "Rot1",
-    aliases: ["rotting shaft 1", "rotting1", "rot1", "rs1"],
-    spots: [
-      { label: "Top", x: 0.5, y: 0.16 },
-      { label: "Upper", x: 0.5, y: 0.39 },
-      { label: "Lower", x: 0.5, y: 0.62 },
-      { label: "Bot", x: 0.5, y: 0.86 }
-    ]
-  },
-  {
-    slug: "pd2",
-    mapId: "010006100",
-    aspect: 0.56,
-    name: "Perilous Descent II",
-    shortName: "PD2",
-    aliases: ["perilous descent 2", "pd2"],
-    spots: [
-      { label: "Top", x: 0.48, y: 0.2 },
-      { label: "Upper", x: 0.52, y: 0.45 },
-      { label: "Lower", x: 0.45, y: 0.68 },
-      { label: "Bot", x: 0.52, y: 0.88 }
-    ]
-  },
-  {
     slug: "golems3",
     mapId: "010001105",
     aspect: 1.62,
     name: "Golem's Temple III",
     shortName: "GT3",
-    aliases: ["golems", "golem temple 3", "gt3"],
+    aliases: ["golems 3", "golem temple 3", "darkstone 3", "darkstone golem 3", "gt3", "dsg3"],
     spots: [
-      { label: "Top", x: 0.62, y: 0.34 },
-      { label: "Mid", x: 0.42, y: 0.6 },
-      { label: "Bot", x: 0.64, y: 0.84 }
+      { label: "Top", x: 0.7, y: 0.35 },
+      { label: "Mid", x: 0.68, y: 0.57 },
+      { label: "Bot-Left", x: 0.24, y: 0.82 },
+      { label: "Bot-Right", x: 0.68, y: 0.8 }
     ]
   },
   {
-    slug: "fog",
-    aspect: 1.0,
-    name: "The Forest of Golem",
-    shortName: "FoG",
-    aliases: ["fog", "forest of golem"],
+    slug: "golems4",
+    mapId: "010001106",
+    aspect: 1.47,
+    name: "Golem's Temple IV",
+    shortName: "GT4",
+    aliases: ["golems 4", "golem temple 4", "darkstone 4", "darkstone golem 4", "gt4", "dsg4"],
     spots: [
-      { label: "Top", x: 0.5, y: 0.28 },
-      { label: "Mid", x: 0.5, y: 0.56 },
-      { label: "Bot", x: 0.5, y: 0.84 }
+      { label: "Top", x: 0.49, y: 0.38 },
+      { label: "Mid", x: 0.54, y: 0.54 },
+      { label: "Bot-Left", x: 0.24, y: 0.81 },
+      { label: "Bot-Right", x: 0.74, y: 0.81 }
     ]
   },
   {
-    slug: "ant1",
-    mapId: "010005060",
-    aspect: 1.32,
-    name: "Ant Tunnel I",
-    shortName: "Ant1",
-    aliases: ["ant tunnel", "ant1", "horny mushrooms"],
+    slug: "dv2",
+    mapId: "010004102",
+    aspect: 1.27,
+    name: "Dangerous Valley II",
+    shortName: "DV2",
+    aliases: ["dangerous valley 2", "dv2", "drakes", "copper drakes"],
     spots: [
-      { label: "Top", x: 0.5, y: 0.28 },
-      { label: "Mid-Left", x: 0.28, y: 0.56 },
-      { label: "Mid-Right", x: 0.72, y: 0.56 },
-      { label: "Bot", x: 0.5, y: 0.84 }
-    ]
-  },
-  {
-    slug: "wildboar2",
-    mapId: "010004091",
-    aspect: 0.93,
-    name: "The Land of Wild Boar II",
-    shortName: "Boar2",
-    aliases: ["wild boar", "boars", "boar2"],
-    spots: [
-      { label: "Top", x: 0.5, y: 0.26 },
-      { label: "Mid", x: 0.5, y: 0.56 },
-      { label: "Bot", x: 0.5, y: 0.84 }
-    ]
-  },
-  {
-    slug: "monkey1",
-    mapId: "010002022",
-    aspect: 0.38,
-    name: "Tree Dungeon, Monkey Forest I",
-    shortName: "Monkey1",
-    aliases: ["monkey forest", "monkeys", "mf1"],
-    spots: [
-      { label: "Top", x: 0.5, y: 0.2 },
-      { label: "Mid", x: 0.5, y: 0.52 },
-      { label: "Bot", x: 0.5, y: 0.84 }
-    ]
-  },
-  {
-    slug: "himes",
-    aspect: 3.5,
-    name: "Encounter with the Buddha (Himes)",
-    shortName: "Himes",
-    aliases: ["himes", "buddha", "dreamy ghost"],
-    spots: [
-      { label: "Left", x: 0.2, y: 0.72 },
-      { label: "Mid", x: 0.48, y: 0.72 },
-      { label: "Buddha HS", x: 0.69, y: 0.48 },
-      { label: "Right", x: 0.85, y: 0.72 }
-    ]
-  },
-  {
-    slug: "gs2",
-    aspect: 2.28,
-    name: "Ghost Ship 2",
-    shortName: "GS2",
-    aliases: ["gs2", "ghost ship"],
-    spots: [
-      { label: "Top", x: 0.34, y: 0.34 },
-      { label: "Mid", x: 0.66, y: 0.58 },
-      { label: "Bot", x: 0.4, y: 0.84 }
-    ]
-  },
-  {
-    slug: "coolies",
-    aspect: 1.4,
-    name: "Forest of Dead Trees IV",
-    shortName: "Coolies",
-    aliases: ["coolies", "fodt4", "dead trees", "zombies"],
-    spots: [
-      { label: "Top", x: 0.5, y: 0.24 },
-      { label: "Mid-Left", x: 0.28, y: 0.54 },
-      { label: "Mid-Right", x: 0.72, y: 0.54 },
-      { label: "Bot", x: 0.5, y: 0.82 }
-    ]
-  },
-  {
-    slug: "gobies",
-    aspect: 1.7,
-    name: "Deep Sea Gorge II",
-    shortName: "Gobies",
-    aliases: ["gobies", "dsg2", "goby"],
-    spots: [
-      { label: "Left", x: 0.22, y: 0.58 },
-      { label: "Mid", x: 0.5, y: 0.46 },
-      { label: "Right", x: 0.78, y: 0.62 }
-    ]
-  },
-  {
-    slug: "skeles",
-    aspect: 1.35,
-    name: "The Dragon Nest Left Behind",
-    shortName: "Skeles",
-    aliases: ["skeles", "dnlb", "skelegons", "dragon nest"],
-    spots: [
-      { label: "Top", x: 0.5, y: 0.26 },
-      { label: "Mid", x: 0.36, y: 0.56 },
-      { label: "Bot", x: 0.62, y: 0.84 }
+      { label: "Top", x: 0.44, y: 0.22 },
+      { label: "Mid", x: 0.5, y: 0.54 },
+      { label: "Bot-Left", x: 0.28, y: 0.89 },
+      { label: "Bot-Right", x: 0.74, y: 0.89 }
     ]
   }
 ];

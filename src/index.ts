@@ -8,9 +8,10 @@ import type {
   UserRef,
   World
 } from "./types.ts";
-import { DISCORD_EPHEMERAL } from "./types.ts";
+import { DISCORD_EPHEMERAL, MAX_SPOTS } from "./types.ts";
 import { autocompletePresets, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import {
+  buildCustomId,
   hasBotAttachPermission,
   hasBotCreateThreadPermission,
   hasBotPostPermission,
@@ -34,6 +35,14 @@ import {
 import { canManageRoom } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
 import { lookupClassicRankCharacter } from "./classicrank.ts";
+import {
+  EDITOR_TOKEN_TTL_MS,
+  editorHeaders,
+  renderEditorErrorHtml,
+  renderVisualPinEditorHtml,
+  signEditorToken,
+  verifyEditorToken
+} from "./editor.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export { MapRoomDO } from "./room-do.ts";
@@ -558,7 +567,11 @@ async function handleSlashCommand(
   return ephemeralReply("Unsupported subcommand.");
 }
 
-async function handleComponent(interaction: DiscordInteraction, env: Env): Promise<Response> {
+async function handleComponent(
+  interaction: DiscordInteraction,
+  env: Env,
+  origin: string
+): Promise<Response> {
   if (!interaction.guild_id || !interaction.channel_id) {
     return ephemeralReply("This action only works inside a server channel.");
   }
@@ -696,6 +709,55 @@ async function handleComponent(interaction: DiscordInteraction, env: Env): Promi
   }
 
   if (parsed.action === "editspots") {
+    const state = await fetchRoomState(stub);
+    if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, actor.id, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can edit platform spots.");
+    }
+    const token = await signEditorToken(
+      {
+        g: interaction.guild_id,
+        c: interaction.channel_id,
+        r: state.roomId,
+        u: actor.id,
+        m: isMod ? 1 : 0,
+        exp: Date.now() + EDITOR_TOKEN_TTL_MS
+      },
+      env.DISCORD_BOT_TOKEN
+    );
+    const editorUrl = `${origin}/editor?token=${encodeURIComponent(token)}`;
+    return Response.json({
+      type: 4,
+      data: {
+        flags: DISCORD_EPHEMERAL,
+        content: `Drag pins directly onto **${state.mapName}**'s minimap (expires in 10 min):`,
+        allowed_mentions: { parse: [] },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                style: 5, // Link button
+                label: "Open Visual Pin Editor",
+                url: editorUrl
+              },
+              {
+                type: 2,
+                style: 2,
+                label: "Text Edit (Label@X/Y)",
+                custom_id: buildCustomId(state.roomId, "editspots_text")
+              }
+            ]
+          }
+        ]
+      }
+    });
+  }
+
+  if (parsed.action === "editspots_text") {
     const state = await fetchRoomState(stub);
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
@@ -1030,11 +1092,135 @@ async function handleModalSubmit(
   return ephemeralReply(res.reply);
 }
 
+async function handleEditorPage(url: URL, env: Env): Promise<Response> {
+  const token = url.searchParams.get("token");
+  const payload = await verifyEditorToken(token, env.DISCORD_BOT_TOKEN);
+  if (!payload || !token) {
+    return new Response(
+      renderEditorErrorHtml(
+        "Link Expired or Invalid",
+        "Click Manage → Edit Spots in Discord to generate a fresh 10-minute Visual Pin Editor link."
+      ),
+      { status: 401, headers: editorHeaders() }
+    );
+  }
+
+  const stub = getRoomStub(env, payload.g, payload.c);
+  const state = await fetchRoomState(stub);
+  if (!state || state.status !== "active" || state.roomId !== payload.r) {
+    return new Response(
+      renderEditorErrorHtml("Map Queue Ended", "This map queue is no longer active."),
+      { status: 404, headers: editorHeaders() }
+    );
+  }
+  if (!canManageRoom(state, payload.u, payload.m === 1)) {
+    return new Response(
+      renderEditorErrorHtml(
+        "Leader or Mod Required",
+        "Leadership has changed — only the current Party Leader or a Mod can edit spots."
+      ),
+      { status: 403, headers: editorHeaders() }
+    );
+  }
+
+  return new Response(renderVisualPinEditorHtml(state, token), {
+    status: 200,
+    headers: editorHeaders()
+  });
+}
+
+async function handleEditorSave(request: Request, env: Env): Promise<Response> {
+  const jsonHeaders = { "Content-Type": "application/json", "Cache-Control": "no-store" };
+  let body: {
+    token?: string;
+    saveDefault?: boolean;
+    spots?: Array<{ label?: unknown; x?: unknown; y?: unknown }>;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return Response.json({ ok: false, error: "Invalid JSON body." }, { status: 400, headers: jsonHeaders });
+  }
+
+  const payload = await verifyEditorToken(body?.token, env.DISCORD_BOT_TOKEN);
+  if (!payload) {
+    return Response.json(
+      { ok: false, error: "Editor link expired. Click Manage → Edit Spots in Discord for a new link." },
+      { status: 401, headers: jsonHeaders }
+    );
+  }
+
+  if (!Array.isArray(body.spots) || body.spots.length === 0 || body.spots.length > MAX_SPOTS) {
+    return Response.json(
+      { ok: false, error: `Provide between 1 and ${MAX_SPOTS} spots.` },
+      { status: 400, headers: jsonHeaders }
+    );
+  }
+
+  const cleanSpots: PresetSpot[] = [];
+  for (let i = 0; i < body.spots.length; i++) {
+    const raw = body.spots[i];
+    const x = Number(raw?.x);
+    const y = Number(raw?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return Response.json({ ok: false, error: "Invalid spot coordinates." }, { status: 400, headers: jsonHeaders });
+    }
+    const label = sanitizeLabel(String(raw?.label ?? ""), 24) || `Spot ${i + 1}`;
+    cleanSpots.push({
+      label,
+      x: Math.max(0.05, Math.min(0.95, Number(x.toFixed(3)))),
+      y: Math.max(0.05, Math.min(0.95, Number(y.toFixed(3))))
+    });
+  }
+
+  const stub = getRoomStub(env, payload.g, payload.c);
+  const current = await fetchRoomState(stub);
+  if (!current || current.status !== "active" || current.roomId !== payload.r) {
+    return Response.json(
+      { ok: false, error: "This map queue is no longer active." },
+      { status: 404, headers: jsonHeaders }
+    );
+  }
+  if (!canManageRoom(current, payload.u, payload.m === 1)) {
+    return Response.json(
+      { ok: false, error: "Only the current Party Leader or a Mod can edit spots." },
+      { status: 403, headers: jsonHeaders }
+    );
+  }
+
+  const res = await sendRoomCommand(stub, {
+    type: "edit_spots",
+    interactionId: `editor:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`,
+    roomId: payload.r,
+    spots: cleanSpots,
+    actorId: payload.u,
+    isMod: payload.m === 1
+  });
+  if (!res.ok) {
+    return Response.json({ ok: false, error: res.reply }, { status: 400, headers: jsonHeaders });
+  }
+
+  let message = "Saved! Your Discord board is updating now — you can close this tab.";
+  if (body.saveDefault && current.mapSlug !== "custom") {
+    const saved = await saveMapTemplate(env, payload.g, current.mapSlug, cleanSpots);
+    if (saved) {
+      message = `Saved & set as your server's default layout for ${current.mapName}! You can close this tab.`;
+    }
+  }
+  return Response.json({ ok: true, message }, { status: 200, headers: jsonHeaders });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
       return Response.json({ ok: true, service: "maplequeue" });
+    }
+    if (request.method === "GET" && url.pathname === "/editor") {
+      return handleEditorPage(url, env);
+    }
+    if (request.method === "POST" && url.pathname === "/api/editor/save") {
+      return handleEditorSave(request, env);
     }
     if (request.method !== "POST" || url.pathname !== "/interactions") {
       return new Response("Not Found", { status: 404 });
@@ -1071,7 +1257,7 @@ export default {
         case 2: // APPLICATION_COMMAND
           return await handleSlashCommand(interaction, env, ctx);
         case 3: // MESSAGE_COMPONENT
-          return await handleComponent(interaction, env);
+          return await handleComponent(interaction, env, url.origin);
         case 5: // MODAL_SUBMIT
           return await handleModalSubmit(interaction, env, ctx);
         default:
