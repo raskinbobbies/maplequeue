@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MapRoomDO } from "../src/room-do.ts";
 import { resolvePreset } from "../src/presets.ts";
+import { handleWebApiRequest, signWebToken, WEB_TOKEN_TTL_MS } from "../src/web-api.ts";
 import type { Env, RoomState } from "../src/types.ts";
 
 interface PendingRow {
@@ -1013,6 +1014,181 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       expect(frame.state.publicSalt).toBeUndefined();
       expect(frame.state.publicAliases).toBeUndefined();
       expect(sentFrames[0]).not.toContain("web_secret_leader");
+    } finally {
+      (globalThis as Record<string, unknown>).WebSocketPair = origWebSocketPair;
+      globalThis.Response = origResponse;
+    }
+  });
+
+  it("keeps POST, GET, and WebSocket opaque aliases identical across host, joiners, and signed-in visitors (R1/R2)", async () => {
+    const sockets: Array<{ send: (msg: string) => void; close: () => void }> = [];
+    const frames: string[] = [];
+    const directory = new Map<string, Record<string, unknown>>();
+    const doInstances = new Map<string, MapRoomDO>();
+
+    const origWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
+    const origResponse = globalThis.Response;
+    (globalThis as Record<string, unknown>).WebSocketPair = class {
+      0 = {};
+      1 = {
+        send: (msg: string) => frames.push(msg),
+        close: () => {}
+      };
+    };
+
+    const getOrCreateDo = (name: string): MapRoomDO => {
+      let inst = doInstances.get(name);
+      if (!inst) {
+        const mock = makeMockDOState();
+        (mock.ctx as unknown as { acceptWebSocket: (ws: { send: (msg: string) => void; close: () => void }) => void }).acceptWebSocket = (ws) => {
+          sockets.push(ws);
+        };
+        (mock.ctx as unknown as { getWebSockets: () => typeof sockets }).getWebSockets = () => sockets;
+        inst = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "test-secret" } as Env);
+        doInstances.set(name, inst);
+      }
+      return inst;
+    };
+
+    const env = {
+      DISCORD_BOT_TOKEN: "test-secret",
+      DISCORD_PUBLIC_KEY: "00".repeat(32),
+      DISCORD_APPLICATION_ID: "app-1",
+      MAP_ROOMS: {
+        idFromName: (name: string) => name as unknown as DurableObjectId,
+        get: (id: DurableObjectId) => {
+          const name = String(id);
+          if (name === "global:web_directory") {
+            return {
+              fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+                const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+                if (u.pathname === "/directory") {
+                  if (init?.method === "PUT") {
+                    const entry = JSON.parse(String(init.body)) as { code: string };
+                    directory.set(entry.code, entry);
+                    return Response.json({ ok: true });
+                  }
+                  const code = u.searchParams.get("code");
+                  return Response.json({ entry: code ? directory.get(code) ?? null : null });
+                }
+                if (u.pathname === "/verified-ign") {
+                  return Response.json({ record: null });
+                }
+                return Response.json({ ok: true });
+              }
+            } as unknown as DurableObjectStub;
+          }
+          const inst = getOrCreateDo(name);
+          return {
+            fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+              const req = input instanceof Request ? input : new Request(String(input), init);
+              return inst.fetch(req);
+            }
+          } as unknown as DurableObjectStub;
+        }
+      }
+    } as unknown as Env;
+
+    try {
+      // 1. Host creates a web room through real handleWebApiRequest + real MapRoomDO
+      const createReq = new Request("https://queue.maplelounge.app/api/web/rooms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mapSlug: "rotting2",
+          ch: 7,
+          world: "Windia",
+          creator: { id: "web_host_real", ign: "HostChar" }
+        })
+      });
+      const createRes = await handleWebApiRequest(createReq, new URL(createReq.url), env);
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as {
+        code: string;
+        userId: string;
+        leaderToken: string;
+        state: RoomState;
+      };
+      expect(created.userId).toBe(created.state.leaderId);
+
+      // 2. Open WebSocket and verify initial frame leaderId matches CREATE response (R1)
+      (globalThis as unknown as { Response: unknown }).Response = class {
+        status: number;
+        constructor(_b: unknown, init?: { status?: number }) {
+          this.status = init?.status ?? 200;
+        }
+      };
+      const wsReq = new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/ws`, {
+        headers: { Upgrade: "websocket" }
+      });
+      const wsRes = await handleWebApiRequest(wsReq, new URL(wsReq.url), env);
+      expect(wsRes.status).toBe(101);
+      (globalThis as unknown as { Response: unknown }).Response = origResponse;
+
+      const initWsState = (JSON.parse(frames[0]!) as { state: RoomState }).state;
+      expect(initWsState.leaderId).toBe(created.userId);
+
+      // 3. Second player joins via POST /action -> response userId matches broadcast WS queue[0].user.id & leader stays identical (R1)
+      const joinReq = new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "join",
+          actor: { id: "web_joiner_real", ign: "JoinChar" },
+          preferredSpots: [1]
+        })
+      });
+      const joinRes = await handleWebApiRequest(joinReq, new URL(joinReq.url), env);
+      expect(joinRes.status).toBe(200);
+      const joined = (await joinRes.json()) as { userId: string; state: RoomState };
+      const afterJoinWs = (JSON.parse(frames[frames.length - 1]!) as { state: RoomState }).state;
+      expect(joined.userId).toBe(joined.state.queue[0]?.user.id);
+      expect(afterJoinWs.queue[0]?.user.id).toBe(joined.userId);
+      expect(afterJoinWs.leaderId).toBe(created.userId);
+
+      // 4. Signed-in Discord visitor who hasn't joined yet gets the SAME userId across repeated GETs AND after joining from Discord (R2)
+      const visitorTok = await signWebToken(
+        {
+          code: created.code,
+          doName: `web:${created.code}`,
+          r: created.state.roomId,
+          u: "998877665544332211",
+          name: "DcVisitor",
+          ign: "DcVisitor",
+          m: 0,
+          exp: Date.now() + WEB_TOKEN_TTL_MS
+        },
+        "test-secret"
+      );
+      const get1 = await handleWebApiRequest(
+        new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}`, {
+          headers: { Authorization: `Bearer ${visitorTok}` }
+        }),
+        new URL(`https://queue.maplelounge.app/api/web/rooms/${created.code}`),
+        env
+      );
+      const g1Json = (await get1.json()) as { userId: string };
+      const get2 = await handleWebApiRequest(
+        new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}`, {
+          headers: { Authorization: `Bearer ${visitorTok}` }
+        }),
+        new URL(`https://queue.maplelounge.app/api/web/rooms/${created.code}`),
+        env
+      );
+      const g2Json = (await get2.json()) as { userId: string };
+      expect(g1Json.userId).toMatch(/^p_[0-9a-f]{16}$/);
+      expect(g2Json.userId).toBe(g1Json.userId);
+
+      // Visitor now joins directly in DO (simulating Discord "+ Join Queue" click); WS queue entry uses the exact same persisted alias!
+      const roomInst = getOrCreateDo(`web:${created.code}`);
+      await sendCmd(roomInst, {
+        type: "join",
+        interactionId: "dc-join-visitor",
+        roomId: created.state.roomId,
+        actor: { id: "998877665544332211", name: "DcVisitor", ign: "DcVisitor", avatar: null }
+      });
+      const afterDcJoinWs = (JSON.parse(frames[frames.length - 1]!) as { state: RoomState }).state;
+      expect(afterDcJoinWs.queue.some((q) => q.user.id === g1Json.userId)).toBe(true);
     } finally {
       (globalThis as Record<string, unknown>).WebSocketPair = origWebSocketPair;
       globalThis.Response = origResponse;

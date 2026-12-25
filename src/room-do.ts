@@ -23,6 +23,7 @@ import {
   joinQueue,
   leaveRoom,
   offerSpot,
+  opaqueRoomUserId,
   passLeader,
   refreshUserInRoom,
   removeUser,
@@ -519,7 +520,10 @@ export class MapRoomDO extends DurableObject<Env> {
   }
 
   private saveState(state: RoomState): void {
+    if (!state.publicSalt) state.publicSalt = generatePublicSalt();
+    ensureRoomAliases(state);
     const normalized = normalizeRoomState(state);
+    state.publicAliases = normalized.publicAliases;
     this.ctx.storage.sql.exec(
       `INSERT INTO room (id, state_json) VALUES (1, ?)
        ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json`,
@@ -1817,6 +1821,21 @@ export class MapRoomDO extends DurableObject<Env> {
     }
     if (url.pathname === "/state" && request.method === "GET") {
       const state = this.reconcileExpiry(Date.now());
+      const ensureAliasFor = (url.searchParams.get("ensureAliasFor") ?? "").trim();
+      const expectedRoomId = (url.searchParams.get("roomId") ?? "").trim();
+      if (
+        state &&
+        ensureAliasFor &&
+        (!expectedRoomId || state.roomId === expectedRoomId) &&
+        !state.publicAliases?.[ensureAliasFor]
+      ) {
+        opaqueRoomUserId(state, ensureAliasFor);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO room (id, state_json) VALUES (1, ?)
+           ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json`,
+          JSON.stringify(state)
+        );
+      }
       return Response.json({ state });
     }
     if (url.pathname === "/command" && request.method === "POST") {

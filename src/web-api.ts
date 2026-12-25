@@ -412,20 +412,22 @@ export function sanitizeRoomForWeb(state: RoomState): RoomState {
   return serializeRoomForWeb(state);
 }
 
-export function sanitizeWebReply(reply: string, state: RoomState): string {
+export function sanitizeWebReply(reply: string, ...states: RoomState[]): string {
   if (!reply || !reply.includes("<@")) return reply;
   const namesById = new Map<string, string>();
-  if (state.leaderId && state.leaderName) {
-    namesById.set(state.leaderId, state.leaderName);
-  }
-  for (const s of state.spots) {
-    if (s.occupant) namesById.set(s.occupant.id, s.occupant.ign || s.occupant.name);
-    if (s.pendingOffer) {
-      namesById.set(s.pendingOffer.user.id, s.pendingOffer.user.ign || s.pendingOffer.user.name);
+  for (const state of states) {
+    if (state.leaderId && state.leaderName) {
+      namesById.set(state.leaderId, state.leaderName);
     }
-  }
-  for (const q of state.queue) {
-    namesById.set(q.user.id, q.user.ign || q.user.name);
+    for (const s of state.spots) {
+      if (s.occupant) namesById.set(s.occupant.id, s.occupant.ign || s.occupant.name);
+      if (s.pendingOffer) {
+        namesById.set(s.pendingOffer.user.id, s.pendingOffer.user.ign || s.pendingOffer.user.name);
+      }
+    }
+    for (const q of state.queue) {
+      namesById.set(q.user.id, q.user.ign || q.user.name);
+    }
   }
   return reply.replace(/<@!?([^>\s]+)>/g, (_m, rawId: string) => {
     const label = namesById.get(rawId);
@@ -472,8 +474,7 @@ export async function handleWebApiRequest(
       name: p.name,
       shortName: p.shortName,
       aspect: p.aspect,
-      spots: p.spots,
-      hasImage: Object.hasOwn(MAP_PNG_ASSETS, p.slug)
+      spots: p.spots
     }));
     return jsonWithCors(request, { ok: true, presets });
   }
@@ -950,7 +951,13 @@ export async function handleWebApiRequest(
 
   // 7. Fetch live room state + caller role
   if (!subAction && request.method === "GET") {
-    const stateRes = await stub.fetch("https://room.internal/state");
+    const candidateUserId = tokenPayload && tokenPayload.code === code ? tokenPayload.u : null;
+    const candidateRoomId = tokenPayload && tokenPayload.code === code ? tokenPayload.r : null;
+    const stateUrl =
+      candidateUserId && candidateRoomId
+        ? `https://room.internal/state?ensureAliasFor=${encodeURIComponent(candidateUserId)}&roomId=${encodeURIComponent(candidateRoomId)}`
+        : "https://room.internal/state";
+    const stateRes = await stub.fetch(stateUrl);
     if (!stateRes.ok) {
       return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
     }
@@ -1377,7 +1384,7 @@ export async function handleWebApiRequest(
       request,
       {
         ok: result.ok,
-        reply: sanitizeWebReply(result.reply, latestState),
+        reply: sanitizeWebReply(result.reply, state, latestState),
         state: sanitizeRoomForWeb(latestState),
         userId: opaqueRoomUserId(latestState, actor.id),
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})

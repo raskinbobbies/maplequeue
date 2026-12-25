@@ -301,6 +301,9 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     expect(passLeader(room, "guest_asianeu", "1", false, 1500).ok).toBe(false);
     room = mustOk(leaveRoom(room, "1", 1600));
     expect(room.leaderId).toBeNull();
+    // Joining a leaderless room that only has guests seated restores leadership so it can never be stranded
+    room = mustOk(joinQueue(room, u("1", "Lead"), 1700));
+    expect(room.leaderId).toBe("1");
   });
 
   it("allows Discord Admins/Mods to claim Party Leader and blocks non-admins", () => {

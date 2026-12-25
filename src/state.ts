@@ -419,7 +419,11 @@ export function joinQueue(
     joinedAt: now,
     ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
   });
-  if (!next.leaderId && !next.spots.some((s) => s.occupant !== null) && !isGuestUserId(user.id)) {
+  if (
+    !next.leaderId &&
+    !next.spots.some((s) => s.occupant !== null && !isGuestUserId(s.occupant.id)) &&
+    !isGuestUserId(user.id)
+  ) {
     next.leaderId = user.id;
     next.leaderName = user.ign || user.name;
   }
