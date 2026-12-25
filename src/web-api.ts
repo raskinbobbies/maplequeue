@@ -192,7 +192,7 @@ export function buildDiscordWebRoomCode(guildId: string, channelId: string): str
 }
 
 export function buildWebRoomUrl(code: string, token?: string): string {
-  const base = `${WEB_APP_ORIGIN}/#queue/${encodeURIComponent(code)}`;
+  const base = `${WEB_APP_ORIGIN}/queue/${encodeURIComponent(code)}`;
   return token ? `${base}?t=${encodeURIComponent(token)}` : base;
 }
 

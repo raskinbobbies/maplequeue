@@ -1599,6 +1599,15 @@ export default {
     if (request.method === "GET" && url.pathname === "/health") {
       return Response.json({ ok: true, service: "maplequeue" });
     }
+    if (request.method === "GET" && (url.pathname === "/queue" || url.pathname.startsWith("/queue/"))) {
+      const codeMatch = url.pathname.match(/^\/queue\/([a-z0-9_-]{4,24})\/?$/i);
+      const token = url.searchParams.get("t");
+      if (codeMatch) {
+        const hash = `#queue/${encodeURIComponent(codeMatch[1]!)}${token ? `?t=${encodeURIComponent(token)}` : ""}`;
+        return Response.redirect(`${url.origin}/${hash}`, 302);
+      }
+      return Response.redirect(`${url.origin}/`, 302);
+    }
     if (request.method === "GET" && url.pathname === "/editor") {
       return handleEditorPage(url, env);
     }

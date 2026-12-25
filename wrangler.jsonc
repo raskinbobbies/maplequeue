@@ -5,10 +5,14 @@
   "compatibility_date": "2025-12-01",
   "workers_dev": false,
   "routes": [
-    {
-      "pattern": "queue.maplelounge.app",
-      "custom_domain": true
-    }
+    { "pattern": "maplelounge.app/interactions", "zone_name": "maplelounge.app" },
+    { "pattern": "maplelounge.app/editor", "zone_name": "maplelounge.app" },
+    { "pattern": "maplelounge.app/api/editor/*", "zone_name": "maplelounge.app" },
+    { "pattern": "maplelounge.app/api/web/*", "zone_name": "maplelounge.app" },
+    { "pattern": "maplelounge.app/queue", "zone_name": "maplelounge.app" },
+    { "pattern": "maplelounge.app/queue/*", "zone_name": "maplelounge.app" },
+    { "pattern": "maplelounge.app/health", "zone_name": "maplelounge.app" },
+    { "pattern": "queue.maplelounge.app", "custom_domain": true }
   ],
   "observability": {
     "enabled": true
