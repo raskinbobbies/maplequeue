@@ -594,7 +594,10 @@ export async function handleWebApiRequest(
     }
     const rawUserKey = typeof body.geminiApiKey === "string" ? body.geminiApiKey.trim() : "";
     const effectiveGeminiKey =
-      rawUserKey && /^[A-Za-z0-9_-]{20,128}$/.test(rawUserKey)
+      rawUserKey &&
+      rawUserKey.length >= 16 &&
+      rawUserKey.length <= 200 &&
+      /^[\x21-\x7E]+$/.test(rawUserKey)
         ? rawUserKey
         : env.GEMINI_API_KEY;
     if (!effectiveGeminiKey) {

@@ -384,9 +384,13 @@ export async function verifyScreenshotWithGemini(
     }
 
     const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
     };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+    const parts = data.candidates?.[0]?.content?.parts ?? [];
+    const rawText = parts
+      .filter((p) => p && typeof p.text === "string" && !p.thought)
+      .map((p) => p.text!)
+      .join("");
     const jsonMatch = rawText.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
       return {

@@ -283,6 +283,7 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
             {
               content: {
                 parts: [
+                  { thought: true, text: "Checking speech bubble and nameplate..." },
                   {
                     text: JSON.stringify({
                       isGameScreenshot: true,
@@ -341,7 +342,7 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
             ign: "RaskinRobbi",
             world: "Windia",
             imageDataUrl: TINY_PNG_URI,
-            geminiApiKey: "AIzaSyTestUserProvidedKey1234567890"
+            geminiApiKey: "AQ.Ab8RN6TestUserProvidedKey_1234567890"
           })
         }),
         envNoServerKey
