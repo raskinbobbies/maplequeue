@@ -64,6 +64,23 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
     const fakeStub = {
       fetch: vi.fn(async (url: string, init?: RequestInit) => {
         if (failDO) return new Response("boom", { status: 500 });
+        if (url.includes("/profile")) {
+          const uid = new URL(url).searchParams.get("userId") ?? "";
+          if (uid === "u1") {
+            return Response.json({
+              profile: {
+                userId: "u1",
+                ign: "BabyMilo",
+                world: "Windia",
+                job: "Hunter",
+                level: 94,
+                photoUrl: "https://classicrank.com/photos/10171.png",
+                updatedAt: 1
+              }
+            });
+          }
+          return Response.json({ profile: null });
+        }
         if (url.endsWith("/state")) return Response.json({ state: room });
         const body = JSON.parse(String(init?.body));
         sentCmds.push(body);
@@ -200,6 +217,7 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
         { custom_id: "mq:room77:leave", expectedType: "leave" },
         { custom_id: "mq:room77:fill:1", expectedType: "fill" },
         { custom_id: "mq:room77:claim:1", expectedType: "claim" },
+        { custom_id: "mq:room77:claim_leader", expectedType: "claim_leader" },
         { custom_id: "mq:room77:bump", expectedType: "bump" },
         { custom_id: "mq:room77:offer_to:u2", values: ["1"], expectedType: "fill" },
         { custom_id: "mq:room77:seat_to:u2", values: ["1"], expectedType: "seat_move" },
@@ -227,23 +245,60 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
         expect(sentCmds[0]?.type).toBe(tc.expectedType);
       }
 
-      // Stale Maple Chat message rejected
-      const staleMaple = (await (
+      // Unlinked user is gated on Join with a 1-click Link My IGN button, but can still Leave
+      sentCmds.length = 0;
+      const unlinkedJoin = (await (
         await worker.fetch(
           await signedRequest(kp, {
-            id: "i-stale-maple",
+            id: "i-unlinked-join",
             type: 3,
             token: "t",
             guild_id: "g1",
             channel_id: "c1",
-            message: { id: "old-msg" },
+            message: { id: "msg-77" },
+            member: { user: { id: "u-noign", username: "NoIgnUser" }, permissions: "0" },
+            data: { custom_id: "mq:room77:join" }
+          }),
+          env
+        )
+      ).json()) as { data: { content: string; components?: unknown[] } };
+      expect(unlinkedJoin.data.content).toContain("must link your **MapleStory Classic IGN**");
+      expect(JSON.stringify(unlinkedJoin.data.components)).toContain("mq:launcher:ign");
+      expect(sentCmds).toHaveLength(0);
+
+      const unlinkedLeave = await worker.fetch(
+        await signedRequest(kp, {
+          id: "i-unlinked-leave",
+          type: 3,
+          token: "t",
+          guild_id: "g1",
+          channel_id: "c1",
+          message: { id: "msg-77" },
+          member: { user: { id: "u-noign", username: "NoIgnUser" }, permissions: "0" },
+          data: { custom_id: "mq:room77:leave" }
+        }),
+        env
+      );
+      expect(unlinkedLeave.status).toBe(200);
+      expect(sentCmds[0]?.type).toBe("leave");
+
+      // Removed Maple Chat custom_id is cleanly rejected
+      const removedMaple = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-removed-maple",
+            type: 3,
+            token: "t",
+            guild_id: "g1",
+            channel_id: "c1",
+            message: { id: "msg-77" },
             member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
             data: { custom_id: "mq:room77:maple" }
           }),
           env
         )
       ).json()) as { data: { content: string } };
-      expect(staleMaple.data.content).toContain("no longer active");
+      expect(removedMaple.data.content).toContain("Invalid button payload");
 
       // Edit Ch returns immediate Modal (type 9), and Modal Submit routes edit_ch
       const modal = (await (
@@ -467,7 +522,7 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
           guild_id: "g1",
           channel_id: "c1",
           member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
-          data: { custom_id: "mq:room77:join" }
+          data: { custom_id: "mq:room77:leave" }
         }),
         env
       );
@@ -713,7 +768,86 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
         )
       ).toBe(true);
 
-      // Selecting preset from dropdown opens modal immediately
+      // Unlinked user picking a preset from Launcher gets gated to link IGN first
+      const unlinkedPick = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-pick-unlinked",
+            type: 3,
+            token: "t4a",
+            guild_id: "g1",
+            channel_id: "c-queue",
+            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+            data: { custom_id: "mq:launcher:pick", values: ["rotting2"] }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { content: string } };
+      expect(unlinkedPick.type).toBe(4);
+      expect(unlinkedPick.data.content).toContain("must link your **MapleStory Classic IGN**");
+
+      // Clicking Link Maple IGN works while unlinked and submitting links u2's ClassicRank profile
+      const ignBtn = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-ign-btn",
+            type: 3,
+            token: "t8",
+            guild_id: "g1",
+            channel_id: "c-queue",
+            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+            data: { custom_id: "mq:launcher:ign" }
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { custom_id: string } };
+      expect(ignBtn.type).toBe(9);
+      expect(ignBtn.data.custom_id).toBe("mq:launcher:ign_modal");
+
+      sentCmds.length = 0;
+      discordCalls.length = 0;
+      const ignSub = (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: "i-ign-sub",
+            type: 5,
+            token: "t9",
+            guild_id: "g1",
+            channel_id: "thread-99",
+            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
+            data: {
+              custom_id: "mq:launcher:ign_modal",
+              components: [
+                { type: 1, components: [{ type: 4, custom_id: "ign", value: "Asianeu" }] },
+                { type: 1, components: [{ type: 4, custom_id: "world", value: "Windia" }] }
+              ]
+            }
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { type: number; data: { flags: number } };
+      expect(ignSub.type).toBe(5);
+      await Promise.all(bgTasks.splice(0));
+      expect(savedProfiles.get("u2")).toMatchObject({
+        ign: "Asianeu",
+        photoUrl: "https://classicrank.com/photos/10171.png?v=1"
+      });
+      expect(sentCmds[0]).toMatchObject({
+        type: "refresh_user",
+        actor: {
+          id: "u2",
+          ign: "Asianeu",
+          maplePhotoUrl: "https://classicrank.com/photos/10171.png?v=1"
+        }
+      });
+      expect(
+        discordCalls.some(
+          (c) => c.url.includes("/webhooks/app1/t9/") && c.body?.includes("Linked **Asianeu**")
+        )
+      ).toBe(true);
+
+      // Now that u2 has a linked IGN, selecting preset from dropdown opens modal immediately
       const pickRes = (await (
         await worker.fetch(
           await signedRequest(kp, {
@@ -844,68 +978,6 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
             c.method === "PATCH" &&
             c.url.endsWith("/channels/thread-99") &&
             c.body?.includes('"archived":true')
-        )
-      ).toBe(true);
-
-      // Clicking Link Maple IGN returns modal immediately
-      const ignBtn = (await (
-        await worker.fetch(
-          await signedRequest(kp, {
-            id: "i-ign-btn",
-            type: 3,
-            token: "t8",
-            guild_id: "g1",
-            channel_id: "c-queue",
-            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
-            data: { custom_id: "mq:launcher:ign" }
-          }),
-          env
-        )
-      ).json()) as { type: number; data: { custom_id: string } };
-      expect(ignBtn.type).toBe(9);
-      expect(ignBtn.data.custom_id).toBe("mq:launcher:ign_modal");
-
-      // Submitting IGN modal looks up ClassicRank, saves profile, and refreshes active room
-      sentCmds.length = 0;
-      discordCalls.length = 0;
-      const ignSub = (await (
-        await worker.fetch(
-          await signedRequest(kp, {
-            id: "i-ign-sub",
-            type: 5,
-            token: "t9",
-            guild_id: "g1",
-            channel_id: "thread-99",
-            member: { user: { id: "u2", username: "Grinder" }, permissions: "0" },
-            data: {
-              custom_id: "mq:launcher:ign_modal",
-              components: [
-                { type: 1, components: [{ type: 4, custom_id: "ign", value: "Asianeu" }] },
-                { type: 1, components: [{ type: 4, custom_id: "world", value: "Windia" }] }
-              ]
-            }
-          }),
-          env,
-          ctx
-        )
-      ).json()) as { type: number; data: { flags: number } };
-      expect(ignSub.type).toBe(5);
-      await Promise.all(bgTasks.splice(0));
-      expect(savedProfiles.get("u2")).toMatchObject({
-        ign: "Asianeu",
-        photoUrl: "https://classicrank.com/photos/10171.png?v=1"
-      });
-      expect(sentCmds[0]).toMatchObject({
-        type: "refresh_user",
-        actor: {
-          id: "u2",
-          ign: "Asianeu",
-          maplePhotoUrl: "https://classicrank.com/photos/10171.png?v=1"
-        }
-      });
-      expect(
-        discordCalls.some(
-          (c) => c.url.includes("/webhooks/app1/t9/") && c.body?.includes("Linked **Asianeu**")
         )
       ).toBe(true);
     } finally {

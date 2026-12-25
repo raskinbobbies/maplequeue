@@ -4,13 +4,13 @@ import {
   buildBoardPayload,
   buildEditChannelModal,
   buildEditSpotsModal,
+  buildIgnRequiredPayload,
   buildLauncherOpenModal,
   buildLauncherPayload,
   buildManageAssignTargetPayload,
   buildManagePanelPayload,
   countComponents,
-  countTextChars,
-  formatMapleChat
+  countTextChars
 } from "../src/format.ts";
 import { addGuestPlayer, createRoom, joinQueue, leaveRoom, offerSpot, seatOrMoveUser } from "../src/state.ts";
 import { autocompletePresets, MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
@@ -81,7 +81,7 @@ describe("format and Discord limits", () => {
     expect(containerChildren.some((c) => c.type === 12)).toBe(true);
   });
 
-  it("formats MapleStory ASCII chat <= 88 chars and distinguishes Bot-Left from Bot-Right", () => {
+  it("shows linked IGNs instead of Discord mentions, removes Maple Chat, and shows Claim Leader cleanly", () => {
     const dv2 = resolvePreset("dv2")!;
     let room = createRoom({
       roomId: "r1",
@@ -93,18 +93,32 @@ describe("format and Discord limits", () => {
       ch: 14,
       world: "Windia",
       spots: dv2.spots,
-      creator: u("1", "Milo👑日本語"),
+      creator: { id: "1", name: "DiscordJin", ign: "RaskinRobbi", avatar: null },
       now: 1000
     });
-    room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
-    room = mustOk(seatOrMoveUser(room, "2", 2, "1", false, 1150));
+    room = mustOk(joinQueue(room, { id: "2", name: "DiscordAimie", ign: "AimieIGN", avatar: null }, 1100));
 
-    const line = formatMapleChat(room);
-    expect(line.length).toBeLessThanOrEqual(88);
-    expect(/^[\x20-\x7e]+$/.test(line)).toBe(true);
-    expect(line).toContain("Ch14 DV2 |");
-    expect(line).toContain("BotR:OPEN");
-    expect(line).toContain("BotL:Aimie");
+    const boardJson = JSON.stringify(buildBoardPayload(room).components);
+    expect(boardJson).toContain("Leader: **RaskinRobbi**");
+    expect(boardJson).toContain("**RaskinRobbi** 👑");
+    expect(boardJson).toContain("**AimieIGN**");
+    expect(boardJson).not.toContain("<@1>");
+    expect(boardJson).not.toContain("<@2>");
+    expect(boardJson).not.toContain("Maple Chat");
+    expect(boardJson).toContain("👑 Claim Leader");
+    expect(boardJson).toContain("mq:r1:claim_leader");
+
+    // Manage panel shows Claim Leader button ONLY to Admins/Mods who are not already the leader
+    const leaderManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actorId: "1" }).components);
+    expect(leaderManage).not.toContain("👑 Claim Leader");
+    const nonModManage = JSON.stringify(buildManagePanelPayload(room, { isMod: false, actorId: "2" }).components);
+    expect(nonModManage).not.toContain("👑 Claim Leader");
+    const adminManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actorId: "99" }).components);
+    expect(adminManage).toContain("👑 Claim Leader");
+
+    // IGN-required gate includes 1-click Link My IGN button
+    const gate = buildIgnRequiredPayload();
+    expect(JSON.stringify(gate.components)).toContain("mq:launcher:ign");
   });
 
   it("allows removing every member in a full 8-seated + 25-queued Manage panel", () => {

@@ -103,6 +103,17 @@ function formatUserMention(user: { id: string; name?: string; ign?: string | nul
   return `<@${user.id}>`;
 }
 
+function resolveLeaderName(state: RoomState, leaderId: string | null): string | null {
+  if (!leaderId) return null;
+  const spotUser = state.spots.find((s) => s.occupant?.id === leaderId)?.occupant;
+  if (spotUser) return spotUser.ign || spotUser.name;
+  const qUser = state.queue.find((q) => q.user.id === leaderId)?.user;
+  if (qUser) return qUser.ign || qUser.name;
+  const offerUser = state.spots.find((s) => s.pendingOffer?.user.id === leaderId)?.pendingOffer?.user;
+  if (offerUser) return offerUser.ign || offerUser.name;
+  return state.leaderName ?? null;
+}
+
 function reconcileLeaderOnDeparture(state: RoomState, departedUserId: string): string | null {
   if (state.leaderId !== departedUserId) return null;
   const remaining = state.spots
@@ -112,11 +123,13 @@ function reconcileLeaderOnDeparture(state: RoomState, departedUserId: string): s
     .sort((a, b) => a.seatedAt - b.seatedAt || a.index - b.index);
   if (remaining[0]) {
     state.leaderId = remaining[0].occupant.id;
+    state.leaderName = remaining[0].occupant.ign || remaining[0].occupant.name;
     return state.leaderId;
   }
   const nextQueued = state.queue.find((q) => !isGuestUserId(q.user.id));
   if (nextQueued) {
     state.leaderId = nextQueued.user.id;
+    state.leaderName = nextQueued.user.ign || nextQueued.user.name;
     return state.leaderId;
   }
   const offered = state.spots.find(
@@ -124,16 +137,19 @@ function reconcileLeaderOnDeparture(state: RoomState, departedUserId: string): s
   );
   if (offered?.pendingOffer) {
     state.leaderId = offered.pendingOffer.user.id;
+    state.leaderName = offered.pendingOffer.user.ign || offered.pendingOffer.user.name;
     return state.leaderId;
   }
   state.leaderId = null;
+  state.leaderName = null;
   return null;
 }
 
-function ensureLeaderWhenSeated(state: RoomState, userId: string): void {
-  if (isGuestUserId(userId)) return;
+function ensureLeaderWhenSeated(state: RoomState, user: UserRef): void {
+  if (isGuestUserId(user.id)) return;
   if (!state.leaderId || !state.spots.some((s) => s.occupant?.id === state.leaderId)) {
-    state.leaderId = userId;
+    state.leaderId = user.id;
+    state.leaderName = user.ign || user.name;
   }
 }
 
@@ -154,6 +170,7 @@ export function createRoom(input: CreateRoomInput): RoomState {
     ch: Math.max(1, Math.min(99, Math.trunc(input.ch))),
     world: input.world,
     leaderId: creator.id,
+    leaderName: creator.ign || creator.name,
     spots: spots.map((s, idx) => ({
       index: idx,
       label: sanitizeLabel(s.label, 24) || `Spot ${idx + 1}`,
@@ -229,8 +246,9 @@ export function joinQueue(state: RoomState, rawUser: UserRef, now: number): Stat
 
   const beforeVis = visibleQueueSignature(next);
   next.queue.push({ user, joinedAt: now });
-  if (!next.leaderId && !next.spots.some((s) => s.occupant !== null)) {
+  if (!next.leaderId && !next.spots.some((s) => s.occupant !== null) && !isGuestUserId(user.id)) {
     next.leaderId = user.id;
+    next.leaderName = user.ign || user.name;
   }
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
@@ -357,7 +375,7 @@ export function claimSpot(
   nextSpot.pendingOffer = null;
   nextSpot.occupant = seatedUser;
   nextSpot.seatedAt = now;
-  ensureLeaderWhenSeated(next, seatedUser.id);
+  ensureLeaderWhenSeated(next, seatedUser);
   bumpRevision(next, now, true);
   return {
     ok: true,
@@ -436,7 +454,7 @@ export function seatOrMoveUser(
     dest.pendingOffer = null;
     dest.occupant = offeredUser;
     dest.seatedAt = now;
-    ensureLeaderWhenSeated(next, offeredUser.id);
+    ensureLeaderWhenSeated(next, offeredUser);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -463,7 +481,7 @@ export function seatOrMoveUser(
     dest.pendingOffer = null;
     dest.occupant = entry.user;
     dest.seatedAt = now;
-    ensureLeaderWhenSeated(next, entry.user.id);
+    ensureLeaderWhenSeated(next, entry.user);
     bumpRevision(next, now, true);
     const isGuest = isGuestUserId(entry.user.id);
     return {
@@ -730,12 +748,42 @@ export function passLeader(
   }
   const next = cloneState(state);
   next.leaderId = targetUserId;
+  next.leaderName = resolveLeaderName(next, targetUserId);
   bumpRevision(next, now, true);
   return {
     ok: true,
     state: next,
     visualChanged: true,
-    reply: `Leadership passed to <@${targetUserId}>.`
+    reply: `Leadership passed to **${next.leaderName ?? targetUserId}**.`
+  };
+}
+
+export function claimLeader(
+  state: RoomState,
+  rawActor: UserRef,
+  isMod: boolean,
+  now: number
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue is already closed." };
+  }
+  if (!isMod) {
+    return { ok: false, error: "Only Discord Admins / Mods can claim Party Leader." };
+  }
+  const actor = normalizeUser(rawActor);
+  const displayName = actor.ign || actor.name;
+  if (state.leaderId === actor.id && state.leaderName === displayName) {
+    return { ok: false, error: "You are already the Party Leader." };
+  }
+  const next = cloneState(state);
+  next.leaderId = actor.id;
+  next.leaderName = displayName;
+  bumpRevision(next, now, true);
+  return {
+    ok: true,
+    state: next,
+    visualChanged: true,
+    reply: `You are now Party Leader (**${displayName}**).`
   };
 }
 
@@ -905,6 +953,14 @@ export function refreshUserInRoom(
         changed = true;
         if (i < MAX_VISUAL_QUEUE) visualChanged = true;
       }
+    }
+  }
+
+  if (next.leaderId === actor.id) {
+    const newLeaderName = actor.ign || actor.name;
+    if (next.leaderName !== newLeaderName) {
+      next.leaderName = newLeaderName;
+      changed = true;
     }
   }
 

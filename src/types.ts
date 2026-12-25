@@ -50,6 +50,7 @@ export interface RoomState {
   ch: number;
   world: World;
   leaderId: string | null;
+  leaderName?: string | null;
   spots: Spot[];
   queue: QueueEntry[];
   status: "opening" | "active" | "closed";

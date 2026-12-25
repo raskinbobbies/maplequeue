@@ -35,7 +35,7 @@ const u = (id: string, name: string, avatar: string | null = null): UserRef => (
 });
 
 describe("renderer and avatar fetcher", () => {
-  it("renders valid 640x360 PNGs for tall, wide, 8-spot, empty-party queue-leader, and non-ASCII labels", async () => {
+  it("renders valid 1280x860 PNGs for tall, wide, 8-spot, empty-party queue-leader, dynamic RS2 zone boxes, and non-ASCII labels", async () => {
     const rot2 = resolvePreset("rotting2")!;
     let tallRoom = createRoom({
       roomId: "r-tall",
@@ -63,7 +63,7 @@ describe("renderer and avatar fetcher", () => {
     const tallPng = await renderTacticalCardPng(tallRoom, avatars, {
       rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
     });
-    expect(readPngSize(tallPng)).toEqual({ width: 1280, height: 720 });
+    expect(readPngSize(tallPng)).toEqual({ width: 1280, height: 860 });
 
     // Tall minimap renders circular player avatar directly on the map with pixelated ClassicRank portrait
     const mapleRoom = createRoom({
@@ -114,7 +114,36 @@ describe("renderer and avatar fetcher", () => {
       now: 1000
     });
     const customPng = await renderTacticalCardPng(customRoom, new Map(), {});
-    expect(readPngSize(customPng)).toEqual({ width: 1280, height: 720 });
+    expect(readPngSize(customPng)).toEqual({ width: 1280, height: 860 });
+
+    // RS2 horizontal zone boxes dynamically track edited pin Y midpoints instead of hardcoded 25% bands
+    const shiftedRs2 = createRoom({
+      roomId: "r-rs2-shift",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: rot2.slug,
+      mapName: rot2.name,
+      shortName: rot2.shortName,
+      ch: 15,
+      world: "Windia",
+      spots: [
+        { label: "Top", x: 0.5, y: 0.1 },
+        { label: "Bot", x: 0.5, y: 0.7 }
+      ],
+      creator: u("100000000000000001", "BabyMilo"),
+      now: 1000
+    });
+    const shiftedSvg = buildTacticalCardSvg(shiftedRs2, new Map(), {
+      rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
+    });
+    // Midpoint between y=0.1 and y=0.7 is 0.4, so top box is 40% height and bottom box is 60% height (not equal 50/50)
+    const bandHeights = Array.from(
+      shiftedSvg.matchAll(/fill-opacity="0\.14"[^>]*|height="([0-9.]+)" rx="4" fill="[^"]+" fill-opacity="0\.14"/g)
+    )
+      .map((m) => (m[1] ? Number(m[1]) : null))
+      .filter((n): n is number => n !== null);
+    expect(bandHeights).toHaveLength(2);
+    expect(bandHeights[1]!).toBeGreaterThan(bandHeights[0]! * 1.35);
 
     // Unsafe data URIs (e.g. SVG) are never interpolated into SVG output
     const badAvatars = new Map<string, string>([

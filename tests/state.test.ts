@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   addGuestPlayer,
   canManageRoom,
+  claimLeader,
   claimSpot,
   closeRoom,
   createRoom,
@@ -298,5 +299,23 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     expect(passLeader(room, "guest_asianeu", "1", false, 1500).ok).toBe(false);
     room = mustOk(leaveRoom(room, "1", 1600));
     expect(room.leaderId).toBeNull();
+  });
+
+  it("allows Discord Admins/Mods to claim Party Leader and blocks non-admins", () => {
+    let room = makeRoom(1000);
+    const nonMod = claimLeader(room, { id: "2", name: "Player2", ign: "Zemii", avatar: null }, false, 1100);
+    expect(nonMod.ok).toBe(false);
+
+    const claimed = claimLeader(room, { id: "99", name: "AdminNick", ign: "AdminIGN", avatar: null }, true, 1200);
+    expect(claimed.ok).toBe(true);
+    if (claimed.ok) {
+      expect(claimed.state.leaderId).toBe("99");
+      expect(claimed.state.leaderName).toBe("AdminIGN");
+      expect(claimed.visualChanged).toBe(true);
+      // Claiming again as the same leader is a clean no-op error
+      expect(
+        claimLeader(claimed.state, { id: "99", name: "AdminNick", ign: "AdminIGN", avatar: null }, true, 1300).ok
+      ).toBe(false);
+    }
   });
 });

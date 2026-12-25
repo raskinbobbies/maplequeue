@@ -6,8 +6,8 @@ import { resolvePreset } from "./presets.ts";
 import { MAP_PNG_ASSETS, type MapPngAsset } from "./map-assets.ts";
 
 const CANVAS_W = 640;
-const CANVAS_H = 360;
-const OUTPUT_W = 1280; // 2x HiDPI Retina crispness (~350 KB, ~105ms in WASM)
+const CANVAS_H = 430;
+const OUTPUT_W = 1280; // 2x HiDPI Retina crispness (1280x860 PNG)
 const SAFE_DATA_URI_RE = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/;
 
 const SPOT_COLORS = [
@@ -252,39 +252,47 @@ function drawWaitlistRail(
   const defs: string[] = [];
   const parts: string[] = [];
   parts.push(
-    `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="#171a23" stroke="#313746" stroke-width="1.2"/>`
+    `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="9" fill="#171a23" stroke="#313746" stroke-width="1.2"/>`
   );
 
   // "Q" pill on left
   const cy = y + h / 2;
   parts.push(
-    `<rect x="${x + 10}" y="${cy - 13}" width="26" height="26" rx="6" fill="#2c3140" stroke="#454d63" stroke-width="1"/>`,
-    drawVectorText("Q", x + 23, cy, 0.85, "#e0622d", 2)
+    `<rect x="${x + 10}" y="${cy - 15}" width="30" height="30" rx="7" fill="#2c3140" stroke="#454d63" stroke-width="1"/>`,
+    drawVectorText("Q", x + 25, cy, 0.95, "#e0622d", 2.1)
   );
 
   const visible = state.queue.slice(0, MAX_VISUAL_QUEUE);
   const hasOverflow = state.queue.length > visible.length;
 
   if (visible.length === 0) {
-    // Empty waitlist indicator dots
+    // Larger empty waitlist indicator slots + subtle label
     for (let i = 0; i < 3; i++) {
       parts.push(
-        `<circle cx="${x + 56 + i * 24}" cy="${cy}" r="7" fill="none" stroke="#3e4557" stroke-width="1.5" stroke-dasharray="3 2"/>`
+        `<circle cx="${x + 64 + i * 34}" cy="${cy}" r="12" fill="none" stroke="#3e4557" stroke-width="1.6" stroke-dasharray="3 2.5"/>`
       );
     }
+    const labelX = x + 168;
+    if (x + w - 62 - labelX > 70) {
+      parts.push(drawVectorText("EMPTY QUEUE", labelX, cy, 0.72, "#5c657c", 1.8, "left"));
+    }
   } else {
-    const rightReserve = hasOverflow ? 92 : 58;
-    const availW = Math.max(80, w - 58 - rightReserve);
-    const step = Math.min(44, availW / Math.max(1, visible.length));
-    const avR = step < 36 ? 13 : 15;
+    const rightReserve = hasOverflow ? 102 : 64;
+    const startX = x + 64;
+    const availW = Math.max(100, w - 64 - rightReserve);
+    const step = Math.min(68, availW / Math.max(1, visible.length));
+    const avR = step < 44 ? 17 : step < 54 ? 19 : 21;
+    const avCy = y + Math.max(avR + 7, Math.round(h * 0.4));
+    const nameY = y + h - 11;
+
     visible.forEach((entry, idx) => {
-      const ax = x + 56 + idx * step;
+      const ax = startX + idx * step;
       const ring = idx === 0 ? "#e0622d" : "#6c768f";
       const isQueueLeader = entry.user.id === state.leaderId;
       const av = drawCircularAvatar(
         `qav-${idx}`,
         ax,
-        cy,
+        avCy,
         avR,
         entry.user,
         avatars.get(entry.user.id),
@@ -293,19 +301,30 @@ function drawWaitlistRail(
       );
       if (av.defs) defs.push(av.defs);
       parts.push(av.body);
-      // Small rank badge (#1, #2...)
+
+      // Rank badge (#1, #2...)
+      const badgeR = 8;
+      const bx = ax + avR - 3;
+      const by = avCy + avR - 4;
       parts.push(
-        `<circle cx="${(ax + avR - 3).toFixed(1)}" cy="${(cy + avR - 4).toFixed(1)}" r="7" fill="${idx === 0 ? "#e0622d" : "#252a36"}" stroke="#171a23" stroke-width="1.4"/>`,
-        drawVectorText(String(idx + 1), ax + avR - 3, cy + avR - 4, 0.54, "#ffffff", 2)
+        `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${badgeR}" fill="${idx === 0 ? "#e0622d" : "#252a36"}" stroke="#171a23" stroke-width="1.5"/>`,
+        drawVectorText(String(idx + 1), bx, by, 0.58, "#ffffff", 2)
+      );
+
+      // Compact IGN under each queued avatar
+      const ignLabel = toGlyphText(entry.user.ign || entry.user.name, 9, `Q${idx + 1}`);
+      const ignScale = fitTextScale(ignLabel, Math.max(32, step - 4), 0.58, 0.42);
+      parts.push(
+        drawVectorText(ignLabel, ax, nameY, ignScale, idx === 0 ? "#ffd156" : "#b8bfcc", 1.8)
       );
     });
     if (hasOverflow) {
       // Count-free "5+" pill stays 100% accurate from #6 through #25 without redundant PNG re-renders
-      const badgeW = 30;
-      const ox = x + w - 52 - badgeW;
+      const badgeW = 34;
+      const ox = x + w - 58 - badgeW;
       parts.push(
-        `<rect x="${ox.toFixed(1)}" y="${(cy - 11).toFixed(1)}" width="${badgeW}" height="22" rx="11" fill="#2c3140" stroke="#4d566d" stroke-width="1"/>`,
-        drawVectorText("5+", ox + badgeW / 2, cy, 0.62, "#dbdee1", 1.9)
+        `<rect x="${ox.toFixed(1)}" y="${(cy - 13).toFixed(1)}" width="${badgeW}" height="26" rx="13" fill="#2c3140" stroke="#4d566d" stroke-width="1"/>`,
+        drawVectorText("5+", ox + badgeW / 2, cy, 0.68, "#dbdee1", 1.9)
       );
     }
   }
@@ -314,12 +333,12 @@ function drawWaitlistRail(
   const activeCount = state.spots.filter((s) => s.occupant !== null).length;
   const openCount = state.spots.length - activeCount;
   const pillColor = state.status === "closed" ? "#585b63" : openCount > 0 ? "#17825e" : "#3a4154";
-  const rx = x + w - 46;
+  const rx = x + w - 52;
   parts.push(
-    `<rect x="${rx}" y="${cy - 11}" width="36" height="22" rx="6" fill="${pillColor}"/>`,
-    drawVectorText(String(activeCount), rx + 11, cy, 0.72, "#ffffff", 2),
-    `<line x1="${rx + 18}" y1="${cy + 6}" x2="${rx + 21}" y2="${cy - 6}" stroke="#ffffff" stroke-opacity="0.7" stroke-width="1.5"/>`,
-    drawVectorText(String(state.spots.length), rx + 27, cy, 0.72, "#ffffff", 2)
+    `<rect x="${rx}" y="${cy - 13}" width="42" height="26" rx="7" fill="${pillColor}"/>`,
+    drawVectorText(String(activeCount), rx + 13, cy, 0.8, "#ffffff", 2),
+    `<line x1="${rx + 21}" y1="${cy + 7}" x2="${rx + 24}" y2="${cy - 7}" stroke="#ffffff" stroke-opacity="0.7" stroke-width="1.6"/>`,
+    drawVectorText(String(state.spots.length), rx + 31, cy, 0.8, "#ffffff", 2)
   );
 
   return { defs: defs.join(""), body: parts.join("") };
@@ -351,10 +370,10 @@ export function buildTacticalCardSvg(
     const paneX = 12;
     const paneY = 12;
     const paneH = CANVAS_H - 24;
-    const pad = 12;
+    const pad = 10;
     const maxH = paneH - pad * 2;
     const naturalW = Math.round(maxH * Math.max(0.41, aspect));
-    const paneW = Math.max(176, Math.min(256, naturalW + pad * 2 + 12));
+    const paneW = Math.max(182, Math.min(256, naturalW + pad * 2 + 10));
     layers.push(
       `<rect x="${paneX}" y="${paneY}" width="${paneW}" height="${paneH}" rx="9" fill="url(#cavernBg)" stroke="#444c61" stroke-width="1.2"/>`
     );
@@ -381,23 +400,28 @@ export function buildTacticalCardSvg(
       layers.push(drawSchematicPlatforms(state, mapX, mapY, mapW, mapH));
     }
 
-    // Draw colored horizontal zone bands only on full-height evenly spaced shafts (e.g. Rotting Shaft II)
+    // Draw colored horizontal zone bands on narrow vertical shafts (e.g. Rotting Shaft II)
+    // Bands dynamically track the midpoints between adjacent pin Y positions so editing pins moves the boxes!
     const isVerticallyStacked =
       state.spots.length >= 2 &&
-      state.spots.every((s) => Math.abs(s.x - 0.5) < 0.15) &&
-      state.spots[0]!.y <= 0.25 &&
-      state.spots[state.spots.length - 1]!.y >= 0.78;
+      state.spots.every((s) => Math.abs(s.x - 0.5) < 0.25);
     if (aspect < 0.6 && isVerticallyStacked) {
-      const bandH = mapH / state.spots.length;
-      state.spots.forEach((spot, i) => {
+      const sortedByY = state.spots
+        .map((spot, origIdx) => ({ spot, origIdx }))
+        .sort((a, b) => a.spot.y - b.spot.y || a.origIdx - b.origIdx);
+      sortedByY.forEach(({ spot, origIdx }, k) => {
         const col = spot.occupant
-          ? SPOT_COLORS[i % SPOT_COLORS.length]!
+          ? SPOT_COLORS[origIdx % SPOT_COLORS.length]!
           : spot.pendingOffer
             ? "#f0b232"
             : "#23a55a";
-        const by = mapY + i * bandH + 2;
+        const topNorm = k === 0 ? 0 : (sortedByY[k - 1]!.spot.y + spot.y) / 2;
+        const botNorm =
+          k === sortedByY.length - 1 ? 1 : (spot.y + sortedByY[k + 1]!.spot.y) / 2;
+        const by = mapY + topNorm * mapH + 2;
+        const bh = Math.max(14, (botNorm - topNorm) * mapH - 4);
         layers.push(
-          `<rect x="${mapX + 2}" y="${by.toFixed(1)}" width="${mapW - 4}" height="${Math.max(12, bandH - 4).toFixed(1)}" rx="4" fill="${col}" fill-opacity="0.14" stroke="${col}" stroke-opacity="0.7" stroke-width="1.2"/>`
+          `<rect x="${mapX + 2}" y="${by.toFixed(1)}" width="${mapW - 4}" height="${bh.toFixed(1)}" rx="4" fill="${col}" fill-opacity="0.14" stroke="${col}" stroke-opacity="0.7" stroke-width="1.2"/>`
         );
       });
     }
@@ -411,7 +435,7 @@ export function buildTacticalCardSvg(
       const isPending = !spot.occupant && Boolean(spot.pendingOffer);
       const isLead = spot.occupant !== null && spot.occupant.id === state.leaderId;
       if (shownUser) {
-        const avR = state.spots.length > 5 ? 14 : 19;
+        const avR = state.spots.length > 5 ? 16 : 21;
         const ringColor = isPending ? "#f0b232" : col;
         const av = drawCircularAvatar(
           `tav-${i}`,
@@ -434,27 +458,27 @@ export function buildTacticalCardSvg(
         const bx = px + avR - 3;
         const by = py + avR - 3;
         layers.push(
-          `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="8" fill="${ringColor}" stroke="#141822" stroke-width="1.6"/>`,
-          drawVectorText(String(i + 1), bx, by, 0.58, "#ffffff", 2)
+          `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="8.5" fill="${ringColor}" stroke="#141822" stroke-width="1.6"/>`,
+          drawVectorText(String(i + 1), bx, by, 0.62, "#ffffff", 2)
         );
       } else {
         layers.push(
-          `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="12" fill="#17825e" stroke="#87ecc1" stroke-width="1.8" stroke-dasharray="3 2"/>`,
-          drawVectorText(String(i + 1), px, py, 0.76, "#baffd8", 2)
+          `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="14" fill="#17825e" stroke="#87ecc1" stroke-width="1.8" stroke-dasharray="3 2"/>`,
+          drawVectorText(String(i + 1), px, py, 0.84, "#baffd8", 2)
         );
       }
     });
 
-    // Right column: big Avatar + IGN roster cards (1 col for <=4 spots, 2 cols for 5-8 spots) + waitlist rail
+    // Right column: big Avatar + IGN roster cards (1 col for <=4 spots, 2 cols for 5-8 spots) + larger waitlist rail
     const rightX = paneX + paneW + 12;
     const rightW = CANVAS_W - rightX - 12;
-    const railH = 46;
-    const gridH = CANVAS_H - 24 - railH - 8;
+    const railH = 74;
+    const gridH = CANVAS_H - 24 - railH - 10;
     const cols = state.spots.length > 4 ? 2 : 1;
     const rows = Math.ceil(state.spots.length / cols);
     const gap = 7;
     const cellW = (rightW - gap * (cols - 1)) / cols;
-    const cellH = Math.min(82, Math.floor((gridH - gap * (rows - 1)) / Math.max(1, rows)));
+    const cellH = Math.min(94, Math.floor((gridH - gap * (rows - 1)) / Math.max(1, rows)));
     const gridStartY = 12 + Math.max(0, (gridH - (rows * cellH + (rows - 1) * gap)) / 2);
 
     state.spots.forEach((spot, i) => {
@@ -479,13 +503,13 @@ export function buildTacticalCardSvg(
       );
 
       const midY = cy + cellH / 2;
-      // Large circular avatar with spot number badge tucked at bottom-right
+      // Large circular avatar (~18-20% bigger) with spot number badge tucked at bottom-right
       const avR =
         cols === 1
-          ? Math.min(25, Math.floor(cellH * 0.39))
-          : Math.min(22, Math.floor(cellH * 0.32));
+          ? Math.min(29, Math.floor(cellH * 0.4))
+          : Math.min(25, Math.floor(cellH * 0.34));
       const avX = cx + 14 + avR;
-      const avY = isLead ? midY + 3 : midY;
+      const avY = isLead ? midY + 4 : midY;
       const av = drawCircularAvatar(
         `sav-${i}`,
         avX,
@@ -500,16 +524,16 @@ export function buildTacticalCardSvg(
       if (av.defs) defs.push(av.defs);
       layers.push(av.body);
 
-      const badgeR = cols === 1 ? 9.5 : 8.5;
+      const badgeR = cols === 1 ? 10 : 9;
       const bx = avX + avR - 3;
       const by = avY + avR - 4;
       layers.push(
         `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${badgeR}" fill="${accent}" stroke="#171a24" stroke-width="1.8"/>`,
-        drawVectorText(String(i + 1), bx, by, cols === 1 ? 0.66 : 0.6, "#ffffff", 2)
+        drawVectorText(String(i + 1), bx, by, cols === 1 ? 0.7 : 0.64, "#ffffff", 2)
       );
 
       // Large, bold auto-fitted Spot label + Hero IGN filling the right side cleanly
-      const textX = avX + avR + (cols === 1 ? 16 : 11);
+      const textX = avX + avR + (cols === 1 ? 16 : 10);
       const availTextW = Math.max(52, cx + cellW - textX - 10);
       const maxChars = cols === 2 ? 12 : 16;
       const spotText = toGlyphText(spot.label, maxChars, `SPOT ${i + 1}`);
@@ -519,10 +543,10 @@ export function buildTacticalCardSvg(
           ? toGlyphText(`CLAIM ${shownUser.ign || shownUser.name}`, maxChars, "CLAIMING")
           : "OPEN SPOT";
 
-      const spotScale = fitTextScale(spotText, availTextW, cols === 1 ? 0.94 : 0.78, 0.52);
-      const whoScale = fitTextScale(whoText, availTextW, cols === 1 ? 1.55 : 1.15, 0.58);
-      const labelY = midY - (cols === 1 ? 14 : 11);
-      const whoY = midY + (cols === 1 ? 9 : 8);
+      const spotScale = fitTextScale(spotText, availTextW, cols === 1 ? 0.98 : 0.8, 0.52);
+      const whoScale = fitTextScale(whoText, availTextW, cols === 1 ? 1.62 : 1.18, 0.58);
+      const labelY = midY - (cols === 1 ? 15 : 12);
+      const whoY = midY + (cols === 1 ? 10 : 9);
 
       layers.push(
         drawVectorText(spotText, textX, labelY, spotScale, "#b8bfcc", 1.85, "left"),
@@ -542,11 +566,11 @@ export function buildTacticalCardSvg(
     if (rail.defs) defs.push(rail.defs);
     layers.push(rail.body);
   } else {
-    // Wide / Normal Map Card: Full-width minimap stage on top + Waitlist Avatar Rail on bottom
+    // Wide / Normal Map Card: Full-width minimap stage on top + Larger Waitlist Avatar Rail on bottom
     const stageX = 12;
     const stageY = 12;
     const stageW = CANVAS_W - 24;
-    const railH = 54;
+    const railH = 74;
     const stageH = CANVAS_H - 24 - railH - 10;
 
     layers.push(
@@ -581,7 +605,7 @@ export function buildTacticalCardSvg(
       const col = SPOT_COLORS[i % SPOT_COLORS.length]!;
       const px = mapX + spot.x * mapW;
       const py = mapY + spot.y * mapH;
-      const avCy = Math.max(stageY + 26, py - 24);
+      const avCy = Math.max(stageY + 28, py - 26);
       const shownUser = spot.occupant ?? spot.pendingOffer?.user ?? null;
       const isPending = !spot.occupant && Boolean(spot.pendingOffer);
       const ringColor = isPending ? "#f0b232" : col;
@@ -591,7 +615,7 @@ export function buildTacticalCardSvg(
         `wav-${i}`,
         px,
         avCy,
-        17,
+        20,
         shownUser,
         shownUser ? avatars.get(shownUser.id) : undefined,
         ringColor,
@@ -602,15 +626,15 @@ export function buildTacticalCardSvg(
       layers.push(av.body);
       if (isPending) {
         layers.push(
-          `<circle cx="${px.toFixed(1)}" cy="${avCy.toFixed(1)}" r="19" fill="none" stroke="#ffd156" stroke-width="1.8" stroke-dasharray="4 3"/>`
+          `<circle cx="${px.toFixed(1)}" cy="${avCy.toFixed(1)}" r="22" fill="none" stroke="#ffd156" stroke-width="1.8" stroke-dasharray="4 3"/>`
         );
       }
 
       // Numbered spot pin at foot of avatar
-      const badgeY = avCy + 19;
+      const badgeY = avCy + 21;
       layers.push(
-        `<circle cx="${px.toFixed(1)}" cy="${badgeY.toFixed(1)}" r="9.5" fill="${shownUser ? ringColor : "#17825e"}" stroke="#141822" stroke-width="1.8"/>`,
-        drawVectorText(String(i + 1), px, badgeY, 0.64, "#ffffff", 2)
+        `<circle cx="${px.toFixed(1)}" cy="${badgeY.toFixed(1)}" r="10" fill="${shownUser ? ringColor : "#17825e"}" stroke="#141822" stroke-width="1.8"/>`,
+        drawVectorText(String(i + 1), px, badgeY, 0.68, "#ffffff", 2)
       );
     });
 

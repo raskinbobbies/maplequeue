@@ -26,12 +26,12 @@ import {
   buildAddGuestModal,
   buildEditChannelModal,
   buildEditSpotsModal,
+  buildIgnRequiredPayload,
   buildLauncherOpenModal,
   buildLauncherPayload,
   buildLinkIgnModal,
   buildManageAssignTargetPayload,
-  buildManagePanelPayload,
-  formatMapleChat
+  buildManagePanelPayload
 } from "./format.ts";
 import { canManageRoom } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
@@ -56,6 +56,13 @@ function ephemeralReply(content: string): Response {
       flags: DISCORD_EPHEMERAL,
       allowed_mentions: { parse: [] }
     }
+  });
+}
+
+function ignRequiredReply(): Response {
+  return Response.json({
+    type: 4,
+    data: buildIgnRequiredPayload()
   });
 }
 
@@ -245,13 +252,13 @@ async function repostStickyLauncher(
   return posted.id;
 }
 
-async function enrichActorWithProfile(
+async function requireLinkedActor(
   actor: UserRef,
   env: Env,
   guildId: string
-): Promise<UserRef> {
+): Promise<UserRef | null> {
   const profile = await fetchUserProfile(env, guildId, actor.id);
-  if (!profile) return actor;
+  if (!profile || !profile.ign) return null;
   return {
     ...actor,
     ign: profile.ign,
@@ -278,7 +285,7 @@ async function handleIgnUpdate(
       interactionId: `${interactionId}:refresh`,
       actor: baseActor
     }).catch(() => {});
-    return "Unlinked your MapleStory IGN. Boards will now show your Discord avatar.";
+    return "Unlinked your MapleStory IGN. Link an IGN again anytime before joining queues or managing parties.";
   }
 
   const lookup = await lookupClassicRankCharacter(trimmed, world);
@@ -374,10 +381,12 @@ async function handleSlashCommand(
   const isMod = hasModPermission(interaction.member?.permissions);
 
   if (sub.name === "close") {
+    const linked = await requireLinkedActor(actor, env, interaction.guild_id);
+    if (!linked) return ignRequiredReply();
     const res = await sendRoomCommand(stub, {
       type: "close",
       interactionId: interaction.id,
-      actorId: actor.id,
+      actorId: linked.id,
       isMod
     });
     return ephemeralReply(res.reply);
@@ -476,6 +485,8 @@ async function handleSlashCommand(
   }
 
   if (sub.name === "open") {
+    const linkedCreator = await requireLinkedActor(actor, env, interaction.guild_id);
+    if (!linkedCreator) return ignRequiredReply();
     const channelType = interaction.channel?.type;
     if (!hasBotPostPermission(interaction.app_permissions, channelType)) {
       const sendPerm = isThreadChannel(channelType) ? "Send Messages in Threads" : "Send Messages";
@@ -538,11 +549,12 @@ async function handleSlashCommand(
         (async () => {
           let replyText = "Something went wrong while opening the map board. Please try again.";
           try {
-            const [creator, effectiveSpots] = await Promise.all([
-              enrichActorWithProfile(actor, env, guildId),
-              resolveEffectiveSpots()
-            ]);
-            const res = await sendRoomCommand(stub, { ...openBase, spots: effectiveSpots, creator });
+            const effectiveSpots = await resolveEffectiveSpots();
+            const res = await sendRoomCommand(stub, {
+              ...openBase,
+              spots: effectiveSpots,
+              creator: linkedCreator
+            });
             replyText = res.reply;
           } catch (err) {
             console.error("Deferred /map open failed:", err);
@@ -557,11 +569,12 @@ async function handleSlashCommand(
       return deferredEphemeralReply();
     }
 
-    const [creator, effectiveSpots] = await Promise.all([
-      enrichActorWithProfile(actor, env, guildId),
-      resolveEffectiveSpots()
-    ]);
-    const res = await sendRoomCommand(stub, { ...openBase, spots: effectiveSpots, creator });
+    const effectiveSpots = await resolveEffectiveSpots();
+    const res = await sendRoomCommand(stub, {
+      ...openBase,
+      spots: effectiveSpots,
+      creator: linkedCreator
+    });
     return ephemeralReply(res.reply);
   }
 
@@ -582,6 +595,32 @@ async function handleComponent(
   const parsed = parseCustomId(interaction.data?.custom_id);
   if (!parsed) return ephemeralReply("Invalid button payload.");
 
+  // Always allow linking IGN and leaving a queue/spot even before linking an IGN
+  if (parsed.roomId === "launcher" && parsed.action === "ign") {
+    return Response.json(buildLinkIgnModal());
+  }
+
+  const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
+  const isMod = hasModPermission(interaction.member?.permissions);
+  const sourceMessageId = interaction.message?.id;
+
+  if (parsed.roomId !== "launcher" && parsed.action === "leave") {
+    const res = await sendRoomCommand(stub, {
+      type: "leave",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      sourceMessageId,
+      actorId: actor.id
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  // Require a linked ClassicRank IGN for all other actions (opening maps, joining, managing, claiming)
+  const linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
+  if (!linkedActor) {
+    return ignRequiredReply();
+  }
+
   if (parsed.roomId === "launcher") {
     if (parsed.action === "pick") {
       const slug = interaction.data?.values?.[0] ?? "";
@@ -592,32 +631,11 @@ async function handleComponent(
     if (parsed.action === "custom") {
       return Response.json(buildLauncherOpenModal(null));
     }
-    if (parsed.action === "ign") {
-      return Response.json(buildLinkIgnModal());
-    }
     return ephemeralReply("Unknown action.");
   }
 
   if (parsed.action === "pick" || parsed.action === "custom" || parsed.action === "ign") {
     return ephemeralReply("Invalid button payload.");
-  }
-
-  const stub = getRoomStub(env, interaction.guild_id, interaction.channel_id);
-  const isMod = hasModPermission(interaction.member?.permissions);
-  const sourceMessageId = interaction.message?.id;
-
-  if (parsed.action === "maple") {
-    const state = await fetchRoomState(stub);
-    if (
-      !state ||
-      state.status !== "active" ||
-      state.roomId !== parsed.roomId ||
-      (sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
-    ) {
-      return ephemeralReply("That map board is no longer active.");
-    }
-    const line = formatMapleChat(state);
-    return ephemeralReply(`MapleStory Chat (${line.length}/88 chars):\n\`\`\`\n${line}\n\`\`\``);
   }
 
   if (parsed.action === "manage" || parsed.action === "manage_back") {
@@ -630,13 +648,24 @@ async function handleComponent(
     ) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, actor.id, isMod)) {
+    if (!canManageRoom(state, linkedActor.id, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can open Manage.");
     }
     return Response.json({
       type: parsed.action === "manage_back" ? 7 : 4,
-      data: buildManagePanelPayload(state)
+      data: buildManagePanelPayload(state, { isMod, actorId: linkedActor.id })
     });
+  }
+
+  if (parsed.action === "claim_leader") {
+    const res = await sendRoomCommand(stub, {
+      type: "claim_leader",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      actor: linkedActor,
+      isMod
+    });
+    return ephemeralReply(res.reply);
   }
 
   if (parsed.action === "assign_user") {
@@ -781,38 +810,25 @@ async function handleComponent(
   }
 
   if (parsed.action === "join") {
-    const enriched = await enrichActorWithProfile(actor, env, interaction.guild_id);
     const res = await sendRoomCommand(stub, {
       type: "join",
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
-      actor: enriched
-    });
-    return ephemeralReply(res.reply);
-  }
-
-  if (parsed.action === "leave") {
-    const res = await sendRoomCommand(stub, {
-      type: "leave",
-      interactionId: interaction.id,
-      roomId: parsed.roomId,
-      sourceMessageId,
-      actorId: actor.id
+      actor: linkedActor
     });
     return ephemeralReply(res.reply);
   }
 
   if (parsed.action === "fill" || parsed.action === "claim") {
     const spotIndex = Number(parsed.arg);
-    const enriched = await enrichActorWithProfile(actor, env, interaction.guild_id);
     const res = await sendRoomCommand(stub, {
       type: parsed.action,
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
       spotIndex,
-      actor: enriched,
+      actor: linkedActor,
       isMod
     });
     return ephemeralReply(res.reply);
@@ -931,6 +947,12 @@ async function handleModalSubmit(
     );
   }
 
+  // All non-IGN modals require a linked IGN
+  const linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
+  if (!linkedActor) {
+    return ignRequiredReply();
+  }
+
   if (parsed.roomId === "launcher" && parsed.action === "open_modal") {
     if (isThreadChannel(interaction.channel?.type)) {
       return ephemeralReply("Use the Party Launcher from the main queue channel, not inside a thread.");
@@ -992,10 +1014,8 @@ async function handleModalSubmit(
       }
 
       const threadStub = getRoomStub(env, guildId, threadId);
-      const [creator, savedTemplate] = await Promise.all([
-        enrichActorWithProfile(actor, env, guildId),
-        customSpots.length === 0 && preset ? fetchMapTemplate(env, guildId, preset.slug) : Promise.resolve(null)
-      ]);
+      const savedTemplate =
+        customSpots.length === 0 && preset ? await fetchMapTemplate(env, guildId, preset.slug) : null;
       const effectiveSpots = savedTemplate ?? spots;
       const openCmd: RoomCommand = {
         type: "open",
@@ -1009,7 +1029,7 @@ async function handleModalSubmit(
         ch,
         world,
         spots: effectiveSpots,
-        creator,
+        creator: linkedActor,
         canAttachFiles
       };
 

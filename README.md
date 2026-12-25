@@ -2,19 +2,18 @@
 
 Discord bot for **MapleStory Classic World** (Windia / Zenith) grinding map queues and platform rosters.
 
-Runs serverless on **Cloudflare Workers + SQLite Durable Objects** using Discord **HTTP Interactions** and **Components V2** — no Gateway server, no external web app, and no IGN setup required.
+Runs serverless on **Cloudflare Workers + SQLite Durable Objects** using Discord **HTTP Interactions** and **Components V2** — no Gateway server and no external app.
 
 ## Features (v1)
 
 - `/map open <map> <ch> [world] [platforms]` — Opens a live queue board in the current channel or thread (autocomplete for Classic World presets: `Perilous Descent III`, `Rotting Shaft II`, `Sleepy Dungeon III`, `Sleepy Dungeon IV`, `Dangerous Valley II`, or custom spots).
 - `/map panel` — Posts a permanent sticky **Party Launcher** card in a dedicated queue channel; picking a map spawns a public thread with its own live queue board so multiple parties can run concurrently.
-- `/map ign [name] [world]` (or click **Link Maple IGN** / **Set IGN**) — Links your exact MapleStory Classic World IGN via [ClassicRank](https://classicrank.com) so your in-game character portrait renders directly on the minimap, spot cards, and waitlist rail (automatically falls back to your Discord avatar if unlinked).
+- `/map ign [name] [world]` (or click **Link Maple IGN** / **My IGN**) — Required before opening maps, joining queues, or managing parties. Links your exact MapleStory Classic World IGN via [ClassicRank](https://classicrank.com) so your in-game character name and portrait render across the minimap, spot cards, waitlist rail, and board roster.
 - `/map close` — Ends the active map queue in the channel.
-- **Leader-Only Roster + 3-Min Soft Claim** — Players join the FIFO waitlist; the Party Leader offers spots (3-min auto-expiring `✓ Claim Spot` ping), force-seats, moves/swaps spots, removes no-shows, edits channel, or opens the **1-Click Visual Drag-and-Drop Pin Editor** (`Manage` → `Edit Spots`) with optional per-server saved defaults.
-- **Maple Chat** — Ephemeral `<= 88`-character ASCII summary ready to paste in-game.
-- **Manage (Leader / Mod)** — Remove no-shows, pass leadership, edit channel (Discord Modal), or end the map.
+- **Leader-Only Roster + 3-Min Soft Claim** — Players join the FIFO waitlist; the Party Leader offers spots (3-min auto-expiring `✓ Claim Spot` ping), force-seats, moves/swaps spots, adds in-game non-Discord players (`+ Add Player (IGN)`), removes no-shows, edits channel, or opens the **1-Click Visual Drag-and-Drop Pin Editor** (`Manage` → `Edit Spots`) with optional per-server saved defaults.
+- **Admin Claim Leader (`👑 Claim Leader`)** — Discord Admins/Mods can claim Party Leader directly from the board or the `Manage` panel.
 - **24h sliding expiry** — Durable Object alarm closes stale boards automatically.
-- **Live Minimap PNG + Visual Waitlist Rail** — Renders a `640×360` Tactical Card PNG via `@resvg/resvg-wasm` with circular Discord avatars, Leader crown, auto-selected 2-column layout for tall shafts (`Rotting Shaft II`, `Perilous Descent III`), and a bottom Waitlist avatar rail (`#1`–`#5` + `5+`). Falls back cleanly to text-only if rendering fails.
+- **Live HiDPI Minimap PNG + Visual Waitlist Rail** — Renders a `1280×860` (2× HiDPI) Tactical Card PNG via `@resvg/resvg-wasm` with circular ClassicRank character avatars, Leader crown, dynamic pin-tracking zone bands on vertical shafts (`Rotting Shaft II`), and an enlarged bottom Waitlist avatar rail (`#1`–`#5` with IGN labels + `5+`). Falls back cleanly to text-only if rendering fails.
 
 ## Bundling Real Minimap PNGs (Optional, Private)
 

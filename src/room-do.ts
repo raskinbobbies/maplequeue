@@ -3,6 +3,7 @@ import type { Env, PresetSpot, RoomState, UserProfile, UserRef, World } from "./
 import { MAX_SPOTS, OPENING_TIMEOUT_MS, PING_TTL_MS, SYNC_RECOVERY_ALARM_MS } from "./types.ts";
 import {
   addGuestPlayer,
+  claimLeader,
   claimSpot,
   closeRoom,
   createRoom,
@@ -103,6 +104,13 @@ export type RoomCommand =
       interactionId: string;
       roomId: string;
       actorId: string;
+      isMod: boolean;
+    }
+  | {
+      type: "claim_leader";
+      interactionId: string;
+      roomId: string;
+      actor: UserRef;
       isMod: boolean;
     }
   | {
@@ -1656,6 +1664,9 @@ export class MapRoomDO extends DurableObject<Env> {
         break;
       case "pass_leader":
         outcome = passLeader(current, cmd.targetUserId, cmd.actorId, cmd.isMod, now);
+        break;
+      case "claim_leader":
+        outcome = claimLeader(current, cmd.actor, cmd.isMod, now);
         break;
       case "edit_ch":
         outcome = editChannel(current, cmd.newCh, cmd.actorId, cmd.isMod, now);

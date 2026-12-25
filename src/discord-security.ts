@@ -171,11 +171,11 @@ const ACTIONS_WITH_SLUG = new Set(["open_modal", "offer_to", "seat_to"]);
 const ACTIONS_NO_ARG = new Set([
   "join",
   "leave",
-  "maple",
   "manage",
   "manage_back",
   "assign_user",
   "bump",
+  "claim_leader",
   "editch",
   "editch_modal",
   "editspots",

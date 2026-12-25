@@ -11,7 +11,22 @@ function formatBoardUser(user: { id: string; name: string; ign?: string | null }
   if (isGuestUserId(user.id)) {
     return `**${user.ign || user.name}** _(in-game)_`;
   }
+  if (user.ign) {
+    return `**${user.ign}**`;
+  }
   return `<@${user.id}>`;
+}
+
+function formatLeaderHeader(state: RoomState): string {
+  if (!state.leaderId) return "_None_";
+  const seated = state.spots.find((s) => s.occupant?.id === state.leaderId)?.occupant;
+  if (seated) return formatBoardUser(seated);
+  const queued = state.queue.find((q) => q.user.id === state.leaderId)?.user;
+  if (queued) return formatBoardUser(queued);
+  const offered = state.spots.find((s) => s.pendingOffer?.user.id === state.leaderId)?.pendingOffer?.user;
+  if (offered) return formatBoardUser(offered);
+  if (state.leaderName) return `**${state.leaderName}**`;
+  return `<@${state.leaderId}>`;
 }
 
 export interface DiscordComponent {
@@ -38,90 +53,32 @@ export interface DiscordMessagePayload {
 const ACCENT_ACTIVE = 0xe0622d;
 const ACCENT_CLOSED = 0x585b63;
 
-function toAscii(text: string): string {
-  return text
-    .normalize("NFKD")
-    .replace(/[^\x20-\x7e]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function compactJoin(items: string[], maxLen: number, delim: string): string {
-  if (maxLen <= 0 || items.length === 0) return "";
-  const list = items.slice();
-  while (list.length > 0) {
-    const omitted = items.length - list.length;
-    const suffix = omitted > 0 ? `${delim}+${omitted}` : "";
-    const candidate = list.join(delim) + suffix;
-    if (candidate.length <= maxLen) return candidate;
-    list.pop();
-  }
-  const fallback = `+${items.length}`;
-  return fallback.length <= maxLen ? fallback : "";
-}
-
-function abbreviateSpotLabel(raw: string, fallbackIndex: number): string {
-  const parts = toAscii(raw)
-    .split(/[-/ ]+/)
-    .filter(Boolean);
-  if (parts.length === 0) return `#${fallbackIndex + 1}`;
-  const first = parts[0]!.replace(/^Bottom$/i, "Bot").replace(/^Upper$/i, "Up").replace(/^Lower$/i, "Low");
-  if (parts.length >= 2) {
-    const second = parts[1]!;
-    const suffix = second.length <= 2 ? second : second[0]!.toUpperCase();
-    return `${first.slice(0, 4)}${suffix}`.slice(0, 6);
-  }
-  return first.slice(0, 6);
-}
-
-export function formatMapleChat(state: RoomState): string {
-  const shortMap = toAscii(state.shortName || state.mapName).slice(0, 14) || "Map";
-  const head = `Ch${state.ch} ${shortMap} | `;
-
-  // Build unique short labels so e.g. Mid-Left / Mid-Right never collide
-  const rawShort = state.spots.map((s) => abbreviateSpotLabel(s.label, s.index));
-  const counts = new Map<string, number>();
-  for (const lbl of rawShort) {
-    const k = lbl.toLowerCase();
-    counts.set(k, (counts.get(k) ?? 0) + 1);
-  }
-
-  const openFields: string[] = [];
-  const filledFields: string[] = [];
-  for (const spot of state.spots) {
-    const base = rawShort[spot.index]!;
-    const label = (counts.get(base.toLowerCase()) ?? 0) > 1 ? `#${spot.index + 1}` : base;
-    if (!spot.occupant) {
-      openFields.push(`${label}:OPEN`);
-    } else {
-      const name = toAscii(spot.occupant.ign || spot.occupant.name).slice(0, 12) || "P";
-      const lead = spot.occupant.id === state.leaderId ? "(L)" : "";
-      filledFields.push(`${label}:${name}${lead}`);
-    }
-  }
-
-  const leaderIdx = filledFields.findIndex((f) => f.includes("(L)"));
-  if (leaderIdx > 0) {
-    const [lead] = filledFields.splice(leaderIdx, 1);
-    if (lead) filledFields.unshift(lead);
-  }
-  const allSpots = [...openFields, ...filledFields];
-  const queueNames = state.queue.map((q) => toAscii(q.user.ign || q.user.name).slice(0, 12) || "P");
-
-  const queuePrefix = " | Q:";
-  const totalBudget = 88 - head.length - queuePrefix.length;
-  const reservedForQueue = queueNames.length > 0 ? Math.min(18, queueNames.join(",").length) : 1;
-  const spotBudget = Math.max(8, totalBudget - reservedForQueue);
-
-  const spotText = compactJoin(allSpots, spotBudget, " ") || "-";
-  const remainingForQueue = Math.max(1, totalBudget - spotText.length);
-  const queueText =
-    queueNames.length > 0
-      ? compactJoin(queueNames, remainingForQueue, ",") || `+${queueNames.length}`
-      : "-";
-
-  const result = `${head}${spotText}${queuePrefix}${queueText}`;
-  return result.length <= 88 ? result : result.slice(0, 88);
+export function buildIgnRequiredPayload(): {
+  flags: number;
+  content: string;
+  allowed_mentions: { parse: string[] };
+  components: DiscordComponent[];
+} {
+  return {
+    flags: DISCORD_EPHEMERAL,
+    content:
+      "You must link your **MapleStory Classic IGN** before joining queues, opening maps, or managing parties.\n" +
+      "Click **Link My IGN** below to link your character from ClassicRank.",
+    allowed_mentions: { parse: [] },
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 3, // Success (green)
+            label: "Link My IGN",
+            custom_id: buildCustomId("launcher", "ign")
+          }
+        ]
+      }
+    ]
+  };
 }
 
 export function buildBoardPayload(
@@ -136,7 +93,7 @@ export function buildBoardPayload(
       : openCount > 0
         ? `${openCount} open`
         : "Full party";
-  const leaderDisplay = state.leaderId ? `<@${state.leaderId}>` : "_None_";
+  const leaderDisplay = formatLeaderHeader(state);
 
   const containerChildren: DiscordComponent[] = [
     {
@@ -278,19 +235,13 @@ export function buildBoardPayload(
         {
           type: 2,
           style: 2,
-          label: "Maple Chat",
-          custom_id: buildCustomId(state.roomId, "maple")
-        },
-        {
-          type: 2,
-          style: 2,
           label: "My IGN",
           custom_id: buildCustomId("launcher", "ign")
         }
       ]
     });
     containerChildren.push({
-      type: 1, // ActionRow — leader controls
+      type: 1, // ActionRow — leader & admin controls
       components: [
         {
           type: 2,
@@ -303,6 +254,12 @@ export function buildBoardPayload(
           style: 2,
           label: "Manage",
           custom_id: buildCustomId(state.roomId, "manage")
+        },
+        {
+          type: 2,
+          style: 2,
+          label: "👑 Claim Leader",
+          custom_id: buildCustomId(state.roomId, "claim_leader")
         }
       ]
     });
@@ -334,7 +291,10 @@ export function buildBoardPayload(
   return payload;
 }
 
-export function buildManagePanelPayload(state: RoomState): {
+export function buildManagePanelPayload(
+  state: RoomState,
+  opts: { isMod?: boolean; actorId?: string } = {}
+): {
   flags: number;
   content: string;
   allowed_mentions: { parse: string[] };
@@ -460,34 +420,44 @@ export function buildManagePanelPayload(state: RoomState): {
     });
   }
 
+  const actionButtons: DiscordComponent[] = [];
+  if (opts.isMod && opts.actorId && state.leaderId !== opts.actorId) {
+    actionButtons.push({
+      type: 2,
+      style: 3, // Success (green)
+      label: "👑 Claim Leader",
+      custom_id: buildCustomId(state.roomId, "claim_leader")
+    });
+  }
+  actionButtons.push(
+    {
+      type: 2,
+      style: 1, // Primary
+      label: `Edit Ch (${state.ch})`,
+      custom_id: buildCustomId(state.roomId, "editch")
+    },
+    {
+      type: 2,
+      style: 2, // Secondary
+      label: "Edit Spots",
+      custom_id: buildCustomId(state.roomId, "editspots")
+    },
+    {
+      type: 2,
+      style: 2, // Secondary
+      label: "↓ Bump",
+      custom_id: buildCustomId(state.roomId, "bump")
+    },
+    {
+      type: 2,
+      style: 4, // Danger
+      label: "End Map",
+      custom_id: buildCustomId(state.roomId, "close")
+    }
+  );
   rows.push({
     type: 1,
-    components: [
-      {
-        type: 2,
-        style: 1, // Primary
-        label: `Edit Ch (${state.ch})`,
-        custom_id: buildCustomId(state.roomId, "editch")
-      },
-      {
-        type: 2,
-        style: 2, // Secondary
-        label: "Edit Spots",
-        custom_id: buildCustomId(state.roomId, "editspots")
-      },
-      {
-        type: 2,
-        style: 2, // Secondary
-        label: "↓ Bump",
-        custom_id: buildCustomId(state.roomId, "bump")
-      },
-      {
-        type: 2,
-        style: 4, // Danger
-        label: "End Map",
-        custom_id: buildCustomId(state.roomId, "close")
-      }
-    ]
+    components: actionButtons
   });
 
   return {
@@ -794,7 +764,7 @@ export function buildLauncherPayload(): DiscordMessagePayload {
             type: 10, // TextDisplay
             content:
               "## MapleQueue — Party Launcher\n" +
-              "Pick a map below to open a live queue thread. Multiple parties can run at once."
+              "Link your **Maple IGN** first, then pick a map below to open a live queue thread."
           },
           { type: 14, divider: true, spacing: 1 },
           {
