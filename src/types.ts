@@ -48,6 +48,29 @@ export interface Spot {
   /** When the occupant plans to leave (epoch ms); null/absent when unset. */
   leavingAt?: number | null;
   pendingOffer?: PendingOffer | null;
+  /** When the occupant took this spot; `seatedAt` survives moves and swaps, this does not. */
+  spotSeatedAt?: number | null;
+}
+
+export type SpotHistoryReason =
+  | "left"
+  | "removed"
+  | "replaced"
+  | "moved"
+  | "swapped"
+  | "vacated"
+  | "closed";
+
+/** A finished stay on one spot. Holds no user IDs, so it is safe to send to the Web. */
+export interface SpotHistoryEntry {
+  ign: string;
+  maplePhotoUrl: string | null;
+  verified?: boolean;
+  spotIndex: number;
+  spotLabel: string;
+  startedAt: number;
+  endedAt: number;
+  reason: SpotHistoryReason;
 }
 
 export interface QueueEntry {
@@ -83,6 +106,8 @@ export interface RoomState {
   recentPlayers?: UserRef[];
   spots: Spot[];
   queue: QueueEntry[];
+  /** Oldest first, capped at MAX_SPOT_HISTORY. Shown on the Web only. */
+  spotHistory?: SpotHistoryEntry[];
   status: "opening" | "active" | "closed";
   revision: number;
   visualRevision: number;
@@ -133,6 +158,7 @@ export const OFFER_TTL_MS = 5 * 60 * 1000;
 export const LEADER_CLAIM_TTL_MS = 60 * 1000;
 export const LEADER_CLAIM_COOLDOWN_MS = 3 * 60 * 1000;
 export const MAX_RECENT_PLAYERS = 8;
+export const MAX_SPOT_HISTORY = 100;
 export const OPENING_TIMEOUT_MS = 45 * 1000;
 export const MAX_ETA_MINUTES = 720;
 export const ETA_PRESET_MINUTES = [15, 30, 60, 120] as const;
