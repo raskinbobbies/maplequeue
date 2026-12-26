@@ -402,6 +402,34 @@ function ensureLeaderWhenSeated(state: RoomState, user: UserRef): void {
   if (!state.leaderId && !isGuestUserId(user.id)) setLeader(state, user);
 }
 
+/** Letters only, minus the look-alikes i, l and o, so codes are easy to type from in-game chat. */
+const ROOM_CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz";
+/** How many codes a new room tries before giving up. */
+export const ROOM_CODE_ATTEMPTS = 5;
+
+function randomLetters(length: number): string {
+  // Bytes past the last full run of the alphabet would favor its first letters
+  const limit = 256 - (256 % ROOM_CODE_ALPHABET.length);
+  let out = "";
+  while (out.length < length) {
+    for (const b of crypto.getRandomValues(new Uint8Array(length - out.length))) {
+      if (b < limit) out += ROOM_CODE_ALPHABET[b % ROOM_CODE_ALPHABET.length];
+    }
+  }
+  return out;
+}
+
+/** 6 letters. Never "dc...", which the web API reads as a Discord board. */
+export function generateWebRoomCode(): string {
+  let code = randomLetters(6);
+  while (code.startsWith("dc")) code = randomLetters(6);
+  return code;
+}
+
+export function generateDiscordRoomCode(): string {
+  return `dc${randomLetters(4)}`;
+}
+
 export function buildDiscordWebRoomCode(guildId: string, channelId: string): string {
   // Deterministic 10-char code for a Discord channel so the link stays stable for its room
   let h1 = 2166136261;

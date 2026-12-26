@@ -39,6 +39,8 @@ import {
   seatOrMoveUser,
   serializeRoomForWeb,
   isStaleDiscordCode,
+  generateDiscordRoomCode,
+  ROOM_CODE_ATTEMPTS,
   updateQueuePreference,
   setSpotEta,
   type LeaderActor,
@@ -298,6 +300,8 @@ export interface RoomCommandResponse {
   state?: RoomState;
   /** Set by `adopt_guest`: false when there was no guest seat to link. */
   adopted?: boolean;
+  /** Set by `open_web` when the code's room is still active, so the caller can pick another. */
+  codeTaken?: boolean;
 }
 
 type PendingEditRow = {
@@ -1907,6 +1911,38 @@ export class MapRoomDO extends DurableObject<Env> {
         }))
       });
     }
+    if (url.pathname === "/directory/claim" && request.method === "POST") {
+      const b = (await request.json()) as {
+        code?: string;
+        doName?: string;
+        roomId?: string;
+        expiresAt?: number;
+      };
+      if (!b?.code || !b.doName || !b.roomId) {
+        return new Response("Invalid directory claim", { status: 400 });
+      }
+      const now = Date.now();
+      this.ctx.storage.sql.exec("DELETE FROM web_rooms WHERE expires_at < ?", now - 3600_000);
+      // Check and insert run with no await between them, so two boards cannot claim one code.
+      // Any row counts as taken: its expiry can lag behind a room that is still in use.
+      const holder = this.ctx.storage.sql
+        .exec<{ do_name: string }>("SELECT do_name FROM web_rooms WHERE code = ? LIMIT 1", b.code)
+        .toArray()[0];
+      if (holder) return Response.json({ claimed: holder.do_name === b.doName });
+      // 'reserved' reads back as closed until the open board upserts its real entry
+      this.ctx.storage.sql.exec(
+        `INSERT INTO web_rooms (
+           code, do_name, room_id, source, map_slug, map_name, short_name,
+           ch, world, active_count, spot_count, queue_count, is_public, status, updated_at, expires_at
+         ) VALUES (?, ?, ?, 'discord', 'custom', 'Map', 'Map', 1, 'Windia', 0, 1, 0, 0, 'reserved', ?, ?)`,
+        b.code,
+        b.doName,
+        b.roomId,
+        now,
+        b.expiresAt ?? now + 86_400_000
+      );
+      return Response.json({ claimed: true });
+    }
     if (url.pathname === "/directory" && request.method === "PUT") {
       const b = (await request.json()) as {
         code?: string;
@@ -2461,6 +2497,38 @@ export class MapRoomDO extends DurableObject<Env> {
     throw new Error("Unreachable");
   }
 
+  /**
+   * Claim the board's code in the directory, swapping in a new one while another room holds it.
+   * An unreachable directory keeps the current code rather than blocking `/map open`.
+   */
+  private async claimDiscordCode(room: RoomState): Promise<boolean> {
+    for (let attempt = 0; attempt < ROOM_CODE_ATTEMPTS; attempt++) {
+      if (attempt > 0) {
+        room.webCode = generateDiscordRoomCode();
+        this.saveState(room);
+      }
+      try {
+        const directory = this.env.MAP_ROOMS.get(this.env.MAP_ROOMS.idFromName("global:web_directory"));
+        const res = await directory.fetch("https://room.internal/directory/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            code: room.webCode,
+            doName: `${room.guildId}:${room.channelId}`,
+            roomId: room.roomId,
+            expiresAt: room.expiresAt
+          })
+        });
+        if (!res.ok) return true;
+        if (((await res.json()) as { claimed?: boolean }).claimed !== false) return true;
+      } catch (err) {
+        console.error("Room code claim failed:", err);
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async executeOpenUnlocked(
     cmd: Extract<RoomCommand, { type: "open" }>,
     now: number
@@ -2515,11 +2583,6 @@ export class MapRoomDO extends DurableObject<Env> {
       }
     }
 
-    const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
-    const codeBytes = new Uint8Array(8);
-    crypto.getRandomValues(codeBytes);
-    let randomWebCode = "dc";
-    for (const b of codeBytes) randomWebCode += alphabet[b % alphabet.length];
     const reservation: RoomState = {
       ...createRoom({
         roomId: cmd.roomId,
@@ -2536,7 +2599,7 @@ export class MapRoomDO extends DurableObject<Env> {
         status: "opening"
       }),
       // Set now, so a board still opening, or one that failed to post, never matches the channel's legacy code
-      webCode: randomWebCode
+      webCode: generateDiscordRoomCode()
     };
     // Sockets opened with the previous room's code must not follow this one; reconnecting re-checks the code
     for (const ws of this.ctx.getWebSockets?.() ?? []) {
@@ -2547,6 +2610,11 @@ export class MapRoomDO extends DurableObject<Env> {
       }
     }
     this.saveState(reservation);
+
+    if (!(await this.claimDiscordCode(reservation))) {
+      this.saveState(expireRoom(reservation, Date.now()));
+      return { ok: false, reply: "Could not create a room code. Please try again." };
+    }
 
     const activeView: RoomState = {
       ...reservation,
@@ -2783,7 +2851,8 @@ export class MapRoomDO extends DurableObject<Env> {
       if (existing && existing.status === "active") {
         return {
           ok: false,
-          reply: "A room with that code is already active."
+          reply: "A room with that code is already active.",
+          codeTaken: true
         };
       }
       const created = createRoom({
