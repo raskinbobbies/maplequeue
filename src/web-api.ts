@@ -1590,7 +1590,6 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
     }
 
-    const isWebRoom = state.source === "web";
     const validTok = tokenPayload && tokenPayload.code === code && tokenPayload.r === state.roomId
       ? tokenPayload
       : null;
@@ -1604,12 +1603,13 @@ export async function handleWebApiRequest(
 
     // Resolve actor identity strictly:
     // - All privileged and existing-session actions REQUIRE an HMAC-signed room token (validTok).
-    // - Only initial web-room entry ("join" / "adopt_guest") may establish a new web session without a prior token,
-    //   and can NEVER claim an ID that already belongs to any participant or leader in the room.
+    // - Only room entry ("join" / "adopt_guest") may establish a new web session without a prior token, on web
+    //   and Discord-opened rooms alike, and can NEVER claim an ID that already belongs to any participant or
+    //   leader in the room.
     let actor: UserRef;
     let isMod = false;
     let reissueToken = false;
-    const canEstablishSession = isWebRoom && (body.action === "join" || body.action === "adopt_guest");
+    const canEstablishSession = body.action === "join" || body.action === "adopt_guest";
     const hasRoomSession = Boolean(validTok || canEstablishSession);
     if (validTok) {
       isMod = validTok.m === 1;
@@ -1739,9 +1739,7 @@ export async function handleWebApiRequest(
         {
           ok: false,
           canManage: false,
-          error: isWebRoom
-            ? "A signed room session is required for this action. Join the queue or reopen with your leader session."
-            : "Open this room using the Open in Web link from Discord to take actions on a Discord-synced board."
+          error: "A signed room session is required for this action. Join the queue or reopen with your leader session."
         },
         verifiedToken ? 403 : 401
       );
@@ -2099,7 +2097,7 @@ export async function handleWebApiRequest(
 
     // Issue or refresh a signed session token when a web player joins or adopts a guest seat!
     let nextToken: string | undefined;
-    if (isWebRoom && result.ok && ((canEstablishSession && !validTok) || reissueToken)) {
+    if (result.ok && ((canEstablishSession && !validTok) || reissueToken)) {
       nextToken = await signWebToken(
         {
           code,

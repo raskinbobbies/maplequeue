@@ -18,13 +18,15 @@ import {
   releaseAllVerifiedIgnsForOwner,
   releaseVerifiedIgn,
   resolveLeaderTarget,
+  upsertDirectoryEntry,
   WEB_TOKEN_TTL_MS
 } from "../src/web-api.ts";
 import { signVerifiedIgnToken, signVerifyHandoffToken, verifyVerifiedIgnToken, VERIFIED_PASS_TTL_MS } from "../src/verify.ts";
 import { parseCustomId } from "../src/discord-security.ts";
 import type { Env, PresetSpot, RoomState, UserRef } from "../src/types.ts";
 
-import { createRoomNamespace } from "./shims/sqlite-state.ts";
+import { createRoomNamespace, createSqliteState } from "./shims/sqlite-state.ts";
+import { MapRoomDO } from "../src/room-do.ts";
 
 describe("MapleLounge Web Queue API", () => {
   it("handles presets, CORS, standalone web room lifecycle, per-spot queueing, and Discord-synced token auth", async () => {
@@ -1717,5 +1719,180 @@ describe("web request Durable Object hops", () => {
       expect((await request()).status).toBe(200);
       expect(count("GET /verified-ign")).toBe(1);
     }
+  });
+});
+
+describe("direct Web entry into Discord-opened rooms", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const LEADER = "111111111111111111";
+  const MEMBER = "222222222222222222";
+
+  async function setup() {
+    const env = { DISCORD_BOT_TOKEN: "secret" } as unknown as Env;
+    const rooms = new Map<string, MapRoomDO>();
+    env.MAP_ROOMS = {
+      idFromName: (name: string) => name,
+      get: (name: string) => {
+        let room = rooms.get(name);
+        if (!room) rooms.set(name, (room = new MapRoomDO(createSqliteState().state, env)));
+        return { fetch: (url: string, init?: RequestInit) => room.fetch(new Request(url, init)) };
+      }
+    } as unknown as DurableObjectNamespace;
+    const posted: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (!String(url).includes("discord.com")) return Response.json({}, { status: 404 });
+        if (init?.method === "POST") posted.push(String(init.body));
+        return Response.json({ id: "900000000000000001" });
+      })
+    );
+    const stub = () => env.MAP_ROOMS.get("g1:c1" as never);
+    const command = (cmd: Record<string, unknown>) =>
+      stub().fetch("https://room.internal/command", { method: "POST", body: JSON.stringify(cmd) });
+    const rawState = async () =>
+      ((await (await stub().fetch("https://room.internal/state")).json()) as { state: RoomState }).state;
+    const preset = resolvePreset("pd3")!;
+    await command({
+      type: "open", interactionId: "o1", roomId: "r1", guildId: "g1", channelId: "c1",
+      mapSlug: preset.slug, mapName: preset.name, shortName: preset.shortName, ch: 1, world: "Windia",
+      spots: preset.spots, creator: { id: LEADER, name: "Lead", ign: "Alpha", avatar: null },
+      canAttachFiles: false
+    });
+    const opened = await rawState();
+    expect(opened).toMatchObject({ source: "discord", status: "active" });
+    const code = opened.webCode!;
+    await upsertDirectoryEntry(env, opened, code, "g1:c1", false);
+
+    const api = async (body: unknown, headers: Record<string, string> = {}) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms/${code}/action`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body)
+        }),
+        env
+      );
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const discordSession = async (u: string, ign: string) => ({
+      Authorization: `Bearer ${await signWebToken(
+        { code, doName: "g1:c1", r: "r1", u, name: ign, ign, m: 0, exp: Date.now() + 60_000 },
+        "secret"
+      )}`
+    });
+    const verified = async (ign: string, ownerId: string) => {
+      await claimVerifiedIgn(env, ign, "Windia", ownerId);
+      return {
+        "X-Verified-Token": await signVerifiedIgnToken(
+          { ign, world: "Windia", ownerId, verifiedAt: Date.now(), exp: Date.now() + 60_000 },
+          "secret"
+        )
+      };
+    };
+    const flushPings = () => rooms.get("g1:c1")!.alarm();
+    return { code, api, command, rawState, discordSession, verified, posted, flushPings };
+  }
+
+  it("issues a room session to a new Web player, who can then set a preference and leave", async () => {
+    const { code, api, rawState } = await setup();
+    const joined = await api({ action: "join", actor: { id: "web_new", ign: "Newbie" } });
+    expect(joined.status).toBe(200);
+    expect(joined.body.userId).toMatch(/^p_/);
+    expect(await verifyWebToken(joined.body.sessionToken, "secret")).toMatchObject({
+      code, doName: "g1:c1", r: "r1", u: "web_new", ign: "Newbie", v: 0, m: 0
+    });
+
+    // Knowing a participant's ID is not enough to become them
+    expect((await api({ action: "join", actor: { id: "web_new", ign: "Newbie" } })).status).toBe(401);
+    expect((await api({ action: "leave", actor: { id: "web_new" } })).status).toBe(401);
+
+    const session = { Authorization: `Bearer ${joined.body.sessionToken}` };
+    expect((await api({ action: "set_pref", preferredSpots: [1] }, session)).status).toBe(200);
+    expect((await rawState()).queue[0]).toMatchObject({ preferredSpots: [1], user: { id: "web_new" } });
+    expect((await api({ action: "leave" }, session)).status).toBe(200);
+    expect((await rawState()).queue).toHaveLength(0);
+  });
+
+  it("lets a verified player join or adopt their guest seat by code alone", async () => {
+    const { api, rawState, discordSession, verified } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    expect((await api({ action: "add_guest", guest: { ign: "Bravo" }, spotIndex: 1 }, leader)).status).toBe(200);
+
+    const adopted = await api({ action: "adopt_guest", actor: { id: "web_bravo", ign: "Bravo" } }, await verified("Bravo", "web:web_bravo"));
+    expect(adopted.status).toBe(200);
+    expect(await verifyWebToken(adopted.body.sessionToken, "secret")).toMatchObject({ u: "web_bravo", v: 1, r: "r1" });
+    expect((await rawState()).spots[1]!.occupant).toMatchObject({ id: "web_bravo", verified: true });
+
+    const joined = await api({ action: "join", actor: { id: "web_charlie", ign: "Charlie" } }, await verified("Charlie", "web:web_charlie"));
+    expect(await verifyWebToken(joined.body.sessionToken, "secret")).toMatchObject({ u: "web_charlie", v: 1 });
+  });
+
+  it("refuses someone else's verified IGN and a second entry for a player already in from Discord", async () => {
+    const { api, command, rawState, verified } = await setup();
+    const pass = await verified("Delta", `discord:${MEMBER}`);
+    const stolen = await api({ action: "join", actor: { id: "web_thief", ign: "Delta" } });
+    expect(stolen.status).toBe(403);
+    expect(stolen.body).not.toHaveProperty("sessionToken");
+
+    await command({
+      type: "join", interactionId: "j1", roomId: "r1",
+      actor: { id: MEMBER, name: "Member", ign: "Delta", avatar: null, verified: true, verifiedWorld: "Windia" }
+    });
+    const twin = await api({ action: "join", actor: { id: "web_twin", ign: "Delta" } }, pass);
+    expect(twin.body.ok).toBe(false);
+    expect(twin.body.reply).toContain("from another device");
+    expect(twin.body).not.toHaveProperty("sessionToken");
+    expect((await rawState()).queue.map((q) => q.user.id)).toEqual([MEMBER]);
+  });
+
+  it("keeps a Discord session's own identity on join and issues it no new token", async () => {
+    const { api, rawState, discordSession } = await setup();
+    const res = await api(
+      { action: "join", actor: { id: "web_other", ign: "Other" } },
+      await discordSession(MEMBER, "Member")
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).not.toHaveProperty("sessionToken");
+    expect((await rawState()).queue.map((q) => q.user.id)).toEqual([MEMBER]);
+  });
+
+  it("offers a spot to a Web player without a Discord ping", async () => {
+    const { api, command, rawState, discordSession, posted, flushPings } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    const web = await api({ action: "join", actor: { id: "web_new", ign: "Newbie" } });
+    const offered = await api({ action: "fill", spotIndex: 1, targetUserId: web.body.userId }, leader);
+    expect(offered.body.ok).toBe(true);
+    await flushPings();
+    expect((await rawState()).spots[1]!.pendingOffer?.user.id).toBe("web_new");
+    expect(posted.join("\n")).not.toContain("<@web_");
+    expect(posted.join("\n")).not.toContain("your spot is up");
+
+    // Control: a Discord member offered a spot on the same board is pinged
+    await command({ type: "join", interactionId: "j1", roomId: "r1", actor: { id: MEMBER, name: "Member", avatar: null } });
+    await api({ action: "fill", spotIndex: 2, targetUserId: MEMBER }, leader);
+    await flushPings();
+    expect(posted.join("\n")).toContain(`<@${MEMBER}> your spot is up`);
+    expect(posted.join("\n")).not.toContain("<@web_");
+  });
+
+  it("still requires a session or verified Leader proof for privileged actions", async () => {
+    const { api, rawState, verified } = await setup();
+    const stranger = await verified("Echo", "web:web_echo");
+    const before = await rawState();
+    for (const body of [
+      { action: "remove", targetUserId: LEADER },
+      { action: "seat_move", targetUserId: LEADER, spotIndex: 1 },
+      { action: "close" },
+      { action: "edit_ch", newCh: 2 },
+      { action: "add_guest", guest: { ign: "Foxtrot" } }
+    ]) {
+      const anonymous = await api({ ...body, actor: { id: "web_x", ign: "Alpha" } });
+      expect(anonymous.status).toBe(401);
+      expect(anonymous.body.error).toContain("A signed room session is required");
+      expect((await api(body, stranger)).status).toBe(403);
+    }
+    expect(await rawState()).toEqual(before);
   });
 });
