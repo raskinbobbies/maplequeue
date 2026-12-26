@@ -1200,7 +1200,7 @@ export function buildAttachWebModal(): {
               custom_id: "code",
               style: 1,
               label: "Room code or MapleLounge link",
-              placeholder: "e.g. ab12cd34 or https://maplelounge.app/queue/ab12cd34",
+              placeholder: "e.g. kmprxq or https://maplelounge.app/queue/kmprxq",
               min_length: 4,
               max_length: 120,
               required: true

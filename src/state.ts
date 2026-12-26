@@ -426,8 +426,9 @@ export function generateWebRoomCode(): string {
   return code;
 }
 
-export function generateDiscordRoomCode(): string {
-  return `dc${randomLetters(4)}`;
+/** Pass 8 letters for a code too long to repeat by chance, when it cannot be claimed. */
+export function generateDiscordRoomCode(letters = 4): string {
+  return `dc${randomLetters(letters)}`;
 }
 
 export function buildDiscordWebRoomCode(guildId: string, channelId: string): string {

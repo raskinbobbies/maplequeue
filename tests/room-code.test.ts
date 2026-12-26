@@ -9,6 +9,7 @@ import { createRoomNamespace } from "./shims/sqlite-state.ts";
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 /** Makes the next code generations spell these letters; other random reads stay random. */
@@ -105,15 +106,56 @@ describe("room codes", () => {
     expect((await lookupDirectoryEntry(env, "dcnnnn"))?.doName).toBe("g1:c2");
   });
 
-  it("opens the board with its code when the directory is unreachable", async () => {
+  it.each(["throws", "answers 500"])("falls back to a long Discord code when the directory %s", async (mode) => {
     const { env, openBoard } = setup();
     const get = env.MAP_ROOMS.get.bind(env.MAP_ROOMS);
     env.MAP_ROOMS.get = ((name: string) => {
-      if (name === "global:web_directory") throw new Error("down");
-      return get(name as never);
+      if (name !== "global:web_directory") return get(name as never);
+      if (mode === "throws") throw new Error("down");
+      return { fetch: async () => new Response("busy", { status: 500 }) };
     }) as never;
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    expect((await openBoard("c1")).status).toBe("active");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const board = await openBoard("c1");
+    expect(board.status).toBe("active");
+    expect(board.webCode).toMatch(/^dc[abcdefghjkmnpqrstuvwxyz]{8}$/);
+    expect(log).toHaveBeenCalled();
+  });
+
+  it("keeps a board's code its own after more than 25 hours of use", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.now();
+    const hour = 3_600_000;
+    const { env, command, state, openBoard } = setup();
+    scriptCodes("dckmpr", "dckmpr", "dcnnnn");
+    await openBoard("c1");
+
+    vi.setSystemTime(t0 + 20 * hour);
+    await command("g1:c1", {
+      type: "join", interactionId: "j1", roomId: "r-c1", actor: { id: "7", name: "Bee", ign: "Bravo", avatar: null }
+    });
+    vi.setSystemTime(t0 + 24 * hour);
+    await (env.MAP_ROOMS.get("g1:c1" as never) as unknown as { alarm: () => Promise<void> }).alarm();
+
+    vi.setSystemTime(t0 + 26 * hour);
+    expect((await state("g1:c1")).status).toBe("active");
+    expect((await lookupDirectoryEntry(env, "dckmpr"))?.expiresAt).toBe(t0 + 44 * hour);
+    const second = await openBoard("c2");
+    expect(second.webCode).toBe("dcnnnn");
+    await upsertDirectoryEntry(env, second, "dckmpr", "g1:c2", false);
+    expect((await lookupDirectoryEntry(env, "dckmpr"))?.doName).toBe("g1:c1");
+  });
+
+  it("does not reuse a closed web room's code", async () => {
+    const { command, state, createWeb } = setup();
+    scriptCodes("kmprxq", "kmprxq", "nnnnnn");
+    await createWeb();
+    const room = await state("web:kmprxq");
+    await command("web:kmprxq", {
+      type: "close", interactionId: "x", roomId: room.roomId, actorId: room.leaderId,
+      actor: { id: room.leaderId, name: "Alpha", avatar: null }, isMod: true
+    });
+    expect((await state("web:kmprxq")).status).toBe("closed");
+    expect((await createWeb()).body.code).toBe("nnnnnn");
   });
 
   it("still parses, loads and joins legacy 8-10 character codes", async () => {

@@ -95,6 +95,8 @@ function makeMockDOState(
   const sql = {
     exec(query: string, ...params: unknown[]) {
       const q = query.trim().replace(/\s+/g, " ").toUpperCase();
+      // Directory claim renewal is exercised against real SQLite in room-code.test.ts
+      if (q.includes("DIRECTORY_CLAIM")) return { toArray: () => [] };
       // Offer expiry pings are exercised against real SQLite in offer-expiry.test.ts
       if (q.includes("PENDING_EXPIRY_PINGS") || q.includes("PENDING_DELETES")) {
         return { toArray: () => [] };

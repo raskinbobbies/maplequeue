@@ -1103,7 +1103,7 @@ async function handleSlashCommand(
     const rawCode = String(getOptionValue(sub.options, "code") ?? "").trim();
     const code = extractWebRoomCode(rawCode);
     if (!code) {
-      return ephemeralReply("Enter a valid MapleLounge room code or link (e.g. `ab12cd34`).");
+      return ephemeralReply("Enter a valid MapleLounge room code or link (e.g. `kmprxq`).");
     }
     const guildId = interaction.guild_id;
     const channelId = interaction.channel_id;
@@ -2022,7 +2022,7 @@ async function handleModalSubmit(
     const rawCode = extractModalField(interaction, "code").trim();
     const code = extractWebRoomCode(rawCode);
     if (!code) {
-      return ephemeralReply("Enter a valid MapleLounge room code or link (e.g. `ab12cd34`).");
+      return ephemeralReply("Enter a valid MapleLounge room code or link (e.g. `kmprxq`).");
     }
     const guildId = interaction.guild_id;
     const parentChannelId = interaction.channel_id;
