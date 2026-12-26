@@ -275,7 +275,7 @@ function renderBoard(
       ]
     });
   } else if (opts.keepAttachmentId && opts.keepAttachmentFilename) {
-    attachments.push({ id: opts.keepAttachmentId });
+    attachments.push({ id: opts.keepAttachmentId, filename: opts.keepAttachmentFilename });
     containerChildren.push({
       type: 12, // MediaGallery
       items: [
