@@ -104,7 +104,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     expect(joinQueue(room, u("overflow", "Overflow"), 5000).ok).toBe(false);
   });
 
-  it("enforces Leader-only offers, 3-min soft claim, outsider rejection, pass via leave, and auto-expiry", () => {
+  it("enforces Leader-only offers, 5-min soft claim, outsider rejection, pass via leave, and auto-expiry", () => {
     let room = makeRoom(1000);
     room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
     room = mustOk(joinQueue(room, u("3", "Cipro"), 1200));
@@ -113,7 +113,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     expect(offerSpot(room, 1, "2", false, 1300).ok).toBe(false);
     expect(offerSpot(room, 1, "3", false, 1300).ok).toBe(false);
 
-    // Leader offers Spot 2 to Waitlist #1 (Aimie) -> enters 3m pendingOffer
+    // Leader offers Spot 2 to Waitlist #1 (Aimie) -> enters 5m pendingOffer
     const offerRes = offerSpot(room, 1, "1", false, 2000);
     expect(offerRes.ok).toBe(true);
     if (!offerRes.ok) throw new Error("expected offer");
@@ -129,7 +129,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     // Aimie cannot re-join queue while holding an active offer
     expect(joinQueue(room, u("2", "Aimie"), 2150).ok).toBe(false);
 
-    // Aimie claims Spot 2 within 3 minutes -> seated!
+    // Aimie claims Spot 2 within 5 minutes -> seated!
     room = mustOk(claimSpot(room, 1, u("2", "Aimie"), false, 2200));
     expect(room.spots[1]?.pendingOffer).toBeNull();
     expect(room.spots[1]?.occupant?.id).toBe("2");

@@ -1157,7 +1157,7 @@ export function buildDiscordHelpText(): string {
     "**Join a queue**",
     "1. Click **Link Maple IGN** once (**My IGN** on a map board).",
     "2. Click **+ Join Queue** and pick your platform spot(s), or Any.",
-    "3. When the Party Leader offers you a spot, click **✓ Claim Spot** within **3 minutes**, or use **🌐 Open in Web** for live chimes and drag-and-drop.",
+    "3. When the Party Leader offers you a spot, click **✓ Claim Spot** within **5 minutes**, or use **🌐 Open in Web** for live chimes and drag-and-drop.",
     "",
     "**Verify your IGN (optional)**",
     "Already verified on [ClassicRank](<https://classicrank.com>)? Linking your IGN verifies you instantly. Otherwise run `/map verify` and whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",

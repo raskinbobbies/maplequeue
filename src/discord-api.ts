@@ -75,6 +75,13 @@ export interface DiscordClient {
     allowInlineRetry?: boolean,
     offerExpiresAt?: number | null
   ): Promise<void>;
+  /** Posts a plain message that pings only `mentionUserIds`, and returns its message ID. */
+  sendNotice(
+    channelId: string,
+    content: string,
+    mentionUserIds: string[],
+    nonce: string
+  ): Promise<string>;
   editInteractionOriginal(
     applicationId: string,
     interactionToken: string,
@@ -422,6 +429,23 @@ export function createDiscordClient(
         true,
         allowInlineRetry
       );
+    },
+
+    async sendNotice(channelId, content, mentionUserIds, nonce) {
+      const msg = await requestJson(
+        "POST",
+        `/channels/${channelId}/messages`,
+        {
+          content,
+          allowed_mentions: { parse: [], ...(mentionUserIds.length ? { users: mentionUserIds } : {}) },
+          nonce,
+          enforce_nonce: true
+        },
+        undefined,
+        true,
+        false
+      );
+      return msg.id;
     },
 
     async editInteractionOriginal(applicationId, interactionToken, content, components) {

@@ -7,6 +7,7 @@ import {
   PING_TTL_MS,
   SYNC_RECOVERY_ALARM_MS
 } from "./types.ts";
+import { sanitizeLabel } from "./discord-security.ts";
 import {
   addGuestPlayer,
   adoptGuestSeat,
@@ -342,6 +343,18 @@ type PendingPingRow = {
   attempts: number;
 };
 
+type PendingExpiryPingRow = {
+  id: string;
+  channel_id: string;
+  room_id: string;
+  spot_index: number;
+  content: string;
+  mention_user_id: string | null;
+  expires_at: number;
+  next_retry_at: number;
+  attempts: number;
+};
+
 const SEEN_RETENTION_MS = 60 * 60 * 1000;
 const MAX_SYNC_ATTEMPTS = 5;
 const BACKOFF_MS = [2000, 5000, 15000, 30000, 60000, 300000];
@@ -454,6 +467,22 @@ export class MapRoomDO extends DurableObject<Env> {
           expires_at INTEGER NOT NULL,
           next_retry_at INTEGER NOT NULL,
           attempts INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_expiry_pings (
+          id TEXT PRIMARY KEY,
+          channel_id TEXT NOT NULL,
+          room_id TEXT NOT NULL,
+          spot_index INTEGER NOT NULL,
+          content TEXT NOT NULL,
+          mention_user_id TEXT,
+          expires_at INTEGER NOT NULL,
+          next_retry_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_deletes (
+          message_id TEXT PRIMARY KEY,
+          channel_id TEXT NOT NULL,
+          next_retry_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS sync_meta (
           id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -827,6 +856,123 @@ export class MapRoomDO extends DurableObject<Env> {
     );
   }
 
+  /** Tells the Party Leader about each offer on `before` that just expired, since nothing re-offers it. */
+  private enqueueExpiryPings(before: RoomState, after: RoomState, now: number): void {
+    const { leaderId, channelId, messageId, roomId } = after;
+    if (!leaderId || !messageId || !channelId || channelId === "web") return;
+    const mentionId = /^\d{15,22}$/.test(leaderId) ? leaderId : null;
+    const leaderName = after.leader?.ign || after.leader?.name || after.leaderName || "";
+    const leader = mentionId ? `<@${mentionId}>` : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
+    for (const spot of before.spots) {
+      const offer = spot.pendingOffer;
+      if (!offer || now < offer.expiresAt) continue;
+      const offered = sanitizeLabel(offer.user.ign || offer.user.name, 32) || "Player";
+      // Doubles as the Discord nonce, which is capped at 25 characters
+      const id = `x${offer.offeredAt.toString(36)}-${spot.index}-${roomId.slice(-8)}`;
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO pending_expiry_pings
+         (id, channel_id, room_id, spot_index, content, mention_user_id, expires_at, next_retry_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        id,
+        channelId,
+        roomId,
+        spot.index,
+        `⏰ ${leader} — **${offered}** didn't claim **${spot.index + 1} · ${spot.label}** in time. The spot is open again.`,
+        mentionId,
+        now + PING_TTL_MS,
+        Math.max(now, this.getBlockedUntil())
+      );
+    }
+  }
+
+  private async flushExpiryPings(stickyRepostRooms: Set<string>): Promise<void> {
+    const due = this.ctx.storage.sql
+      .exec<PendingExpiryPingRow>(
+        "SELECT id, channel_id, room_id, spot_index, content, mention_user_id, expires_at, next_retry_at, attempts FROM pending_expiry_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
+        Date.now()
+      )
+      .toArray();
+    const drop = (id: string) =>
+      this.ctx.storage.sql.exec("DELETE FROM pending_expiry_pings WHERE id = ?", id);
+
+    for (const ping of due) {
+      if (Date.now() < this.getBlockedUntil()) return;
+      const latest = this.loadState();
+      const spot = latest?.spots[ping.spot_index];
+      // "The spot is open again" must still be true when it arrives
+      if (
+        Date.now() >= ping.expires_at ||
+        latest?.roomId !== ping.room_id ||
+        latest.status !== "active" ||
+        !spot ||
+        spot.occupant ||
+        spot.pendingOffer
+      ) {
+        drop(ping.id);
+        continue;
+      }
+      try {
+        const messageId = await this.discord.sendNotice(
+          ping.channel_id,
+          ping.content,
+          ping.mention_user_id ? [ping.mention_user_id] : [],
+          ping.id
+        );
+        this.ctx.storage.transactionSync(() => {
+          drop(ping.id);
+          this.ctx.storage.sql.exec(
+            "INSERT OR IGNORE INTO pending_deletes (message_id, channel_id, next_retry_at) VALUES (?, ?, ?)",
+            messageId,
+            ping.channel_id,
+            Date.now() + PING_TTL_MS
+          );
+        });
+        stickyRepostRooms.add(ping.room_id);
+        this.lastBoardActivityAt = 0;
+      } catch (err) {
+        const status = err instanceof DiscordApiError ? err.status : 0;
+        if (err instanceof DiscordApiError && status === 429) {
+          const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
+          this.ctx.storage.transactionSync(() => {
+            this.setBlockedUntil(retryAt);
+            this.ctx.storage.sql.exec(
+              "UPDATE pending_expiry_pings SET next_retry_at = ? WHERE id = ?",
+              retryAt,
+              ping.id
+            );
+          });
+          return;
+        }
+        if ((status >= 400 && status < 500) || ping.attempts + 1 >= MAX_SYNC_ATTEMPTS) {
+          drop(ping.id);
+          console.error("Dropping offer expiry ping:", err);
+          continue;
+        }
+        const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
+        this.ctx.storage.sql.exec(
+          "UPDATE pending_expiry_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
+          Date.now() + delayMs,
+          ping.attempts + 1,
+          ping.id
+        );
+      }
+    }
+  }
+
+  /** Best-effort removal of notices that have been up long enough. */
+  private async flushDueDeletes(): Promise<void> {
+    const due = this.ctx.storage.sql
+      .exec<{ message_id: string; channel_id: string }>(
+        "SELECT message_id, channel_id FROM pending_deletes WHERE next_retry_at <= ?",
+        Date.now()
+      )
+      .toArray();
+    for (const row of due) {
+      await this.discord.deleteChannelMessage(row.channel_id, row.message_id);
+      this.ctx.storage.sql.exec("DELETE FROM pending_deletes WHERE message_id = ?", row.message_id);
+    }
+  }
+
   private getDuePendingEdits(now: number): PendingEditRow[] {
     return this.ctx.storage.sql
       .exec<PendingEditRow>(
@@ -856,7 +1002,19 @@ export class MapRoomDO extends DurableObject<Env> {
         "SELECT next_retry_at FROM pending_pings ORDER BY next_retry_at ASC LIMIT 1"
       )
       .toArray();
+    const xRows = this.ctx.storage.sql
+      .exec<{ next_retry_at: number }>(
+        "SELECT next_retry_at FROM pending_expiry_pings ORDER BY next_retry_at ASC LIMIT 1"
+      )
+      .toArray();
+    const dRows = this.ctx.storage.sql
+      .exec<{ next_retry_at: number }>(
+        "SELECT next_retry_at FROM pending_deletes ORDER BY next_retry_at ASC LIMIT 1"
+      )
+      .toArray();
     const candidates: number[] = [];
+    if (xRows[0]) candidates.push(xRows[0].next_retry_at);
+    if (dRows[0]) candidates.push(dRows[0].next_retry_at);
     if (eRows[0]) candidates.push(eRows[0].next_retry_at);
     if (pRows[0]) candidates.push(pRows[0].next_retry_at);
     if (candidates.length === 0) return null;
@@ -908,6 +1066,8 @@ export class MapRoomDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec("DELETE FROM seen_interactions");
         this.ctx.storage.sql.exec("DELETE FROM pending_edits");
         this.ctx.storage.sql.exec("DELETE FROM pending_pings");
+        this.ctx.storage.sql.exec("DELETE FROM pending_expiry_pings");
+        this.ctx.storage.sql.exec("DELETE FROM pending_deletes");
         this.ctx.storage.sql.exec("DELETE FROM message_attachments");
       });
       return null;
@@ -943,6 +1103,7 @@ export class MapRoomDO extends DurableObject<Env> {
         this.ctx.storage.transactionSync(() => {
           this.saveState(next);
           this.enqueueBoardEdit(next, now);
+          this.enqueueExpiryPings(state, next, now);
         });
         this.ctx.waitUntil(
           this.armRecoveryAndSync(now).catch((err) => console.error("Offer/claim expiry sync failed:", err))
@@ -1147,9 +1308,15 @@ export class MapRoomDO extends DurableObject<Env> {
             }
           }
 
+          if (!hitRateLimit) {
+            await this.flushExpiryPings(stickyRepostRooms);
+          }
+
           if (hitRateLimit || Date.now() < this.getBlockedUntil()) {
             break;
           }
+
+          await this.flushDueDeletes();
 
           // 2. Drain due board edits (with sticky-at-bottom repost when pinged, bumped, or scrolled past)
           const dueEdits = this.getDuePendingEdits(Date.now());
