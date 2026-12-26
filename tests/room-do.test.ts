@@ -95,6 +95,10 @@ function makeMockDOState(
   const sql = {
     exec(query: string, ...params: unknown[]) {
       const q = query.trim().replace(/\s+/g, " ").toUpperCase();
+      // Offer expiry pings are exercised against real SQLite in offer-expiry.test.ts
+      if (q.includes("PENDING_EXPIRY_PINGS") || q.includes("PENDING_DELETES")) {
+        return { toArray: () => [] };
+      }
       if (q.startsWith("PRAGMA TABLE_INFO(PENDING_EDITS)")) {
         return {
           toArray: () =>

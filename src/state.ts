@@ -861,7 +861,7 @@ export function offerSpot(
     ok: true,
     state: next,
     visualChanged: true,
-    reply: `Offered **${nextSpot.index + 1} · ${nextSpot.label}** to ${formatUserMention(entry.user)} (3 min to claim).`,
+    reply: `Offered **${nextSpot.index + 1} · ${nextSpot.label}** to ${formatUserMention(entry.user)} (5 min to claim).`,
     promoted: {
       user: entry.user,
       spotIndex: nextSpot.index,

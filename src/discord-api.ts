@@ -57,6 +57,8 @@ export interface DiscordClient {
   ): Promise<"exists" | "missing" | "forbidden" | "unknown">;
   getLatestChannelMessageId(channelId: string): Promise<string | null>;
   deleteChannelMessage(channelId: string, messageId: string): Promise<void>;
+  /** Like `deleteChannelMessage`, but throws `DiscordApiError` so the caller can retry. */
+  deleteChannelMessageOrThrow(channelId: string, messageId: string): Promise<void>;
   createPublicThread(
     channelId: string,
     name: string,
@@ -75,6 +77,13 @@ export interface DiscordClient {
     allowInlineRetry?: boolean,
     offerExpiresAt?: number | null
   ): Promise<void>;
+  /** Posts a plain message that pings only `mentionUserIds`, and returns its message ID. */
+  sendNotice(
+    channelId: string,
+    content: string,
+    mentionUserIds: string[],
+    nonce: string
+  ): Promise<string>;
   editInteractionOriginal(
     applicationId: string,
     interactionToken: string,
@@ -327,6 +336,24 @@ export function createDiscordClient(
       }
     },
 
+    async deleteChannelMessageOrThrow(channelId, messageId) {
+      const res = await fetchImpl(`${DISCORD_API_BASE}/channels/${channelId}/messages/${messageId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bot ${botToken}`, "User-Agent": USER_AGENT },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+      });
+      if (res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return;
+      }
+      if (res.status === 429) {
+        const { ms, bodyText } = await parseRetryAfterMs(res);
+        throw new DiscordApiError(429, bodyText, ms, parseDiscordCode(bodyText));
+      }
+      const text = await res.text().catch(() => "");
+      throw new DiscordApiError(res.status, text, null, parseDiscordCode(text));
+    },
+
     async createPublicThread(channelId, name, autoArchiveDuration = 1440) {
       const thread = await requestJson("POST", `/channels/${channelId}/threads`, {
         name: Array.from(name).slice(0, 100).join(""),
@@ -422,6 +449,23 @@ export function createDiscordClient(
         true,
         allowInlineRetry
       );
+    },
+
+    async sendNotice(channelId, content, mentionUserIds, nonce) {
+      const msg = await requestJson(
+        "POST",
+        `/channels/${channelId}/messages`,
+        {
+          content,
+          allowed_mentions: { parse: [], ...(mentionUserIds.length ? { users: mentionUserIds } : {}) },
+          nonce,
+          enforce_nonce: true
+        },
+        undefined,
+        true,
+        false
+      );
+      return msg.id;
     },
 
     async editInteractionOriginal(applicationId, interactionToken, content, components) {

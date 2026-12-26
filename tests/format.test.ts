@@ -88,7 +88,7 @@ describe("format and Discord limits", () => {
     expect(JSON.stringify(payload.components)).toContain("<t:2:R>");
     expect(JSON.stringify(payload.components)).toContain("↑ Offer #1");
 
-    // Offering a spot renders the 3-min pending offer + ✓ Claim Spot button
+    // Offering a spot renders the 5-min pending offer + ✓ Claim Spot button
     const offered = mustOk(offerSpot(room, 0, "mod", true, 4000));
     const offeredPayload = buildBoardPayload(offered);
     expect(JSON.stringify(offeredPayload.components)).toContain("✓ Claim Spot");
