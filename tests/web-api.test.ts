@@ -1549,4 +1549,48 @@ describe("web AFK Leader takeover and pass by IGN", () => {
     const entry = (await stored(env, room.code)).queue.find((q) => q.user.id === "web_first")!.user;
     expect(entry.verified).toBeUndefined();
   });
+
+  it("passes to the typed character, not the other one its browser is playing", async () => {
+    const { env } = await setup();
+    await claimVerifiedIgn(env, "Alt", "Windia", "web:web_multi");
+    await claimVerifiedIgn(env, "Two", "Windia", "web:web_multi");
+    const room = blankRoom();
+    room.spots[1]!.occupant = person("web_multi", "Alt", proven);
+    room.recentPlayers = [person("web_multi", "Two", proven)];
+    expect(await resolveLeaderTarget(env, room, { ign: "Two" })).toMatchObject({
+      targetUser: { id: "ign_two", name: "Two", ign: "Two", ...proven }
+    });
+    expect(await resolveLeaderTarget(env, room, { ign: "alt" })).toMatchObject({ targetUser: { id: "web_multi" } });
+  });
+
+  it("returns 400 for creator and actor IDs that are not lowercase web_ strings", async () => {
+    const { api, open } = await setup();
+    const room = await open();
+    for (const id of ["WEB_evil", ["web_arr"]]) {
+      const created = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { id, ign: "Alpha" } });
+      expect(created.status).toBe(400);
+      expect((await room.act({ action: "join", actor: { id, ign: "Bravo" } }, {})).status).toBe(400);
+    }
+  });
+
+  it("lets a signed verified session rejoin under its IGN without a fresh pass, while it still owns it", async () => {
+    const { env, pass, open } = await setup();
+    await claimVerifiedIgn(env, "Keeper", "Windia", "web:web_keeper");
+    const room = await open();
+    const joined = await room.act(
+      { action: "join", actor: { id: "web_keeper", ign: "Keeper", verifiedToken: await pass("Keeper", "web:web_keeper") } },
+      {}
+    );
+    const session = { Authorization: `Bearer ${joined.body.sessionToken}` };
+    const rejoin = () => room.act({ action: "join", actor: { ign: "keeper" } }, session);
+
+    await room.act({ action: "leave" }, session);
+    expect((await rejoin()).status).toBe(200);
+    expect((await stored(env, room.code)).queue[0]?.user.verified).toBe(true);
+
+    await room.act({ action: "leave" }, session);
+    await releaseVerifiedIgn(env, "Keeper", "Windia", "web:web_keeper");
+    await claimVerifiedIgn(env, "Keeper", "Windia", "discord:999");
+    expect((await rejoin()).status).toBe(403);
+  });
 });

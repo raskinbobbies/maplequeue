@@ -571,16 +571,17 @@ describe("claimLeader verification", () => {
 });
 
 describe("claimSpot verification", () => {
-  it("keeps an offered Leader's proof when they claim from an unverified session", () => {
+  it("seats an offered Leader unverified when their live check no longer holds", () => {
     const proven = { ign: "Alpha", verified: true, verifiedWorld: "Windia" as const };
     let room = makeRoom(1000);
     room = mustOk(joinQueue(room, { ...u("2", "A"), ...proven }, 1100));
     room = mustOk(offerSpot(room, 1, "1", false, 1200, "2"));
     room = mustOk(claimLeader(room, { ...u("2", "A"), ...proven }, true, 1300));
     room = mustOk(claimSpot(room, 1, { ...u("2", "A"), ign: "Alpha" }, false, 1400));
-    expect(room.spots[1]?.occupant).toMatchObject(proven);
-    expect(room.leader).toMatchObject(proven);
-    expect(canManageRoom(room, { id: "other", ...proven }, false)).toBe(true);
+    expect(room.spots[1]?.occupant?.verified).toBeUndefined();
+    expect(room.leader?.verified).toBeUndefined();
+    expect(room.recentPlayers?.[0]?.verified).toBeUndefined();
+    expect(canManageRoom(room, { id: "other", ...proven }, false)).toBe(false);
   });
 });
 
@@ -929,6 +930,53 @@ describe("revocation, departures and takeover eligibility", () => {
     let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
     room.leaderClaimCooldownUntil = T + LEADER_CLAIM_COOLDOWN_MS;
     expect(mustOk(passLeader(room, "2", "1", false, T)).leaderClaimCooldownUntil).toBeNull();
+  });
+
+  it("never adds a second verified entry when passing to the other device", () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    room = mustOk(joinQueue(room, proven("web_two", "Two"), T));
+    room = mustOk(passLeader(room, proven("2", "Two"), "1", false, T));
+    expect(room.leaderId).toBe("2");
+    expect(room.queue.filter((q) => q.user.verified).map((q) => q.user.id)).toEqual(["web_two"]);
+  });
+
+  it("never restores revoked proof when a claim expires or a session rejoins", () => {
+    let room = mustOk(joinQueue(makeRoom(T), proven("2", "Two"), T));
+    room.spots[0]!.occupant = null;
+    const claimed = mustOk(claimLeader(room, proven("2", "Two"), false, T));
+
+    const refreshed = refreshUserInRoom(claimed, player("2", "Two"), T + 1)!.state!;
+    expect(refreshed.pendingLeaderClaim?.requester.verified).toBeUndefined();
+    // Even a stale request snapshot gives nothing back
+    const stale = structuredClone(refreshed);
+    stale.pendingLeaderClaim!.requester = proven("2", "Two");
+    const done = expirePendingLeaderClaim(stale, T + LEADER_CLAIM_TTL_MS).state;
+    expect(done.leaderId).toBe("2");
+    expect(done.leader?.verified).toBeUndefined();
+
+    room = mustOk(leaveRoom(room, "2", T + 2));
+    expect(recent(room, "2")?.verified).toBe(true);
+    room = mustOk(joinQueue(room, player("2", "Two"), T + 3));
+    expect(recent(room, "2")?.verified).toBeUndefined();
+  });
+
+  it("settles after one refresh when the Leader has a verified twin", () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    room = mustOk(joinQueue(room, proven("web_two", "Two"), T));
+    room = mustOk(passLeader(room, "2", "1", false, T));
+    const actor = { ...proven("2", "Two"), name: "Renamed" };
+    const once = refreshUserInRoom(room, actor, T + 1)!.state!;
+    expect(once.leader).toMatchObject({ name: "Renamed" });
+    expect(once.leader?.verified).toBeUndefined();
+    expect(refreshUserInRoom(once, actor, T + 2)).toBeNull();
+  });
+
+  it("does not treat a portrait kept in the recents as a change on every refresh", () => {
+    const photo = "https://classicrank.com/photos/1.png";
+    let room = mustOk(joinQueue(makeRoom(T), { ...player("web_old", "Two"), maplePhotoUrl: photo }, T));
+    room = mustOk(leaveRoom(room, "web_old", T));
+    room = mustOk(joinQueue(room, player("2", "Two"), T));
+    expect(refreshUserInRoom(room, player("2", "Two"), T + 1)).toBeNull();
   });
 
   it("crowns a placeholder Leader's guest, never an unproven web session", () => {

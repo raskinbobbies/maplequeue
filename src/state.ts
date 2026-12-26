@@ -214,17 +214,8 @@ function recordRecentPlayer(state: RoomState, user: UserRef): void {
   let entry: UserRef = { ...user };
   for (const old of list.filter((u) => playerKey(u) === key)) {
     const photo = entry.maplePhotoUrl ?? old.maplePhotoUrl ?? null;
-    if (old.id === entry.id) {
-      if (old.verified && !entry.verified) {
-        entry = {
-          ...entry,
-          verified: true,
-          ...(old.verifiedWorld ? { verifiedWorld: old.verifiedWorld } : {})
-        };
-      }
-    } else if (identityRank(old) > identityRank(entry)) {
-      entry = { ...old };
-    }
+    // The same ID keeps the incoming proof, so a revoked badge never comes back
+    if (old.id !== entry.id && identityRank(old) > identityRank(entry)) entry = { ...old };
     if (photo) entry.maplePhotoUrl = photo;
   }
   // Dropping by ID too keeps select values unique after a player changes IGN
@@ -861,17 +852,6 @@ export function offerSpot(
   };
 }
 
-/** A claim from a session without a fresh live check keeps the proof already held for that IGN. */
-function keepProof(state: RoomState, offered: UserRef, actor: UserRef): UserRef {
-  const ign = actor.ign?.toLowerCase();
-  const proofs = [offered, ...(state.leader?.id === offered.id ? [state.leader] : [])].filter(
-    (u) => u.verified && u.ign?.toLowerCase() === ign
-  );
-  if (!ign || proofs.length === 0) return actor;
-  const verifiedWorld = actor.verifiedWorld ?? proofs.find((u) => u.verifiedWorld)?.verifiedWorld;
-  return { ...actor, verified: true, ...(verifiedWorld ? { verifiedWorld } : {}) };
-}
-
 export function claimSpot(
   state: RoomState,
   spotIndex: number,
@@ -906,7 +886,8 @@ export function claimSpot(
 
   const next = cloneState(state);
   const nextSpot = next.spots[spotIndex]!;
-  const seatedUser = isOfferedUser ? keepProof(state, offer.user, actor) : offer.user;
+  // The claimer was just checked live, so proof stored on the offer is not carried over
+  const seatedUser = isOfferedUser ? actor : offer.user;
   nextSpot.pendingOffer = null;
   nextSpot.occupant = seatedUser;
   nextSpot.seatedAt = now;
@@ -1312,11 +1293,13 @@ function dropAbsentClaim(state: RoomState): void {
 }
 
 /** bumpRevision re-reads the Leader from their room entry, so that entry must carry the proof. */
-function carryProof(entry: UserRef, proven: UserRef): void {
+function carryProof(state: RoomState, entry: UserRef, proven: UserRef): void {
   if (
     proven.verified &&
     proven.verifiedWorld &&
-    entry.ign?.toLowerCase() === proven.ign?.toLowerCase()
+    entry.ign?.toLowerCase() === proven.ign?.toLowerCase() &&
+    // Another device already holds this character's verified place
+    !findVerifiedTwin(state, { ...proven, id: entry.id })
   ) {
     entry.verified = true;
     entry.verifiedWorld = proven.verifiedWorld;
@@ -1355,7 +1338,7 @@ export function passLeader(
       // The resolved target was checked live, so it also revokes stale proof
       if (entry.ign?.toLowerCase() !== user.ign?.toLowerCase()) continue;
       if (user.verified) {
-        carryProof(entry, user);
+        carryProof(next, entry, user);
       } else {
         delete entry.verified;
         delete entry.verifiedWorld;
@@ -1433,7 +1416,7 @@ export function claimLeader(
   }
   const next = cloneState(state);
   const entry = findRoomUser(next, actor.id);
-  if (entry) carryProof(entry, actor);
+  if (entry) carryProof(next, entry, actor);
   setLeader(next, actor);
   next.pendingLeaderClaim = null;
   next.leaderClaimCooldownUntil = null;
@@ -1484,7 +1467,7 @@ function requestLeader(state: RoomState, actor: UserRef, now: number): StateOutc
   if (blocker) return { ok: false, error: blocker };
   const next = cloneState(state);
   const entry = findRoomUser(next, actor.id);
-  if (entry) carryProof(entry, actor);
+  if (entry) carryProof(next, entry, actor);
   const expiresAt = now + LEADER_CLAIM_TTL_MS;
   next.pendingLeaderClaim = { requester: { ...(entry ?? actor) }, requestedAt: now, expiresAt };
   bumpRevision(next, now, false);
@@ -1544,7 +1527,6 @@ export function expirePendingLeaderClaim(
     bumpRevision(next, now, false);
     return { state: next, changed: true, visualChanged: false };
   }
-  carryProof(entry, claim.requester);
   setLeader(next, entry);
   next.leaderClaimCooldownUntil = null;
   bumpRevision(next, now, true);
@@ -1791,19 +1773,35 @@ export function refreshUserInRoom(
     }
   }
 
-  if (next.leaderId === actor.id && (!next.leader || differs(next.leader))) {
-    next.leader = actor;
-    next.leaderName = actor.ign || actor.name;
+  // Snapshots are compared as they would be written, or a twin makes every refresh a new revision
+  const fallback = findRoomUser(state, actor.id) ?? actor;
+  if (next.leaderId === actor.id) {
+    const fresh = entryFor(next.leader ?? fallback);
+    if (!next.leader || differs(next.leader, fresh)) {
+      next.leader = fresh;
+      next.leaderName = fresh.ign || fresh.name;
+      changed = true;
+    }
+  }
+
+  const claim = next.pendingLeaderClaim;
+  if (claim?.requester.id === actor.id && differs(claim.requester, entryFor(claim.requester))) {
+    claim.requester = entryFor(claim.requester);
     changed = true;
   }
 
   const recent = next.recentPlayers?.find((u) => u.id === actor.id);
-  if (recent && differs(recent)) changed = true;
+  if (recent) {
+    // A portrait merged from an earlier entry under this IGN is not a change
+    const fresh = entryFor(recent);
+    const maplePhotoUrl = fresh.maplePhotoUrl ?? recent.maplePhotoUrl;
+    if (differs(recent, maplePhotoUrl ? { ...fresh, maplePhotoUrl } : fresh)) changed = true;
+  }
 
   if (!changed) return null;
   // Replaced rather than merged so revoked proof cannot survive; an unlinked player is forgotten
   forgetRecentPlayer(next, actor.id);
-  if (actor.ign) recordRecentPlayer(next, actor);
+  if (actor.ign) recordRecentPlayer(next, entryFor(recent ?? fallback));
   visualChanged ||= visibleQueueSignature(state) !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {

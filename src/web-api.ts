@@ -433,6 +433,11 @@ export async function releaseAllVerifiedIgnsForOwner(
 
 export type LeaderTarget = { targetUserId: string } | { targetUser: UserRef } | { error: string };
 
+/** Browser session IDs. Case-sensitive, so no other spelling slips past the `web_` checks. */
+function isWebUserId(id: unknown): id is string {
+  return typeof id === "string" && /^web_[A-Za-z0-9_-]{2,48}$/.test(id);
+}
+
 /** Web verification owners are `web:<browser id>`; that browser ID is the room user ID. */
 function ownerIdForUser(userId: string): string {
   return userId.startsWith("web_") ? `web:${userId}` : `discord:${userId}`;
@@ -476,19 +481,27 @@ export async function resolveLeaderTarget(
   }
 
   const rec = await lookupVerifiedIgn(env, canonical, state.world);
+  const lower = canonical.toLowerCase();
+  const roomUsers = [
+    ...state.spots.flatMap((s) => (s.occupant ? [s.occupant] : [])),
+    ...state.spots.flatMap((s) => (s.pendingOffer ? [s.pendingOffer.user] : [])),
+    ...state.queue.map((q) => q.user)
+  ];
   let id: string | undefined;
   if (rec) {
     const discordOwner = (rec.ownerIds ?? [rec.ownerId]).find((o) => o.startsWith("discord:"));
     id = discordOwner
       ? discordOwner.slice("discord:".length)
-      : known.find((u) => u.id.startsWith("web_") && isVerifiedOwner(rec, ownerIdForUser(u.id)))?.id;
+      : // A browser playing another character must not receive the role as that character
+        known.find(
+          (u) =>
+            u.id.startsWith("web_") &&
+            isVerifiedOwner(rec, ownerIdForUser(u.id)) &&
+            roomUsers.every((r) => r.id !== u.id || r.ign?.toLowerCase() === lower) &&
+            u.ign?.toLowerCase() === lower
+        )?.id;
   } else if ("ign" in input) {
-    const lower = canonical.toLowerCase();
-    const inRoom = [
-      ...state.spots.flatMap((s) => (s.occupant ? [s.occupant] : [])),
-      ...state.spots.flatMap((s) => (s.pendingOffer ? [s.pendingOffer.user] : [])),
-      ...state.queue.map((q) => q.user)
-    ].filter((u) => (u.ign || u.name).toLowerCase() === lower);
+    const inRoom = roomUsers.filter((u) => (u.ign || u.name).toLowerCase() === lower);
     const real = new Map(inRoom.filter((u) => !isPlaceholder(u)).map((u) => [u.id, u]));
     const [only] = real.values();
     // A guest of the same name, a second match or another world's account is too ambiguous
@@ -1310,10 +1323,11 @@ export async function handleWebApiRequest(
     const code = generateRoomCode();
     const doName = `web:${code}`;
     // `ign_`, `guest_` and Discord IDs are reserved; a new room may only be led by a browser ID
-    if (body.creator?.id && !/^web_[a-z0-9_-]{2,48}$/i.test(String(body.creator.id))) {
+    const rawCreatorId: unknown = body.creator?.id;
+    if (rawCreatorId != null && !isWebUserId(rawCreatorId)) {
       return jsonWithCors(request, { ok: false, error: "Invalid player session." }, 400);
     }
-    const creatorId = body.creator?.id || `web_${crypto.randomUUID().slice(0, 12)}`;
+    const creatorId = rawCreatorId ?? `web_${crypto.randomUUID().slice(0, 12)}`;
     const creator: UserRef = {
       id: creatorId,
       name: sanitizeLabel(rawIgn, 16) || "Player",
@@ -1555,12 +1569,18 @@ export async function handleWebApiRequest(
             400
           );
         }
-        const ownership = await resolveWebIgnOwnership(
-          env,
-          submittedIgn,
-          state.world,
-          verifiedToken
-        );
+        // Without a pass, a verified session keeping its IGN is checked against its own ownership
+        const stillOwns =
+          validTok.v === 1 &&
+          !verifiedToken &&
+          submittedIgn.toLowerCase() === (validTok.ign ?? validTok.name).toLowerCase() &&
+          isVerifiedOwner(
+            await lookupVerifiedIgn(env, submittedIgn, state.world),
+            ownerIdForUser(validTok.u)
+          );
+        const ownership = stillOwns
+          ? ({ ok: true, verified: true } as const)
+          : await resolveWebIgnOwnership(env, submittedIgn, state.world, verifiedToken);
         if (!ownership.ok) {
           return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
         }
@@ -1598,9 +1618,12 @@ export async function handleWebApiRequest(
       }
     } else if (canEstablishSession) {
       const rawIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
-      const rawId = String(body.actor?.id ?? "").trim();
-      if (!rawId || !/^web_[a-z0-9_-]{2,48}$/i.test(rawId)) {
+      const rawId: unknown = body.actor?.id;
+      if (!rawId) {
         return jsonWithCors(request, { ok: false, error: "Missing player session." }, 401);
+      }
+      if (!isWebUserId(rawId)) {
+        return jsonWithCors(request, { ok: false, error: "Invalid player session." }, 400);
       }
       const existingIds = new Set<string>();
       if (state.leaderId) existingIds.add(state.leaderId);
