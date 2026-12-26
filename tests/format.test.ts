@@ -1,6 +1,6 @@
 import { parseCustomId } from "../src/discord-security.ts";
 import { passLeader, removeUser, stepDownLeader } from "../src/state.ts";
-import { buildQueuePreferencePayload } from "../src/format.ts";
+import { buildLeaveChoicePayload, buildQueuePreferencePayload } from "../src/format.ts";
 import { describe, expect, it } from "vitest";
 import {
   buildAddGuestModal,
@@ -710,5 +710,43 @@ describe("closed board", () => {
     ]);
     expect(parseCustomId("mq:r1:reopen")).toEqual({ roomId: "r1", action: "reopen" });
     expect(JSON.stringify(buildBoardPayload({ ...room, status: "active" }).components)).not.toContain("Reopen Map");
+  });
+});
+
+describe("seated players who are also waiting", () => {
+  const room = () => {
+    const preset = resolvePreset("pd3")!;
+    const base = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Lead"), now: 1
+    });
+    return mustOk(joinQueue(base, u("1", "Lead"), 2));
+  };
+
+  it("omits their own spot from the queue dropdown", () => {
+    const state = room();
+    const panel = buildQueuePreferencePayload(state, "x", state.queue[0]!.preferredSpots, undefined, 3, "1");
+    const options = (panel.components[0]!.components as DiscordComponent[])[0]!.options as Array<{ label: string; value: string; default?: boolean }>;
+    expect(options.map((o) => o.value)).toEqual(["any", "1", "2", "3", "4"]);
+    expect(options.filter((o) => o.default).map((o) => o.label)).toEqual(["Any Other Spot (fastest)"]);
+  });
+
+  it("asks what to leave, and lists them once in Manage Players", () => {
+    const state = room();
+    const ids = JSON.stringify(buildLeaveChoicePayload(state, "1")!.components);
+    expect(ids).toContain("mq:r1:leave:queue");
+    expect(ids).toContain("mq:r1:leave:all");
+    expect(parseCustomId("mq:r1:leave:queue")).toEqual({ roomId: "r1", action: "leave", arg: "queue" });
+    expect(buildLeaveChoicePayload(mustOk(leaveRoom(state, "1", 3, "queue")), "1")).toBeNull();
+    const list = buildPlayerListPayload(state);
+    expect((list.components[0]!.components as DiscordComponent[])[0]!.options).toHaveLength(1);
+  });
+
+  it("gives the Leader a separate Cancel Offer button for a seated player", () => {
+    const state = mustOk(offerSpot(room(), 1, "1", false, 3, "1"));
+    const panel = JSON.stringify(buildPlayerPanelPayload(state, "1")!.components);
+    expect(panel).toContain("mq:r1:mp_off:");
+    expect(panel).toContain("mq:r1:mp_unoffer:");
+    expect(JSON.stringify(buildLeaveChoicePayload(state, "1"))).toContain("leave:offer");
   });
 });

@@ -97,22 +97,28 @@ export function buildQueuePreferencePayload(
   content: string,
   currentPrefs?: number[],
   webUrl?: string,
-  now: number = Date.now()
+  now: number = Date.now(),
+  /** The player choosing, so a seated one is not offered their own platform. */
+  userId?: string
 ): {
   flags: number;
   content: string;
   allowed_mentions: { parse: string[] };
   components: DiscordComponent[];
 } {
-  const prefSet = new Set(currentPrefs ?? []);
+  const own = userId ? state.spots.find((s) => s.occupant?.id === userId) : undefined;
+  const others = state.spots.filter((s) => s !== own);
+  const chosen = new Set(currentPrefs ?? []);
+  const anyChosen = chosen.size === 0 || (own !== undefined && others.every((s) => chosen.has(s.index)));
+  const prefSet = anyChosen ? new Set<number>() : chosen;
   const options: Array<{ label: string; value: string; description: string; default?: boolean }> = [
     {
-      label: "Any Spot (fastest)",
+      label: own ? "Any Other Spot (fastest)" : "Any Spot (fastest)",
       value: "any",
       description: "Queue for the first open platform",
-      default: prefSet.size === 0
+      default: anyChosen
     },
-    ...state.spots.map((s) => ({
+    ...others.map((s) => ({
       label: truncateCodePoints(`${s.index + 1} · ${s.label}`, 100),
       value: String(s.index),
       description: truncateCodePoints(
@@ -603,7 +609,38 @@ function listRoomPlayers(state: RoomState) {
       where: `Waitlist #${i + 1} · Wants: ${formatPreferredSpots(q.preferredSpots, state.spots)}`
     });
   });
-  return players;
+  const byId = new Map<string, (typeof players)[number]>();
+  for (const p of players) {
+    const seen = byId.get(p.user.id);
+    if (seen) seen.where = `${seen.where} · ${p.where}`;
+    else byId.set(p.user.id, p);
+  }
+  return [...byId.values()];
+}
+
+/** Asks a seated player who is also waiting what "Leave" should drop; null when it is unambiguous. */
+export function buildLeaveChoicePayload(state: RoomState, userId: string): EphemeralPanel | null {
+  const seated = state.spots.find((s) => s.occupant?.id === userId);
+  if (!seated) return null;
+  const offered = state.spots.find((s) => s.pendingOffer?.user.id === userId);
+  if (!offered && !state.queue.some((q) => q.user.id === userId)) return null;
+  const button = (scope: string, label: string, style: number): DiscordComponent => ({
+    type: 2,
+    style,
+    label,
+    custom_id: buildCustomId(state.roomId, "leave", scope)
+  });
+  const waiting = offered
+    ? `have an offer for **${offered.index + 1} · ${offered.label}**`
+    : "are in the waitlist";
+  return ephemeralPanel(`You're on **${seated.index + 1} · ${seated.label}** and ${waiting}. What should you leave?`, [
+    {
+      type: 1,
+      components: offered
+        ? [button("offer", "Pass on Offer Only", 2), button("all", "Leave Spot & Offer", 4)]
+        : [button("queue", "Leave Queue Only", 2), button("all", "Leave Spot & Queue", 4)]
+    }
+  ]);
 }
 
 /** Step 1 of Manage Players: pick anyone in the room. */
@@ -750,9 +787,9 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   );
 
   // Offering an occupied spot lines this player up before the current one leaves
-  if (!seated && !offered) {
+  if (!offered && (!seated || queuedIdx !== -1)) {
     const offerOptions = state.spots
-      .filter((s) => !s.pendingOffer)
+      .filter((s) => !s.pendingOffer && s !== seated)
       .map((s) => ({
         label: truncateCodePoints(
           `${s.index + 1} · ${s.label} (${s.occupant ? s.occupant.ign || s.occupant.name : "Open"})`,
@@ -781,7 +818,10 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   rows.push({
     type: 1,
     components: [
-      ...(seated || offered ? [button("mp_off", seated ? "Vacate Spot" : "Cancel Offer (removes player)", 2)] : []),
+      ...(seated ? [button("mp_off", "Vacate Spot", 2)] : []),
+      ...(offered
+        ? [button("mp_unoffer", seated ? "Cancel Offer" : "Cancel Offer (removes player)", 2)]
+        : []),
       ...(isLeaderPlayer(state, target) ? [] : [button("mp_lead", "👑 Pass Leader", 1)]),
       button("mp_remove", "Remove from Room", 4),
       { type: 2, style: 2, label: "← Back", custom_id: buildCustomId(state.roomId, "mp_back") }
@@ -790,8 +830,13 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
 
   const leaving =
     seated?.leavingAt != null ? ` · leaving <t:${Math.floor(seated.leavingAt / 1000)}:R>` : "";
+  const alsoWaiting = offered
+    ? ` · claiming **${offered.index + 1} · ${offered.label}**`
+    : queuedIdx !== -1
+      ? ` · waitlist **#${queuedIdx + 1}**`
+      : "";
   const where = seated
-    ? `currently on **${seated.index + 1} · ${seated.label}**${leaving}`
+    ? `currently on **${seated.index + 1} · ${seated.label}**${leaving}${alsoWaiting}`
     : offered
       ? `currently claiming **${offered.index + 1} · ${offered.label}**`
       : `Waitlist **#${queuedIdx + 1}**`;

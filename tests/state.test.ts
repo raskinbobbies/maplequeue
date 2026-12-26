@@ -1313,3 +1313,111 @@ describe("reopening a closed map", () => {
     expect(reopenRoom(closed, creator, true, closed.updatedAt + 24 * HOUR).ok).toBe(false);
   });
 });
+
+describe("seated players queueing for other spots", () => {
+  const prefsOf = (room: RoomState, id: string) => room.queue.find((q) => q.user.id === id)?.preferredSpots;
+  const spotOf = (room: RoomState, id: string) => room.spots.findIndex((s) => s.occupant?.id === id);
+
+  /** Leader on spot 1, "a" seated on spot 2 and waiting for any other spot. */
+  function hopRoom() {
+    let room = makeRoom(1000);
+    room = mustOk(joinQueue(room, u("a", "A"), 1001));
+    room = mustOk(seatOrMoveUser(room, "a", 1, "1", false, 2000));
+    return mustOk(joinQueue(room, u("a", "A"), 3000));
+  }
+
+  it("never queues a seated player for their own spot", () => {
+    let room = hopRoom();
+    expect(prefsOf(room, "a")).toEqual([0, 2, 3, 4]);
+    room = mustOk(updateQueuePreference(room, "a", [1, 3], 3100));
+    expect(prefsOf(room, "a")).toEqual([3]);
+    room = mustOk(updateQueuePreference(room, "a", [], 3200));
+    expect(prefsOf(room, "a")).toEqual([0, 2, 3, 4]);
+    room = mustOk(updateQueuePreference(room, "a", [0, 1, 2, 3, 4], 3300));
+    expect(prefsOf(room, "a")).toEqual([0, 2, 3, 4]);
+    expect(updateQueuePreference(room, "a", [1], 3400)).toMatchObject({ ok: false, error: expect.stringContaining("besides your current spot") });
+    expect(joinQueue(room, u("1", "BabyMilo"), 3500, [0])).toMatchObject({ ok: false });
+    expect(offerSpot(room, 1, "1", false, 3600, "a")).toMatchObject({ ok: false });
+  });
+
+  it("rejects a seated player on a one-spot map", () => {
+    const room = makeRoom();
+    room.spots = room.spots.slice(0, 1);
+    expect(joinQueue(room, u("1", "BabyMilo"), 2)).toEqual({ ok: false, error: "There are no other platforms to queue for." });
+  });
+
+  it("moves a claimant off their old spot, carrying times and keeping the old spot's pre-offer", () => {
+    let room = hopRoom();
+    room = mustOk(setSpotEta(room, 1, 30, "a", false, 4000));
+    const leavingAt = room.spots[1]!.leavingAt;
+    room = mustOk(joinQueue(room, u("b", "B"), 4100));
+    room = mustOk(joinQueue(room, u("c", "C"), 4200));
+    room = mustOk(seatOrMoveUser(room, "c", 2, "1", false, 4300));
+    room = mustOk(offerSpot(room, 2, "1", false, 5000, "a"));
+    room = mustOk(offerSpot(room, 1, "1", false, 5001, "b"));
+    expect(spotOf(room, "a")).toBe(1);
+    expect(prefsOf(room, "a")).toBeUndefined();
+    expect(room.queue.some((q) => q.user.id === "a")).toBe(false);
+
+    room = mustOk(claimSpot(room, 2, u("a", "A"), false, 6000));
+    expect(spotOf(room, "a")).toBe(2);
+    expect(room.spots[2]).toMatchObject({ seatedAt: 2000, spotSeatedAt: 6000, leavingAt, pendingOffer: null });
+    expect(room.spots[1]).toMatchObject({ occupant: null, seatedAt: null, leavingAt: null });
+    expect(room.spots[1]!.pendingOffer?.user.id).toBe("b");
+    expect(room.spotHistory!.map((e) => [e.ign, e.reason])).toEqual([["A", "moved"], ["C", "replaced"]]);
+  });
+
+  it("keeps a player seated when their offer is cancelled", () => {
+    const room = mustOk(offerSpot(hopRoom(), 2, "1", false, 5000, "a"));
+    for (const res of [removeUser(room, "a", "1", false, 6000, "offer"), leaveRoom(room, "a", 6000, "offer")]) {
+      const after = mustOk(res);
+      expect(spotOf(after, "a")).toBe(1);
+      expect(after.spots[2]!.pendingOffer).toBeNull();
+    }
+    const vacated = mustOk(removeUser(room, "a", "1", false, 6000, "seat"));
+    expect(spotOf(vacated, "a")).toBe(-1);
+    expect(vacated.spots[2]!.pendingOffer?.user.id).toBe("a");
+  });
+
+  it("scopes leaving to the queue, seat, offer or everything", () => {
+    const room = hopRoom();
+    const queueOnly = mustOk(leaveRoom(room, "a", 5000, "queue"));
+    expect([spotOf(queueOnly, "a"), queueOnly.queue.length]).toEqual([1, 0]);
+    const seatOnly = mustOk(leaveRoom(room, "a", 5000, "seat"));
+    expect([spotOf(seatOnly, "a"), seatOnly.queue.length]).toEqual([-1, 1]);
+    expect(leaveRoom(room, "a", 5000, "offer")).toMatchObject({ ok: false });
+    const all = mustOk(leaveRoom(room, "a", 5000));
+    expect([spotOf(all, "a"), all.queue.length]).toEqual([-1, 0]);
+
+    const preOffered = mustOk(joinQueue(room, u("b", "B"), 5100));
+    const offered = mustOk(offerSpot(preOffered, 1, "1", false, 5200, "b"));
+    expect(mustOk(leaveRoom(offered, "a", 5300, "seat")).spots[1]!.pendingOffer?.user.id).toBe("b");
+  });
+
+  it("updates the existing entry when the Leader moves a seated waiter to the waitlist", () => {
+    let room = mustOk(joinQueue(hopRoom(), u("b", "B"), 3500));
+    room = mustOk(moveToQueue(room, "a", [3], "1", false, 4000));
+    expect(room.queue.map((q) => q.user.id)).toEqual(["a", "b"]);
+    expect(room.queue[0]).toMatchObject({ joinedAt: 3000, preferredSpots: [3] });
+  });
+
+  it("drops the queue entry of anyone moved or swapped onto a spot they wanted", () => {
+    const moved = mustOk(seatOrMoveUser(hopRoom(), "a", 3, "1", false, 4000));
+    expect(moved.queue).toHaveLength(0);
+
+    let room = mustOk(updateQueuePreference(hopRoom(), "a", [3], 3100));
+    expect(prefsOf(mustOk(seatOrMoveUser(room, "a", 2, "1", false, 4000)), "a")).toEqual([3]);
+    room = mustOk(joinQueue(room, u("1", "BabyMilo"), 3200, [1]));
+    const swapped = mustOk(seatOrMoveUser(room, "a", 0, "1", false, 4000));
+    expect(spotOf(swapped, "1")).toBe(1);
+    expect(swapped.queue.map((q) => q.user.id)).toEqual(["a"]);
+  });
+
+  it("prunes seated waiters' choices when spots are edited", () => {
+    const resize = (room: RoomState, count: number) =>
+      mustOk(editSpots(room, room.spots.slice(0, count), "1", false, 4000));
+    expect(prefsOf(resize(hopRoom(), 3), "a")).toEqual([0, 2]);
+    const picky = mustOk(updateQueuePreference(hopRoom(), "a", [4], 3100));
+    expect(resize(picky, 3).queue).toHaveLength(0);
+  });
+});

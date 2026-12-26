@@ -191,6 +191,8 @@ const ACTIONS_WITH_SLUG = new Set([
   "mp_hand",
   "mp_queue",
   "mp_off",
+  "mp_unoffer",
+  "leave",
   "mp_lead",
   "mp_remove",
   "mp_eta"

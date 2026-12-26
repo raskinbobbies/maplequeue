@@ -1420,6 +1420,20 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     return { press, add, state, command, send, env };
   }
 
+  it("lets a seated player queue elsewhere and asks before Leave drops the seat", async () => {
+    const { press, state } = await setup();
+    const joined = await press("join");
+    expect(joined.data.content).toContain("Any Other Spot");
+    expect(JSON.stringify(joined.data.components)).not.toContain("1 · Top");
+    const choice = await press("leave");
+    expect(JSON.stringify(choice.data.components)).toContain("Leave Queue Only");
+    expect((await state()).queue).toHaveLength(2);
+    const picked = await press("leave:queue");
+    expect(picked.type).toBe(7);
+    expect((await state()).queue.map((q) => q.user.id)).toEqual(["u2"]);
+    expect((await state()).spots[0]!.occupant?.id).toBe("u1");
+  });
+
   it("offers a non-manager Request Leadership from Map Settings, and Keep Leader declines it", async () => {
     const { press, state } = await setup();
     const alias = (await state()).publicAliases!["u2"]!;

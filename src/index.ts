@@ -33,6 +33,7 @@ import {
   buildLauncherPayload,
   buildDiscordHelpText,
   buildLinkIgnModal,
+  buildLeaveChoicePayload,
   buildPlayerListPayload,
   buildPlayerPanelPayload,
   buildManagePanelPayload,
@@ -42,7 +43,7 @@ import {
   buildPassIgnModal,
   TYPE_IGN_VALUE
 } from "./format.ts";
-import { canManageRoom, resolveRealRoomUserId } from "./state.ts";
+import { canManageRoom, findVerifiedTwin, resolveRealRoomUserId } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
 import {
   IGN_RE,
@@ -1250,16 +1251,36 @@ async function handleComponent(
   const sourceMessageId = interaction.message?.id;
 
   if (parsed.roomId !== "launcher" && parsed.action === "leave") {
+    // A verified IGN may also leave the entry it made on the Web
+    const linked = (await requireLinkedActor(actor, env, interaction.guild_id)) ?? undefined;
+    const scope = (["all", "queue", "offer"] as const).find((s) => s === parsed.arg);
+    if (parsed.arg && !scope) return ephemeralReply("Invalid button payload.");
+    if (!scope) {
+      // A failed read throws, so a spot is never dropped on a guess
+      const state = await fetchRoomState(stub);
+      if (state && state.status === "active" && state.roomId === parsed.roomId) {
+        const own =
+          state.queue.some((q) => q.user.id === actor.id) ||
+          state.spots.some((s) => s.occupant?.id === actor.id || s.pendingOffer?.user.id === actor.id);
+        const userId = own || !linked ? actor.id : (findVerifiedTwin(state, linked)?.id ?? actor.id);
+        const choice = buildLeaveChoicePayload(state, userId);
+        if (choice) return Response.json({ type: 4, data: choice });
+      }
+    }
     const res = await sendRoomCommand(stub, {
       type: "leave",
       interactionId: interaction.id,
       roomId: parsed.roomId,
-      sourceMessageId,
+      // A choice button sits on the private panel, not on the board message
+      ...(scope ? { scope } : { sourceMessageId }),
       actorId: actor.id,
-      // A verified IGN may also leave the entry it made on the Web
-      actor: (await requireLinkedActor(actor, env, interaction.guild_id)) ?? undefined
+      actor: linked
     });
-    return ephemeralReply(res.reply);
+    if (!scope) return ephemeralReply(res.reply);
+    return Response.json({
+      type: 7,
+      data: { flags: DISCORD_EPHEMERAL, content: res.reply, allowed_mentions: { parse: [] }, components: [] }
+    });
   }
 
   // Read the room while the identity check runs; it is only looked at once that passes
@@ -1475,7 +1496,7 @@ async function handleComponent(
     return Response.json({ type: 7, data: subPanel });
   }
 
-  if (["mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_lead", "mp_remove"].includes(parsed.action)) {
+  if (["mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_unoffer", "mp_lead", "mp_remove"].includes(parsed.action)) {
     const targetUserId = parsed.arg;
     if (!targetUserId) return ephemeralReply("Invalid button payload.");
     const base = {
@@ -1505,6 +1526,8 @@ async function handleComponent(
       cmd = { type: "move_to_queue", preferredSpots: spotIndex === null ? [] : [spotIndex], ...base };
     } else if (parsed.action === "mp_off") {
       cmd = { type: "remove", scope: "seat", ...base };
+    } else if (parsed.action === "mp_unoffer") {
+      cmd = { type: "remove", scope: "offer", ...base };
     } else if (parsed.action === "mp_lead") {
       const { targetUserId: _picked, ...rest } = base;
       cmd = { type: "pass_leader", ...rest, ...(await leaderTarget(targetUserId)) };
@@ -1680,13 +1703,16 @@ async function handleComponent(
       const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod, verifyPass).catch(
         () => undefined
       );
+      const seated = state.spots.some((s) => s.occupant?.id === linkedActor.id);
       return Response.json({
         type: 4,
         data: buildQueuePreferencePayload(
           state,
-          `${res.reply}\nWant specific spot(s)? Pick below (or leave as **Any Spot**):`,
+          `${res.reply}\nWant specific spot(s)? Pick below (or leave as **${seated ? "Any Other Spot" : "Any Spot"}**):`,
           inQueue.preferredSpots,
-          webUrl
+          webUrl,
+          Date.now(),
+          linkedActor.id
         )
       });
     }

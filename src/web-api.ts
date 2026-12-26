@@ -1590,6 +1590,8 @@ export async function handleWebApiRequest(
       preferredSpots?: number[];
       spotIndex?: number | null;
       targetUserId?: string;
+      /** What `leave` / `remove` drops; everything when omitted. */
+      scope?: unknown;
       targetIgn?: unknown;
       guest?: { ign?: string; world?: string; maplePhotoUrl?: string | null };
       newCh?: number;
@@ -1798,6 +1800,15 @@ export async function handleWebApiRequest(
     }
     const authActor: UserRef = liveClaim ? { ...actor, ...liveClaim } : actor;
 
+    const scope = (["all", "seat", "queue", "offer"] as const).find((s) => s === body.scope);
+    if (
+      (body.action === "leave" || body.action === "remove") &&
+      body.scope !== undefined &&
+      !scope
+    ) {
+      return jsonWithCors(request, { ok: false, error: "Invalid scope." }, 400);
+    }
+
     const interactionId = `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
     let cmd: RoomCommand | null = null;
 
@@ -1843,7 +1854,8 @@ export async function handleWebApiRequest(
           interactionId,
           roomId: state.roomId,
           actorId: actor.id,
-          actor: authActor
+          actor: authActor,
+          scope
         };
         break;
       case "fill":
@@ -1952,6 +1964,7 @@ export async function handleWebApiRequest(
           interactionId,
           roomId: state.roomId,
           targetUserId: resolveRealRoomUserId(state, body.targetUserId),
+          scope,
           actorId: actor.id,
           actor: authActor,
           isMod

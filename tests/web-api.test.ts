@@ -2286,3 +2286,37 @@ describe("direct Web entry into Discord-opened rooms", () => {
     );
   });
 });
+
+describe("web seated spot-hopping", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("queues a seated player, cancels only their offer, and validates scope", async () => {
+    const env = { DISCORD_BOT_TOKEN: "secret" } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    const api = async (path: string, body: unknown, headers: Record<string, string> = {}) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms${path}`, { method: "POST", headers, body: JSON.stringify(body) }),
+        env
+      );
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const opened = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha" } });
+    const action = `/${opened.body.code}/action`;
+    const leader = { Authorization: `Bearer ${opened.body.sessionToken}` };
+    const me = opened.body.state.spots[0].occupant.id as string;
+
+    const joined = await api(action, { action: "join" }, leader);
+    expect(joined.body.state.queue[0].preferredSpots).toEqual([1, 2, 3, 4]);
+    await api(action, { action: "fill", spotIndex: 1, targetUserId: me }, leader);
+    expect((await api(action, { action: "remove", targetUserId: me, scope: "nope" }, leader)).status).toBe(400);
+    const cancelled = await api(action, { action: "remove", targetUserId: me, scope: "offer" }, leader);
+    expect(cancelled.body.state.spots[1].pendingOffer).toBeNull();
+    expect(cancelled.body.state.spots[0].occupant.id).toBe(me);
+
+    await api(action, { action: "join" }, leader);
+    const left = await api(action, { action: "leave", scope: "queue" }, leader);
+    expect(left.body.state.queue).toHaveLength(0);
+    expect(left.body.state.spots[0].occupant.id).toBe(me);
+  });
+});

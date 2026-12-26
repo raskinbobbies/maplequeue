@@ -29,6 +29,7 @@ import {
   generatePublicSalt,
   joinQueue,
   leaveRoom,
+  type LeaveScope,
   offerSpot,
   moveToQueue,
   opaqueRoomUserId,
@@ -133,6 +134,7 @@ export type RoomCommand =
       actorId: string;
       /** Live-checked identity, to leave an entry made on another device. */
       actor?: LeaderActor;
+      scope?: LeaveScope;
     }
   | {
       type: "fill";
@@ -224,7 +226,7 @@ export type RoomCommand =
       interactionId: string;
       roomId: string;
       targetUserId: string;
-      scope?: "seat" | "queue";
+      scope?: LeaveScope;
       actorId: string;
       /** Live-checked identity, for cross-device Leader matching. */
       actor?: UserRef;
@@ -3110,7 +3112,7 @@ export class MapRoomDO extends DurableObject<Env> {
         outcome = updateQueuePreference(current, cmd.actorId, cmd.preferredSpots, now);
         break;
       case "leave":
-        outcome = leaveRoom(current, cmd.actor ?? cmd.actorId, now);
+        outcome = leaveRoom(current, cmd.actor ?? cmd.actorId, now, cmd.scope);
         break;
       case "fill":
         outcome = offerSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now, cmd.targetUserId);
