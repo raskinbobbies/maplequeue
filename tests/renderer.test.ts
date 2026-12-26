@@ -64,7 +64,7 @@ describe("renderer and avatar fetcher", () => {
     const tallPng = await renderTacticalCardPng(tallRoom, avatars, {
       rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
     });
-    expect(readPngSize(tallPng)).toEqual({ width: 1280, height: 1000 });
+    expect(readPngSize(tallPng)).toEqual({ width: 1280, height: 1387 });
 
     // Tall minimap renders circular player avatar directly on the map with pixelated ClassicRank portrait
     const mapleRoom = createRoom({
@@ -116,7 +116,7 @@ describe("renderer and avatar fetcher", () => {
       now: 1000
     });
     const customPng = await renderTacticalCardPng(customRoom, new Map(), {});
-    expect(readPngSize(customPng)).toEqual({ width: 1280, height: 880 });
+    expect(readPngSize(customPng)).toEqual({ width: 1280, height: 1067 });
 
     // RS2 horizontal zone boxes dynamically track edited pin Y midpoints instead of hardcoded 25% bands
     const shiftedRs2 = createRoom({
@@ -647,5 +647,139 @@ describe("crowded avatars on a narrow shaft", () => {
     ]);
     expect(svg.match(/data-part="band"/g)).toHaveLength(2);
     expect(svg).not.toContain("#12345");
+  });
+});
+
+describe("tight mobile-first canvas", () => {
+  type Rect = [number, number, number, number];
+  const hit = (a: Rect, b: Rect) =>
+    a[0] < b[0] + b[2] - 0.2 && b[0] < a[0] + a[2] - 0.2 && a[1] < b[1] + b[3] - 0.2 && b[1] < a[1] + a[3] - 0.2;
+  const viewBox = (svg: string) => /viewBox="0 0 (\d+) (\d+)"/.exec(svg)!.slice(1).map(Number) as [number, number];
+  const circles = (svg: string, re: RegExp): Rect[] =>
+    Array.from(svg.matchAll(re), (m) => {
+      const [cx, cy, r] = m.slice(1).map(Number) as [number, number, number];
+      return [cx - r, cy - r, r * 2, r * 2];
+    });
+  const rects = (svg: string, re: RegExp): Rect[] => Array.from(svg.matchAll(re), (m) => m[1]!.split(" ").map(Number) as Rect);
+  const named = (n: number): UserRef => ({
+    ...u("70000000000000" + String(1000 + n), "WWWWWWWWWW" + String(10 + n)),
+    verified: true
+  });
+
+  /** Avatars, badges, anchor dots and labels of the map never cover each other or leave the card. */
+  function expectClearMap(svg: string): void {
+    const map = svg.slice(svg.indexOf('id="map-spots"'), svg.indexOf('id="queue-dock"'));
+    const [width, height] = viewBox(svg);
+    const avatars = circles(svg, /<clipPath id="tav-\d+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g);
+    const badges = circles(map, /<g data-avatar-badge="\d+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g);
+    const dots = circles(map, /<circle data-anchor-dot="\d+" cx="([\d.]+)" cy="([\d.]+)" r="(3)"/g);
+    const labels = rects(map, /data-box="([^"]+)"/g);
+    expect(avatars.length).toBeGreaterThan(0);
+    expect(badges).toHaveLength(avatars.length);
+    for (const group of [avatars, badges, labels]) {
+      group.forEach((a, i) => group.slice(i + 1).forEach((b) => expect(hit(a, b)).toBe(false)));
+    }
+    // A badge sits on its own avatar and on no other
+    badges.forEach((b, i) => avatars.forEach((a, j) => i !== j && expect(hit(b, a)).toBe(false)));
+    for (const label of labels) for (const other of [...avatars, ...badges]) expect(hit(label, other)).toBe(false);
+    for (const dot of dots) for (const box of [...avatars, ...badges, ...labels]) expect(hit(dot, box)).toBe(false);
+    for (const [x, y, w, h] of [...avatars, ...badges, ...labels]) {
+      expect(Math.min(x, y)).toBeGreaterThanOrEqual(0);
+      expect(x + w).toBeLessThanOrEqual(width);
+      expect(y + h).toBeLessThanOrEqual(height);
+    }
+  }
+
+  it.each(PRESET_SLUGS)("keeps %s clear with long names, with and without a dock", (slug) => {
+    const tall = resolvePreset(slug)!.aspect < 0.7; // rotting2, sleepy3 and sleepy4 are shafts
+    const room = busyRoom(slug);
+    room.spots.forEach((s, i) => {
+      s.occupant = named(i);
+      s.pendingOffer = null;
+    });
+    for (const queue of [room.queue, []]) {
+      room.queue = queue;
+      const svg = buildTacticalCardSvg(room, new Map(), {});
+      expect(viewBox(svg)).toEqual(tall ? [480, 520] : [540, 450]);
+      expect(svg).toContain(room.spots.length > 5 ? 'r="15.0"' : 'r="22.0"');
+      // The stage takes the height an empty dock gives up
+      const stageH = Number(/<clipPath id="stageClip"><rect x="7" y="7" width="\d+" height="(\d+)"/.exec(svg)![1]);
+      expect(stageH).toBe((tall ? 520 : 450) - 22 - (queue.length ? 54 : 38));
+      expectClearMap(svg);
+    }
+  });
+
+  it("keeps the crowded 8-spot Rotting Shaft II clear", () => {
+    const preset = resolvePreset("rotting2")!;
+    const room = busyRoom("rotting2");
+    room.spots = parseCustomPlatforms("Top 1, Top 2, Top 3, Top 4, Top 5, Top 6, Mid, Bot", preset).map((p, index) => ({
+      ...p,
+      index,
+      occupant: named(index),
+      seatedAt: 1000,
+      pendingOffer: null
+    }));
+    expectClearMap(buildTacticalCardSvg(room, new Map(), {}));
+  });
+
+  // Bit i of "offers" turns spot i's occupant into a pending offer; each fixture once overlapped
+  it.each([
+    ["pd3", 48],
+    ["dv2", 64],
+    ["tomb", 64],
+    ["rotting2", 48]
+  ] as const)("keeps 8-spot %s clear with pending offers and spot waiters", (slug, offers) => {
+    const room = busyRoom(slug);
+    room.spots = parseCustomPlatforms("Top 1, Top 2, Top 3, Top 4, Top 5, Top 6, Mid, Bot", resolvePreset(slug)!).map((p, index) => {
+      const offered = Boolean((offers >> index) & 1);
+      return {
+        ...p,
+        index,
+        occupant: offered ? null : named(index),
+        seatedAt: offered ? null : 1000,
+        pendingOffer: offered ? { user: named(index), offeredAt: 1000, expiresAt: 9000 } : null
+      };
+    });
+    room.queue = Array.from({ length: 24 }, (_, i) => ({ user: named(20 + i), joinedAt: i, preferredSpots: [i % 8] }));
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+    expect(rects(svg, /data-box="([^"]+)"/g)).toHaveLength(8);
+    expectClearMap(svg);
+  });
+
+  it("fits 5 dock waiters, a two-digit overflow and occupancy on the 480px canvas", () => {
+    const room = busyRoom("rotting2");
+    room.queue = Array.from({ length: 17 }, (_, i) => ({ user: named(20 + i), joinedAt: i }));
+    room.leaderId = room.queue[0]!.user.id;
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+    const dock = svg.slice(svg.indexOf('id="queue-dock"'));
+    const slots = rects(dock, /data-slot="([^"]+)"/g);
+    expect(slots).toHaveLength(5);
+    const pill = (attr: string): Rect =>
+      new RegExp(attr + '="[^"]*"><rect x="([\\d.]+)" y="([\\d.]+)" width="([\\d.]+)" height="([\\d.]+)"')
+        .exec(dock)!
+        .slice(1)
+        .map(Number) as Rect;
+    const all = [...slots, pill("data-dock-overflow"), pill("data-occupancy")];
+    all.forEach((a, i) => all.slice(i + 1).forEach((b) => expect(hit(a, b)).toBe(false)));
+    expect(all.at(-1)![0] + all.at(-1)![2]).toBeLessThanOrEqual(473);
+
+    // The leader's crown (path top 1.5, stroke 1) stays inside the dock
+    const crownY = Number(/translate\([\d.]+ ([\d.]+)\) scale\(0\.75\)">\s*<path d="M1 10/.exec(dock)![1]);
+    expect(crownY + (1.5 - 0.5) * 0.75).toBeGreaterThanOrEqual(slots[0]![1]);
+
+    // Every full 12-character name stays inside its own slot
+    const names = Array.from(dock.matchAll(/data-dock-name="[^"]*">(.*?)<\/g><\/g>/gs), (m) => m[1]!);
+    expect(names).toHaveLength(5);
+    names.forEach((glyphs, i) => {
+      const [x, , w] = slots[i]!;
+      const drawn = Array.from(glyphs.matchAll(/translate\(([\d.]+) [\d.]+\) scale\(([\d.]+)\)/g), (m) => [Number(m[1]), Number(m[2])]);
+      expect(drawn).toHaveLength(12);
+      expect(dock).toContain('data-dock-name="' + named(20 + i).name + '"');
+      for (const [gx, scale] of drawn) {
+        expect(scale!).toBeGreaterThanOrEqual(0.5);
+        expect(gx!).toBeGreaterThanOrEqual(x);
+        expect(gx! + 9.2 * scale!).toBeLessThanOrEqual(x + w);
+      }
+    });
   });
 });
