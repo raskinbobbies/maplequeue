@@ -296,6 +296,8 @@ function drawVerifiedRing(user: UserRef, cx: number, cy: number, r: number): str
 const displayName = (user: UserRef, fallback: string): string =>
   toGlyphText(user.ign || user.name, 12, fallback);
 
+const WAITER_NAME_MAX_W = 56; // a 12-character IGN at DOCK_MIN_SCALE
+
 function drawSpots(
   state: RoomState,
   avatars: Map<string, string>,
@@ -375,23 +377,31 @@ function drawSpots(
     const ign = user ? displayName(user, `P${i + 1}`) : "";
     const main = !user ? `${tag} · OPEN` : isPending ? `OFFERED: ${ign}` : ign;
 
-    // Tier 0 is full size, 1 a one-line pill, 2 also folds the waiter chips into "+N"
-    const layout = (tier: number) => {
-      const compact = tier > 0;
-      const chips = tier < 2 ? waiters.slice(0, MAX_VISUAL_SPOT_WAITERS) : [];
+    // Each chip slot widens to hold its own name, so short IGNs stay compact
+    const named = waiters.slice(0, MAX_VISUAL_SPOT_WAITERS).map((waiter) => {
+      const name = displayName(waiter.entry.user, "PLAYER");
+      const nameScale = fitTextScale(name, WAITER_NAME_MAX_W, 0.62, DOCK_MIN_SCALE);
+      const nameW = textWidth(name, nameScale) + 4;
+      return { ...waiter, name, nameScale, nameW, slotW: Math.max(chipW, Math.ceil(nameW) + 2) };
+    });
+
+    // A full-size pill, then a one-line pill, each trying chips beside it and then under it;
+    // then only the next in line, and last every waiter chip folded into "+N"
+    const layout = (compact: boolean, chipCount: number, stacked: boolean) => {
+      const chips = named.slice(0, chipCount);
       const extra = waiters.length - chips.length;
-      const chipsW = chips.length * chipW + (extra > 0 ? 24 : 0) + (waiters.length ? 4 : 0);
+      const rowW = chips.reduce((sum, c) => sum + c.slotW, 0) + (extra > 0 ? 24 : 0);
       // Chips stack crown, avatar and rank pill around their centre line
       const chipTop = chips.some((c) => c.entry.user.id === state.leaderId) ? chipR + 10 : chipR + 4;
-      const chipsH = chips.length ? chipTop + 15 : 0;
+      const chipsH = chips.length ? chipTop + 27 : 0;
       // Crowded boards get tighter pills, or their labels run out of room
       const mainScale = compact ? 0.72 : !user ? (dense ? 0.8 : 0.88) : isPending ? (dense ? 0.86 : 0.96) : dense ? 1.15 : 1.32;
       const twoLines = Boolean(user) && !compact;
       const tagScale = dense ? 0.68 : 0.76;
       const pillH = twoLines ? (dense ? 31 : 35) : compact ? 22 : 24;
       const pillW = Math.ceil(Math.max(textWidth(main, mainScale), twoLines ? textWidth(tag, tagScale) : 0)) + 31;
-      const w = pillW + chipsW;
-      const h = Math.max(pillH, chipsH);
+      const w = stacked ? Math.max(pillW, rowW) : pillW + rowW + (waiters.length ? 4 : 0);
+      const h = stacked ? pillH + 2 + chipsH : Math.max(pillH, chipsH);
       let candidates: Array<readonly [number, number]>;
       if (user) {
         const right = [cx + r + 6, cy - h / 2] as const;
@@ -409,13 +419,20 @@ function drawSpots(
         ];
       }
       const placed = placeBox(w, h, candidates, user ? [cx, cy] : [px, py], taken, bounds);
-      return { ...placed, mainScale, tagScale, twoLines, pillH, pillW, chips, extra, chipTop, chipsH };
+      return { ...placed, mainScale, tagScale, twoLines, pillH, pillW, chips, extra, chipTop, chipsH, stacked };
     };
-    // The last tier is kept even without free room: it covers the least
-    let fit = layout(0);
-    for (let tier = 1; !fit.free && tier <= 2; tier++) fit = layout(tier);
-    const { box: at, mainScale, tagScale, twoLines, pillH, pillW, chips, extra, chipTop, chipsH } = fit;
-    const pillY = at.y + (at.h - pillH) / 2;
+    // The last layout is kept even without free room: it covers the least
+    const all = named.length;
+    let fit = layout(false, all, false);
+    if (!fit.free && all) fit = layout(false, all, true);
+    if (!fit.free) fit = layout(true, all, false);
+    if (!fit.free && all) fit = layout(true, all, true);
+    if (!fit.free && all > 1) fit = layout(true, 1, false);
+    if (!fit.free && all) fit = layout(true, 1, true);
+    if (!fit.free) fit = layout(true, 0, false);
+    const { box: at, mainScale, tagScale, twoLines, pillH, pillW, chips, extra, chipTop, chipsH, stacked } = fit;
+    const pillY = stacked ? at.y : at.y + (at.h - pillH) / 2;
+    const rowY = stacked ? at.y + pillH + 2 : at.y + (at.h - chipsH) / 2;
     taken.push(at);
 
     if (user) {
@@ -457,10 +474,10 @@ function drawSpots(
       </g>`
     );
 
-    let chipX = at.x + pillW + 4;
+    let chipX = stacked ? at.x : at.x + pillW + 4;
     for (const waiter of chips) {
-      const acx = chipX + chipW / 2;
-      const acy = at.y + (at.h - chipsH) / 2 + chipTop;
+      const acx = chipX + waiter.slotW / 2;
+      const acy = rowY + chipTop;
       const av = drawCircularAvatar(
         images,
         `swav-${i}-${waiter.rank}`,
@@ -478,14 +495,17 @@ function drawSpots(
       labels.push(
         `<g data-waiter-spot="${i}" data-rank="${waiter.rank}">${av.body}${drawVerifiedRing(waiter.entry.user, acx, acy, chipR)}
           <rect x="${(acx - rankW / 2).toFixed(1)}" y="${(acy + 5).toFixed(1)}" width="${rankW.toFixed(1)}" height="10" rx="4" fill="#0d0f16" stroke="#59627a" stroke-width="0.8"/>
-          ${drawVectorText(rankLabel, acx, acy + 10, 0.6, "#ffffff", 2.1)}</g>`
+          ${drawVectorText(rankLabel, acx, acy + 10, 0.6, "#ffffff", 2.1)}
+          <g data-waiter-name="${waiter.name}"><rect x="${(acx - waiter.nameW / 2).toFixed(1)}" y="${(acy + 16).toFixed(1)}" width="${waiter.nameW.toFixed(1)}" height="11" rx="4" fill="#0d0f16" fill-opacity="0.92"/>${drawVectorText(waiter.name, acx, acy + 21.5, waiter.nameScale, "#ffffff", 2.1)}</g></g>`
       );
-      chipX += chipW;
+      chipX += waiter.slotW;
     }
     if (extra > 0) {
+      // Level with the avatars when chips show, otherwise centred on the pill
+      const overflowY = chips.length ? rowY + chipTop : pillY + pillH / 2;
       labels.push(
-        `<g data-waiter-spot="${i}" data-overflow="${extra}"><rect x="${chipX.toFixed(1)}" y="${(at.y + at.h / 2 - 9).toFixed(1)}" width="23" height="18" rx="9" fill="#2c3140" stroke="#59627a"/>
-          ${drawVectorText(`+${extra}`, chipX + 11.5, at.y + at.h / 2, 0.66, "#ffffff", 2)}</g>`
+        `<g data-waiter-spot="${i}" data-overflow="${extra}"><rect x="${chipX.toFixed(1)}" y="${(overflowY - 9).toFixed(1)}" width="23" height="18" rx="9" fill="#2c3140" stroke="#59627a"/>
+          ${drawVectorText(`+${extra}`, chipX + 11.5, overflowY, 0.66, "#ffffff", 2)}</g>`
       );
     }
   });
