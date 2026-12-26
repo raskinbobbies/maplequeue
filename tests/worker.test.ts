@@ -1374,7 +1374,9 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
       DISCORD_APPLICATION_ID: "app1"
     } as unknown as Env;
     env.MAP_ROOMS = createRoomNamespace(env);
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    // ClassicRank is down, except that it knows nobody called "Nobody"
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      Response.json({}, { status: String(input).includes("/characters/Nobody") ? 404 : 503 })));
     for (const [userId, ign] of [["u1", "BabyMilo"], ["u2", "Aimie"]]) {
       await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
         method: "PUT",
@@ -1548,6 +1550,7 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
       );
     expect((await submit("x y")).data.content).toContain("2–13");
     expect((await submit("Zed", "u2")).data.content).toContain("Only the current Leader");
+    expect((await submit("Nobody")).data.content).toContain('"Nobody" was not found in Windia');
     expect((await submit("Zed")).data.content).toContain("Leadership passed to **Zed**");
     expect((await state()).leaderId).toBe("ign_zed");
 

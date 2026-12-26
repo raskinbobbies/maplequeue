@@ -1439,9 +1439,12 @@ async function handleComponent(
   /** Guests and placeholders need resolving to whoever really holds that IGN. */
   const leaderTarget = async (userId: string) => {
     const state = await fetchRoomState(stub);
-    return state && canManageRoom(state, linkedActor, isMod)
-      ? resolveLeaderTarget(env, state, { userId })
-      : { targetUserId: userId };
+    const target =
+      state && canManageRoom(state, linkedActor, isMod)
+        ? await resolveLeaderTarget(env, state, { userId })
+        : null;
+    // Picking by ID never fails to resolve; only a typed IGN can be refused
+    return target && !("error" in target) ? target : { targetUserId: userId };
   };
 
   if (parsed.action === "mp_pick" || parsed.action === "mp_more" || parsed.action === "assign_user") {
@@ -2209,11 +2212,13 @@ async function handleModalSubmit(
       if (!canManageRoom(current, linkedActor, isMod)) {
         return "Only the current Leader or a Mod can pass leadership.";
       }
+      const target = await resolveLeaderTarget(env, current, { ign });
+      if ("error" in target) return target.error;
       const res = await sendRoomCommand(stub, {
         type: "pass_leader",
         interactionId: interaction.id,
         roomId,
-        ...(await resolveLeaderTarget(env, current, { ign })),
+        ...target,
         actorId: actor.id,
         actor: linkedActor,
         isMod

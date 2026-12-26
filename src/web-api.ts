@@ -28,10 +28,12 @@ import {
   LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR,
   LEADER_CLAIM_COOLDOWN_ERROR,
   LEADER_CLAIM_JOIN_ERROR,
+  LEADER_CLAIM_NONE_ERROR,
   LEADER_CLAIM_OWN_PENDING_ERROR,
   LEADER_CLAIM_PENDING_ERROR,
   LEADER_CLAIM_SEATED_ERROR,
   listKnownPlayers,
+  withProof,
   opaqueRoomUserId,
   resolveRealRoomUserId,
   serializeRoomForWeb
@@ -429,11 +431,17 @@ export async function releaseAllVerifiedIgnsForOwner(
   }
 }
 
-export type LeaderTarget = { targetUserId: string } | { targetUser: UserRef };
+export type LeaderTarget = { targetUserId: string } | { targetUser: UserRef } | { error: string };
+
+/** Web verification owners are `web:<browser id>`; that browser ID is the room user ID. */
+function ownerIdForUser(userId: string): string {
+  return userId.startsWith("web_") ? `web:${userId}` : `discord:${userId}`;
+}
 
 /**
- * Turns a picked player or a typed IGN into a `pass_leader` target. Real players pass by ID;
- * guests and unknown IGNs resolve to their verified Discord owner, else an `ign_*` placeholder.
+ * Turns a picked player or a typed IGN into a `pass_leader` target, re-checking ownership live.
+ * A typed IGN must exist on ClassicRank and goes to its verified owner; unproven, it only goes to
+ * the one player in the room using it, else an `ign_*` placeholder.
  */
 export async function resolveLeaderTarget(
   env: Env,
@@ -442,47 +450,65 @@ export async function resolveLeaderTarget(
 ): Promise<LeaderTarget> {
   const known = listKnownPlayers(state);
   const isPlaceholder = (u: UserRef): boolean => isGuestUserId(u.id) || isIgnUserId(u.id);
-  let ign: string;
-  let match: UserRef | undefined;
+  let canonical: string;
+  let photo: string | null;
   if ("userId" in input) {
     const userId = resolveRealRoomUserId(state, input.userId);
-    match = known.find((u) => u.id === userId);
-    if (!match || !isPlaceholder(match)) return { targetUserId: userId };
-    ign = match.ign || match.name;
-  } else {
-    ign = input.ign;
-    const sameIgn = known.filter((u) => u.ign?.toLowerCase() === ign.toLowerCase());
-    const real = sameIgn.find((u) => !isPlaceholder(u));
-    if (real) {
-      // Someone else may have proven this IGN since this player was seen
-      const rec = real.verified ? null : await lookupVerifiedIgn(env, ign, state.world);
-      if (!rec || isVerifiedOwner(rec, `discord:${real.id}`)) return { targetUserId: real.id };
+    const match = known.find((u) => u.id === userId);
+    if (!match) return { targetUserId: userId };
+    if (!isPlaceholder(match)) {
+      if (!match.ign) return { targetUserId: userId };
+      const rec = await lookupVerifiedIgn(env, match.ign, state.world);
+      return {
+        targetUser: withProof(match, state.world, isVerifiedOwner(rec, ownerIdForUser(userId)))
+      };
     }
-    match = sameIgn.find(isPlaceholder);
+    canonical = match.ign || match.name;
+    photo = match.maplePhotoUrl ?? null;
+  } else {
+    const seen = known.find((u) => u.ign?.toLowerCase() === input.ign.toLowerCase());
+    const lookup = await lookupClassicRankCharacter(input.ign, state.world, fetch, env.CLASSICRANK_API_KEY);
+    if (!lookup.ok && (lookup.reason === "not_found" || lookup.reason === "invalid_ign")) {
+      return { error: `Character "${input.ign}" was not found in ${state.world} on ClassicRank.` };
+    }
+    canonical = lookup.ok ? lookup.character.ign : seen?.ign || input.ign;
+    photo = seen?.maplePhotoUrl ?? (lookup.ok ? lookup.character.photoUrl : null);
   }
 
-  let canonical = match?.ign || ign;
-  let photo = match?.maplePhotoUrl ?? null;
-  // Players already on this map keep their casing and portrait
-  if (!match) {
-    const lookup = await lookupClassicRankCharacter(ign, state.world, fetch, env.CLASSICRANK_API_KEY);
-    if (lookup.ok) {
-      canonical = lookup.character.ign;
-      photo = lookup.character.photoUrl;
+  const rec = await lookupVerifiedIgn(env, canonical, state.world);
+  let id: string | undefined;
+  if (rec) {
+    const discordOwner = (rec.ownerIds ?? [rec.ownerId]).find((o) => o.startsWith("discord:"));
+    id = discordOwner
+      ? discordOwner.slice("discord:".length)
+      : known.find((u) => u.id.startsWith("web_") && isVerifiedOwner(rec, ownerIdForUser(u.id)))?.id;
+  } else if ("ign" in input) {
+    const lower = canonical.toLowerCase();
+    const inRoom = [
+      ...state.spots.flatMap((s) => (s.occupant ? [s.occupant] : [])),
+      ...state.spots.flatMap((s) => (s.pendingOffer ? [s.pendingOffer.user] : [])),
+      ...state.queue.map((q) => q.user)
+    ].filter((u) => (u.ign || u.name).toLowerCase() === lower);
+    const real = new Map(inRoom.filter((u) => !isPlaceholder(u)).map((u) => [u.id, u]));
+    const [only] = real.values();
+    // A guest of the same name, a second match or another world's account is too ambiguous
+    if (
+      real.size === 1 &&
+      !inRoom.some((u) => isGuestUserId(u.id)) &&
+      (!only!.world || only!.world === state.world)
+    ) {
+      id = only!.id;
     }
   }
-  const rec = await lookupVerifiedIgn(env, canonical, state.world);
-  const discordOwner = rec?.ownerIds?.find((id) => id.startsWith("discord:"));
-  return {
-    targetUser: {
-      id: discordOwner ? discordOwner.slice("discord:".length) : ignLeaderId(canonical),
-      name: canonical,
-      avatar: null,
-      ign: canonical,
-      maplePhotoUrl: photo,
-      ...(rec ? { verified: true, verifiedWorld: state.world } : {})
-    }
+  const base = id ? known.find((u) => u.id === id) : undefined;
+  const target: UserRef = {
+    id: id ?? ignLeaderId(canonical),
+    name: base?.name ?? canonical,
+    avatar: base?.avatar ?? null,
+    ign: canonical,
+    maplePhotoUrl: photo ?? base?.maplePhotoUrl ?? null
   };
+  return { targetUser: withProof(target, state.world, Boolean(rec)) };
 }
 
 /** The IGN this token still owns in this world, checked live; null when displaced or revoked. */
@@ -657,13 +683,14 @@ const ERROR_STATUS = new Map<string, number>([
   [LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR, 403],
   [LEADER_CLAIM_COOLDOWN_ERROR, 409],
   [LEADER_CLAIM_OWN_PENDING_ERROR, 409],
-  [LEADER_CLAIM_PENDING_ERROR, 409]
+  [LEADER_CLAIM_PENDING_ERROR, 409],
+  [LEADER_CLAIM_NONE_ERROR, 409]
 ]);
 
-/** `Number(null)` and `Number("")` are 0, so blanks are rejected explicitly. */
+/** Only real numbers: coercion would accept blanks, booleans and empty arrays. */
 function hasInvalidCoords(spots: ReadonlyArray<{ x?: unknown; y?: unknown } | null>): boolean {
   return spots.some((s) =>
-    [s?.x, s?.y].some((v) => v === null || v === "" || !Number.isFinite(Number(v)))
+    [s?.x, s?.y].some((v) => typeof v !== "number" || !Number.isFinite(v))
   );
 }
 
@@ -1282,10 +1309,11 @@ export async function handleWebApiRequest(
 
     const code = generateRoomCode();
     const doName = `web:${code}`;
-    const creatorId =
-      body.creator?.id && /^[a-z0-9_-]{4,40}$/i.test(body.creator.id)
-        ? body.creator.id
-        : `web_${crypto.randomUUID().slice(0, 12)}`;
+    // `ign_`, `guest_` and Discord IDs are reserved; a new room may only be led by a browser ID
+    if (body.creator?.id && !/^web_[a-z0-9_-]{2,48}$/i.test(String(body.creator.id))) {
+      return jsonWithCors(request, { ok: false, error: "Invalid player session." }, 400);
+    }
+    const creatorId = body.creator?.id || `web_${crypto.randomUUID().slice(0, 12)}`;
     const creator: UserRef = {
       id: creatorId,
       name: sanitizeLabel(rawIgn, 16) || "Player",
@@ -1556,9 +1584,17 @@ export async function handleWebApiRequest(
           name: validTok.name,
           avatar: null,
           ign: validTok.ign ?? validTok.name,
-          maplePhotoUrl: validTok.photo ?? null,
-          ...(validTok.v === 1 ? { verified: true } : {})
+          maplePhotoUrl: validTok.photo ?? null
         };
+      }
+      // `v` only records proof at issue time, so it is honoured only while ownership still holds
+      if (
+        validTok.v === 1 &&
+        !actor.verified &&
+        actor.ign &&
+        isVerifiedOwner(await lookupVerifiedIgn(env, actor.ign, state.world), ownerIdForUser(actor.id))
+      ) {
+        actor = { ...actor, verified: true, verifiedWorld: state.world };
       }
     } else if (canEstablishSession) {
       const rawIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
@@ -1633,16 +1669,6 @@ export async function handleWebApiRequest(
     // Stored entries only gain a verified world from a live check of their own IGN
     if (liveClaim && actor.ign?.toLowerCase() === liveClaim.ign.toLowerCase()) {
       actor = { ...actor, verified: true, verifiedWorld: state.world };
-    }
-    // A Discord-issued session carries no world, so re-check its proof before it takes a place
-    if (
-      (body.action === "join" || body.action === "adopt_guest") &&
-      actor.verified &&
-      !actor.verifiedWorld &&
-      actor.ign &&
-      isVerifiedOwner(await lookupVerifiedIgn(env, actor.ign, state.world), `discord:${actor.id}`)
-    ) {
-      actor = { ...actor, verifiedWorld: state.world };
     }
     const authActor: UserRef = liveClaim ? { ...actor, ...liveClaim } : actor;
 
@@ -1827,6 +1853,9 @@ export async function handleWebApiRequest(
           state,
           targetIgn !== undefined ? { ign: targetIgn } : { userId: body.targetUserId! }
         );
+        if ("error" in target) {
+          return jsonWithCors(request, { ok: false, error: target.error }, 400);
+        }
         cmd = {
           type: "pass_leader",
           interactionId,

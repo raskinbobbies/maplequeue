@@ -77,6 +77,8 @@ export interface RoomState {
   leader?: UserRef | null;
   pendingLeaderClaim?: LeaderClaim | null;
   leaderClaimCooldownUntil?: number | null;
+  /** Web serialization only: the Leader is a typed IGN that nobody holds by ID. */
+  leaderIsIgnPlaceholder?: boolean;
   /** Last distinct IGNs seen in this map room, most recent first. */
   recentPlayers?: UserRef[];
   spots: Spot[];

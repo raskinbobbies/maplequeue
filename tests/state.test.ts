@@ -13,8 +13,10 @@ import {
   expirePendingLeaderClaim,
   expirePendingOffers,
   expireRoom,
+  isLeaderPlayer,
   isRoomLeader,
   moveToQueue,
+  refreshUserInRoom,
   stepDownLeader,
   joinQueue,
   leaveRoom,
@@ -852,5 +854,91 @@ describe("cross-world and cross-device verified identity", () => {
     }
     expect(mustOk(leaveRoom(seated, discord, 2500)).spots[1]?.occupant).toBeNull();
     expect(mustOk(leaveRoom(queued, discord, 2500)).queue).toHaveLength(0);
+  });
+});
+
+describe("revocation, departures and takeover eligibility", () => {
+  const T = 1_000_000;
+  const player = (id: string, ign: string): UserRef => ({ id, name: ign, ign, avatar: null });
+  const proven = (id: string, ign: string): UserRef => ({
+    ...player(id, ign),
+    verified: true,
+    verifiedWorld: "Windia"
+  });
+  const recent = (room: RoomState, id: string) => room.recentPlayers?.find((entry) => entry.id === id);
+
+  it("treats proof without a world as no proof", () => {
+    const room = mustOk(joinQueue(makeRoom(T), { ...player("2", "Two"), verified: true }, T));
+    expect(room.queue[0]?.user.verified).toBeUndefined();
+  });
+
+  it("forgets an unlinked player and never resurrects revoked proof", () => {
+    let room = mustOk(joinQueue(makeRoom(T), proven("2", "Two"), T));
+    room = refreshUserInRoom(room, player("2", "Two"), T + 1)!.state!;
+    expect(recent(room, "2")).toBeDefined();
+    expect(recent(room, "2")?.verified).toBeUndefined();
+    room = refreshUserInRoom(room, { id: "2", name: "Two", avatar: null }, T + 2)!.state!;
+    expect(recent(room, "2")).toBeUndefined();
+    expect(mustOk(leaveRoom(room, "2", T + 3)).recentPlayers?.some((entry) => entry.id === "2")).toBe(false);
+  });
+
+  it("does not refresh a second device into a duplicate verified entry", () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    room = mustOk(joinQueue(room, proven("web_two", "Two"), T));
+    const refreshed = refreshUserInRoom(room, { ...proven("2", "Two"), name: "Renamed" }, T + 1)!.state!;
+    expect(refreshed.queue.filter((q) => q.user.verified)).toHaveLength(1);
+  });
+
+  it("keeps an early leaver among the recents of a busy room", () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("gone", "Gone"), T));
+    room = mustOk(leaveRoom(room, "gone", T));
+    for (let i = 0; i < 9; i++) room = mustOk(joinQueue(room, player(`p${i}`, `P${i}`), T + i));
+    expect(room.recentPlayers).toHaveLength(MAX_RECENT_PLAYERS);
+    expect(recent(room, "gone")).toBeDefined();
+    room = mustOk(removeUser(room, "p0", "1", false, T + 20));
+    expect(room.recentPlayers?.[0]?.id).toBe("p0");
+    expect(recent(room, "gone")).toBeDefined();
+  });
+
+  it("keeps a departed Discord member over an unverified web session using their IGN", () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    room = mustOk(leaveRoom(room, "2", T));
+    room = mustOk(joinQueue(room, player("web_fake", "Two"), T + 1));
+    expect(recent(room, "2")).toBeDefined();
+    expect(recent(room, "web_fake")).toBeUndefined();
+  });
+
+  it("drops a claim whose offer expired, and one whose requester lost eligibility", () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    room.spots[0]!.occupant = null;
+    const offered = structuredClone(room);
+    offered.queue = [];
+    offered.spots[1]!.pendingOffer = { user: player("2", "Two"), offeredAt: T, expiresAt: T + 10 };
+    const claimed = mustOk(claimLeader(offered, player("2", "Two"), false, T));
+    expect(expirePendingOffers(claimed, T + 10)?.pendingLeaderClaim).toBeNull();
+
+    // Requested from the waitlist of an empty map, then someone else sat down
+    const waiting = mustOk(claimLeader(room, player("2", "Two"), false, T));
+    waiting.spots[0]!.occupant = player("3", "Three");
+    const done = expirePendingLeaderClaim(waiting, T + LEADER_CLAIM_TTL_MS);
+    expect(done.state.leaderId).toBe("1");
+    expect(done.state.pendingLeaderClaim).toBeNull();
+  });
+
+  it("starts a new Leader without the previous cooldown", () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    room.leaderClaimCooldownUntil = T + LEADER_CLAIM_COOLDOWN_MS;
+    expect(mustOk(passLeader(room, "2", "1", false, T)).leaderClaimCooldownUntil).toBeNull();
+  });
+
+  it("crowns a placeholder Leader's guest, never an unproven web session", () => {
+    const room = makeRoom(T);
+    room.leaderId = "ign_two";
+    room.leader = player("ign_two", "Two");
+    expect(isLeaderPlayer(room, player("web_fake", "Two"))).toBe(false);
+    expect(isLeaderPlayer(room, player("guest_two", "Two"))).toBe(true);
+    expect(isLeaderPlayer(room, proven("web_two", "Two"))).toBe(true);
+    expect(isLeaderPlayer(room, { ...player("2", "Two"), world: "Windia" })).toBe(true);
+    expect(isLeaderPlayer(room, { ...player("2", "Two"), world: "Zenith" })).toBe(false);
   });
 });
