@@ -24,6 +24,7 @@ import {
   canManageRoom,
   isStaleDiscordCode,
   ETA_FORBIDDEN_ERROR,
+  REOPEN_FORBIDDEN_ERROR,
   ETA_STALE_ERROR,
   findVerifiedTwin,
   formatLeavingIn,
@@ -730,6 +731,7 @@ export function sanitizeWebReply(reply: string, ...states: RoomState[]): string 
 
 const ERROR_STATUS = new Map<string, number>([
   [ETA_FORBIDDEN_ERROR, 403],
+  [REOPEN_FORBIDDEN_ERROR, 403],
   [LEADER_CLAIM_SEATED_ERROR, 403],
   [LEADER_CLAIM_JOIN_ERROR, 403],
   [LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR, 403],
@@ -1614,7 +1616,11 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
     }
     const { state } = (await stateRes.json()) as { state: RoomState | null };
-    if (!state || state.status !== "active" || (!doName.startsWith("web:") && isStaleDiscordCode(state, code))) {
+    if (
+      !state ||
+      (state.status !== "active" && body.action !== "reopen") ||
+      (!doName.startsWith("web:") && isStaleDiscordCode(state, code))
+    ) {
       return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
     }
 
@@ -2100,6 +2106,16 @@ export async function handleWebApiRequest(
         };
         break;
       }
+      case "reopen":
+        cmd = {
+          type: "reopen",
+          interactionId,
+          roomId: state.roomId,
+          actorId: actor.id,
+          actor: authActor,
+          isMod
+        };
+        break;
       case "close":
         cmd = {
           type: "close",
@@ -2127,7 +2143,8 @@ export async function handleWebApiRequest(
     // A no-op adopt_guest changes nothing, so it must not register the caller anywhere
     const mutated = result.ok && (body.action !== "adopt_guest" || result.adopted === true);
     const hasRoomSession = Boolean(validTok || (canEstablishSession && mutated));
-    if (mutated && result.state) {
+    // A reopen relists itself inside the room, which also settles who holds the code
+    if (mutated && result.state && body.action !== "reopen") {
       const updateDir = upsertDirectoryEntry(
         env,
         result.state,

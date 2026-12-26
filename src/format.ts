@@ -516,6 +516,19 @@ function renderBoard(
       type: 10,
       content: "_This map queue has ended._"
     });
+    if (state.status === "closed") {
+      containerChildren.push({
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 2, // Secondary
+            label: "Reopen Map",
+            custom_id: buildCustomId(state.roomId, "reopen")
+          }
+        ]
+      });
+    }
   }
 
   // 8 spot Sections + map image lands at 41: fold the footer into the block above it,

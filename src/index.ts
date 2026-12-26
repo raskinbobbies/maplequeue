@@ -1782,6 +1782,19 @@ async function handleComponent(
     return ephemeralReply(res.reply);
   }
 
+  if (parsed.action === "reopen") {
+    const res = await sendRoomCommand(stub, {
+      type: "reopen",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      sourceMessageId,
+      actorId: actor.id,
+      actor: linkedActor,
+      isMod
+    });
+    return ephemeralReply(res.reply);
+  }
+
   return ephemeralReply("Unknown action.");
 }
 

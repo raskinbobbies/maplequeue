@@ -226,6 +226,7 @@ const ACTIONS_NO_ARG = new Set([
   "rmq",
   "leadsel",
   "close",
+  "reopen",
   "pick",
   "custom",
   "attach",

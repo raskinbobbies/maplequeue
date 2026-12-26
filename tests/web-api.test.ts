@@ -15,6 +15,7 @@ import {
   buildSignedWebRoomUrl,
   claimVerifiedIgn,
   lookupVerifiedIgn,
+  lookupDirectoryEntry,
   releaseAllVerifiedIgnsForOwner,
   releaseVerifiedIgn,
   resolveLeaderTarget,
@@ -1834,6 +1835,88 @@ describe("direct Web entry into Discord-opened rooms", () => {
       }
     });
   }
+
+  it("reopens a closed board from the Web for the Leader only", async () => {
+    const { api, code, request, closeBoard, rawState, discordSession, verified, env, sockets } = await setup();
+    const sent: string[] = [];
+    sockets.push({ send: ((p: string) => sent.push(p)) as unknown as () => void, close: () => {} });
+    const member = await discordSession(MEMBER, "Bravo");
+    const leader = await discordSession(LEADER, "Alpha");
+    const proof = await verified("Alpha", "web:web_alpha");
+    // A visit with both records the Leader's proof on the board
+    await request(code, { headers: { ...leader, ...proof } });
+    await closeBoard();
+
+    for (const [headers, canManage] of [
+      [leader, true],
+      [await discordSession(MEMBER, "Bravo", { m: 1 }), true],
+      [proof, true],
+      [member, false],
+      [{}, false]
+    ] as const) {
+      const got = await request(code, { headers });
+      expect(got.body).toMatchObject({ canManage, state: { status: "closed" } });
+    }
+
+    const refused = await api({ action: "reopen" }, member);
+    expect(refused.status).toBe(403);
+    expect((await api({ action: "join", actor: { id: "web_new", ign: "Newbie" } })).status).toBe(404);
+    expect((await rawState()).status).toBe("closed");
+
+    const reopened = await api({ action: "reopen" }, leader);
+    expect(reopened.body).toMatchObject({ ok: true, canManage: true, state: { status: "active", roomId: "r1" } });
+    expect(JSON.parse(sent.at(-1)!).state.status).toBe("active");
+    expect(await lookupDirectoryEntry(env, code)).toMatchObject({
+      status: "active", doName: "g1:c1", expiresAt: (await rawState()).expiresAt
+    });
+    expect((await api({ action: "reopen" }, leader)).body.ok).toBe(false);
+  });
+
+  it("never lets a superseded board's button reopen the newer room", async () => {
+    const { postBoard, closeBoard, command, rawState } = await setup();
+    await closeBoard();
+    await postBoard("r2");
+    const reopen = async (roomId: string, n: number) =>
+      (await (await command({
+        type: "reopen", interactionId: `re-${n}`, roomId, sourceMessageId: "900000000000000001",
+        actorId: LEADER, isMod: true
+      })).json()) as { ok: boolean; reply: string };
+
+    expect(await reopen("r1", 1)).toMatchObject({ ok: false, reply: "That board is from an older map session." });
+    expect(await rawState()).toMatchObject({ roomId: "r2", status: "active" });
+    await command({ type: "close", interactionId: "close-r2", roomId: "r2", actorId: LEADER, isMod: true });
+    expect((await reopen("r1", 2)).ok).toBe(false);
+    expect((await rawState()).status).toBe("closed");
+    expect((await reopen("r2", 3)).ok).toBe(true);
+  });
+
+  it("takes a new code on reopen when another room holds the old one", async () => {
+    const { env, code, closeBoard, command, rawState } = await setup();
+    await closeBoard();
+    const before = await lookupDirectoryEntry(env, code);
+    // Stands in for another channel holding the code: the next claim is refused
+    const realGet = env.MAP_ROOMS.get.bind(env.MAP_ROOMS);
+    let taken = false;
+    env.MAP_ROOMS.get = ((name: never) => {
+      const real = realGet(name);
+      if (String(name) !== "global:web_directory") return real;
+      return {
+        fetch: async (url: string, init?: RequestInit) => {
+          if (url.endsWith("/directory/claim") && !taken) {
+            taken = true;
+            return Response.json({ claimed: false });
+          }
+          return real.fetch(url, init);
+        }
+      };
+    }) as typeof env.MAP_ROOMS.get;
+
+    await command({ type: "reopen", interactionId: "re", roomId: "r1", actorId: LEADER, isMod: true });
+    const reopened = await rawState();
+    expect(reopened.webCode).not.toBe(code);
+    expect(await lookupDirectoryEntry(env, reopened.webCode!)).toMatchObject({ doName: "g1:c1", status: "active" });
+    expect(await lookupDirectoryEntry(env, code)).toEqual(before);
+  });
 
   it("checks a Discord room code inside the object before accepting a socket", async () => {
     const { env, code, openBoard, closeBoard, rawState, accepted, hooks, stub } = await setup();
