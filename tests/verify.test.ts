@@ -362,7 +362,31 @@ describe("verified IGN co-ownership across Web and Discord", () => {
     } as unknown as Env;
     env.MAP_ROOMS = createRoomNamespace(env);
 
-    const state = { discordVerified: [] as unknown[], ref: "", whispered: false };
+    const state = {
+      discordVerified: [] as unknown[],
+      ref: "",
+      name: "Alpha",
+      whispered: false,
+      portrait: true,
+      failClaims: false
+    };
+    const commands: Array<{ type: string; actor?: { verified?: boolean } }> = [];
+    const rooms = env.MAP_ROOMS;
+    env.MAP_ROOMS = {
+      idFromName: (n: string) => n,
+      get: (n: string) => {
+        const room = rooms.get(n as never);
+        return {
+          fetch: async (url: string, init?: RequestInit) => {
+            if (url.endsWith("/command")) commands.push(JSON.parse(String(init?.body)));
+            if (state.failClaims && init?.method === "PUT" && url.endsWith("/verified-ign")) {
+              return Response.json({ ok: false, error: "Claim failed." }, { status: 500 });
+            }
+            return room.fetch(url, init);
+          }
+        };
+      }
+    } as unknown as DurableObjectNamespace;
     const edits: Reply[] = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -371,7 +395,9 @@ describe("verified IGN co-ownership across Web and Discord", () => {
         return Response.json({ id: "m1" });
       }
       if (url.includes("/api/v1/characters/")) {
-        return Response.json({ data: { world: "windia", name: "Alpha", photo: "https://classicrank.com/photos/1.png" } });
+        const name = url.includes("/characters/Beta") ? "Beta" : "Alpha";
+        const photo = state.portrait ? "https://classicrank.com/photos/1.png" : null;
+        return Response.json({ data: { world: "windia", name, photo } });
       }
       if (url.includes("/verify/discord/")) return Response.json({ data: state.discordVerified });
       if (url.endsWith("/verify")) state.ref = (JSON.parse(String(init?.body)) as { ref: string }).ref;
@@ -379,7 +405,7 @@ describe("verified IGN co-ownership across Web and Discord", () => {
         data: {
           status: state.whispered ? "verified" : "pending",
           code,
-          name: "Alpha",
+          name: state.name,
           world: "windia",
           ref: state.ref,
           scanner: "Scanner"
@@ -448,10 +474,9 @@ describe("verified IGN co-ownership across Web and Discord", () => {
       expect(done.status).toBe("verified");
       return done.verifiedToken!;
     };
-    const owners = async () => {
-      const res = await env.MAP_ROOMS.get("global:web_directory" as never).fetch(
-        "https://room.internal/verified-ign?ign=alpha&world=Windia"
-      );
+    const directory = () => env.MAP_ROOMS.get("global:web_directory" as never);
+    const owners = async (ign = "alpha") => {
+      const res = await directory().fetch(`https://room.internal/verified-ign?ign=${ign}&world=Windia`);
       const data = (await res.json()) as { record: { ownerIds: string[] } | null };
       return data.record?.ownerIds.sort() ?? [];
     };
@@ -459,30 +484,30 @@ describe("verified IGN co-ownership across Web and Discord", () => {
       const res = await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile?userId=42");
       return ((await res.json()) as { profile: { verified?: boolean } | null }).profile;
     };
-    return { env, state, slash, link, modal, press, web, webVerify, owners, profile };
+    return { env, state, commands, directory, slash, link, modal, press, web, webVerify, owners, profile };
   }
 
   it("auto-verifies Discord on a web-verified IGN, and each side releases independently", async () => {
     const { state, link, slash, web, webVerify, owners, profile } = await setup();
-    const token = await webVerify("web:one");
+    const token = await webVerify("web:first");
     state.discordVerified = [{ name: "Alpha", world: "windia" }];
     expect((await link()).content).toContain("✓ Auto-verified via ClassicRank!");
     expect((await profile())?.verified).toBe(true);
-    expect(await owners()).toEqual(["discord:42", "web:one"]);
+    expect(await owners()).toEqual(["discord:42", "web:first"]);
 
     await web("release", { verifiedToken: token });
     expect(await owners()).toEqual(["discord:42"]);
-    await webVerify("web:one");
+    await webVerify("web:first");
     await slash("deletedata");
-    expect(await owners()).toEqual(["web:one"]);
+    expect(await owners()).toEqual(["web:first"]);
   });
 
   it("lets a second browser verify a Discord-verified IGN, while strangers stay blocked", async () => {
     const { env, state, link, webVerify, owners } = await setup();
     state.discordVerified = [{ name: "Alpha", world: "windia" }];
     await link();
-    const token = await webVerify("web:two");
-    expect(await owners()).toEqual(["discord:42", "web:two"]);
+    const token = await webVerify("web:second");
+    expect(await owners()).toEqual(["discord:42", "web:second"]);
     const status = await worker.fetch(
       new Request("https://queue.maplelounge.app/api/web/verify/status?ign=Alpha&world=Windia", {
         headers: { Authorization: `Bearer ${token}` }
@@ -514,7 +539,7 @@ describe("verified IGN co-ownership across Web and Discord", () => {
     "offers Verify & Link from %s, then links through the whisper check",
     async (via) => {
       const { link, modal, press, webVerify, owners, profile, state } = await setup();
-      await webVerify("web:one");
+      await webVerify("web:first");
 
       const blocked = await (via === "slash" ? link() : modal());
       expect(blocked.content).toContain("✓ Verified");
@@ -529,9 +554,54 @@ describe("verified IGN co-ownership across Web and Discord", () => {
       state.whispered = true;
       expect((await press(`mq:verify:check:${code}`)).content).toContain("Verified Alpha (Windia)");
       expect((await profile())?.verified).toBe(true);
-      expect(await owners()).toEqual(["discord:42", "web:one"]);
+      expect(await owners()).toEqual(["discord:42", "web:first"]);
     }
   );
+
+  it("drops the verified badge from a displaced Discord owner", async () => {
+    const { state, link, press, directory, commands } = await setup();
+    state.discordVerified = [{ name: "Alpha", world: "windia" }];
+    await link();
+    const joinedVerified = async () => {
+      await press("mq:r1:join");
+      return commands.filter((c) => c.type === "join").at(-1)?.actor?.verified;
+    };
+    expect(await joinedVerified()).toBe(true);
+    await directory().fetch("https://room.internal/verified-ign", {
+      method: "PUT",
+      body: JSON.stringify({ ign: "Alpha", world: "Windia", ownerId: "discord:7" })
+    });
+    expect(await joinedVerified()).toBeUndefined();
+  });
+
+  it("keeps the old IGN owned when the new claim fails", async () => {
+    const { state, link, press, owners } = await setup();
+    state.discordVerified = [{ name: "Alpha", world: "windia" }];
+    await link();
+    state.name = "Beta";
+    await press("mq:verify:claim:w_Beta");
+    state.whispered = true;
+    state.failClaims = true;
+    expect((await press(`mq:verify:check:${code}`)).content).toBe("Claim failed.");
+    expect(await owners()).toEqual(["discord:42"]);
+
+    state.failClaims = false;
+    await press(`mq:verify:check:${code}`);
+    expect(await owners("beta")).toEqual(["discord:42"]);
+    expect(await owners()).toEqual([]);
+  });
+
+  it("stores a whispered proof even when ClassicRank has no portrait", async () => {
+    const { state, press, owners, profile } = await setup();
+    await press("mq:verify:claim:w_Alpha");
+    state.whispered = true;
+    state.portrait = false;
+    const reply = await press(`mq:verify:check:${code}`);
+    expect(reply.content).toContain("now **✓ Verified** to your Discord account");
+    expect(reply.content).toContain("/map ign");
+    expect(await owners()).toEqual(["discord:42"]);
+    expect(await profile()).toBeNull();
+  });
 
   it("treats any listed owner as an owner and falls back to ownerId", () => {
     const rec = { ign: "Alpha", world: "Windia" as const, ownerId: "web:b", ownerIds: ["web:b", "discord:1"], verifiedAt: 0 };

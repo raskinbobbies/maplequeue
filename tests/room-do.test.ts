@@ -1287,6 +1287,7 @@ describe("MapRoomDO verified IGN co-ownership", () => {
     const base = Date.now() - 1000;
     await claim(roomDo, "discord:1", base);
     for (let i = 1; i <= 6; i++) await claim(roomDo, `web:${i}`, base + i);
+    expect(await owners(roomDo)).toEqual(["discord:1", "web:2", "web:3", "web:4", "web:5", "web:6"]);
     const res = await claim(roomDo, "discord:2", base + 10);
     expect(res.record?.ownerId).toBe("discord:2");
     expect(await owners(roomDo)).toEqual(["discord:2", "web:2", "web:3", "web:4", "web:5", "web:6"]);

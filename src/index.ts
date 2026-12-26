@@ -303,11 +303,15 @@ async function requireLinkedActor(
 ): Promise<UserRef | null> {
   const profile = await fetchUserProfile(env, guildId, actor.id);
   if (!profile || !profile.ign) return null;
+  // The saved flag can be stale: another account may have proven the character since
+  const verified =
+    profile.verified &&
+    isVerifiedOwner(await lookupVerifiedIgn(env, profile.ign, profile.world), `discord:${actor.id}`);
   return {
     ...actor,
     ign: profile.ign,
     maplePhotoUrl: profile.photoUrl,
-    ...(profile.verified ? { verified: true } : {})
+    ...(verified ? { verified: true } : {})
   };
 }
 
@@ -506,14 +510,15 @@ async function completeDiscordVerification(
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const ownerId = `discord:${actor.id}`;
   const prev = await fetchUserProfile(env, guildId, actor.id);
+  const claimed = await claimVerifiedIgn(env, profile.ign, profile.world, ownerId);
+  if (!claimed.ok) return claimed;
+  // Release the old character only once the new one is held
   if (
     prev?.verified &&
     (prev.ign.toLowerCase() !== profile.ign.toLowerCase() || prev.world !== profile.world)
   ) {
     await releaseVerifiedIgn(env, prev.ign, prev.world, ownerId);
   }
-  const claimed = await claimVerifiedIgn(env, profile.ign, profile.world, ownerId);
-  if (!claimed.ok) return claimed;
   await saveUserProfile(env, guildId, {
     ...profile,
     verified: true,
@@ -575,9 +580,16 @@ async function linkProvenCharacter(
 ): Promise<VerifyReply> {
   let profile = await fetchUserProfile(env, guildId, actor.id);
   if (profile?.ign?.toLowerCase() !== ign.toLowerCase() || profile.world !== world) {
+    // Store the proof first, so a failed portrait lookup cannot lose it
+    const claimed = await claimVerifiedIgn(env, ign, world, `discord:${actor.id}`);
+    if (!claimed.ok) return { content: claimed.error, components: [] };
     const lookup = await lookupClassicRankCharacter(ign, world, fetch, env.CLASSICRANK_API_KEY);
-    // Keep the buttons so the same check can be retried
-    if (!lookup.ok) return { content: lookupFailureText(lookup.reason, ign, world) };
+    if (!lookup.ok) {
+      return {
+        content: `**${ign}** (${world}) is now **✓ Verified** to your Discord account, but it isn't linked yet. ${lookupFailureText(lookup.reason, ign, world)}\nRun \`/map ign\` once ClassicRank has the character portrait and is available.`,
+        components: []
+      };
+    }
     const c = lookup.character;
     profile = {
       userId: actor.id,
