@@ -1293,6 +1293,26 @@ describe("MapRoomDO verified IGN co-ownership", () => {
     expect(await owners(roomDo)).toEqual(["discord:2", "web:2", "web:3", "web:4", "web:5", "web:6"]);
   });
 
+  it("adds a delegated owner only while the delegating owner still holds the character", async () => {
+    const roomDo = new MapRoomDO(createSqliteState().state, env);
+    const delegated = (ownerId: string) =>
+      roomDo.fetch(
+        new Request("https://room.internal/verified-ign", {
+          method: "PUT",
+          body: JSON.stringify({ ign: "Alpha", world: "Windia", ownerId, requireOwnerId: "discord:1" })
+        })
+      );
+    await claim(roomDo, "discord:1");
+    expect((await delegated("web:1")).status).toBe(200);
+    expect(await owners(roomDo)).toEqual(["discord:1", "web:1"]);
+
+    // Revocation landing between link creation and redemption
+    const [, late] = await Promise.all([claim(roomDo, "discord:2"), delegated("web:2")]);
+    expect(late.status).toBe(403);
+    expect(await late.json()).toMatchObject({ code: "HANDOFF_REVOKED" });
+    expect(await owners(roomDo)).toEqual(["discord:2", "web:1"]);
+  });
+
   it("releases one owner, all of an owner's claims, or the whole character", async () => {
     const roomDo = new MapRoomDO(createSqliteState().state, env);
     await claim(roomDo, "discord:1");

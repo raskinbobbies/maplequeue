@@ -1172,7 +1172,7 @@ describe("Discord ClassicRank verification", () => {
       send(2, { name: "map", options: [{ name, type: 1, options }] });
     const link = () => slash("ign", [{ name: "name", type: 3, value: "Alpha" }]);
     const press = (action: string) => send(3, { custom_id: `mq:verify:${action}:${code}` });
-    return { profiles, claims, sentCmds, calls, edits, upstream, send, slash, link, press };
+    return { profiles, claims, sentCmds, calls, edits, upstream, send, slash, link, press, room };
   }
 
   const originalFetch = globalThis.fetch;
@@ -1248,12 +1248,25 @@ describe("Discord ClassicRank verification", () => {
     expect(verified.length).toBeLessThanOrEqual(512);
   });
 
+  it("adds a handoff pass to the Join Queue and Map Settings web links", async () => {
+    const { upstream, link, send, room } = await setup();
+    upstream.discord = () => Response.json({ data: [{ name: "Alpha", world: "windia" }] });
+    await link();
+    room.queue.push({ user: { id: "42", name: "Alpha", avatar: null }, joinedAt: Date.now() });
+    room.leaderId = "42";
+    for (const action of ["join", "manage"] as const) {
+      const res = await send(3, { custom_id: buildCustomId("room1", action) });
+      expect(res.data?.flags).toBe(64);
+      expect(JSON.stringify(res.data?.components)).toMatch(/#queue\/[a-z0-9]+\?t=[^&"]+&vp=mlh1\./);
+    }
+  });
+
   it("verifies instantly from /map verify", async () => {
     const { upstream, link, slash, edits, claims } = await setup();
     await link();
     upstream.start = () => Response.json({ data: { status: "verified", via: "classicrank", name: "Alpha" } });
     expect((await slash("verify")).type).toBe(5);
-    expect(edits.at(-1)?.content).toBe("✓ **Alpha** (Windia) verified instantly via ClassicRank!");
+    expect(edits.at(-1)?.content).toBe("✓ **Alpha** (Windia) verified instantly via ClassicRank!\nKeep this link private (expires in 5m).");
     expectSyncButton(edits.at(-1)?.components);
     expect(claims.get("alpha")?.ownerId).toBe("discord:42");
   });

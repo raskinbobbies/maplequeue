@@ -142,7 +142,7 @@ function expandWebPayload(raw: unknown): Partial<WebRoomTokenPayload> | null {
     u,
     name: name ?? ign,
     ign,
-    photo: typeof photo === "string" && !photo.includes("://") ? PHOTO_PREFIX + photo : photo,
+    photo: typeof photo === "string" && photo.length > 0 && !photo.includes("://") ? PHOTO_PREFIX + photo : photo,
     v,
     m,
     exp
@@ -308,6 +308,29 @@ export function buildWebRoomUrl(code: string, token?: string, verifyPassToken?: 
   return withPass.length <= DISCORD_LINK_URL_MAX ? withPass : url;
 }
 
+/**
+ * Sign a room token into a link button URL. Over Discord's limit, shed bytes in order:
+ * compact encoding, then the portrait, then the handoff pass, then the token itself.
+ */
+export async function buildSignedWebRoomUrl(
+  payload: WebRoomTokenPayload,
+  secret: string,
+  verifyPassToken?: string
+): Promise<string> {
+  const variants: Array<[WebRoomTokenPayload, boolean]> = [
+    [payload, false],
+    [payload, true],
+    [{ ...payload, photo: null }, true]
+  ];
+  for (const pass of verifyPassToken ? [verifyPassToken, undefined] : [undefined]) {
+    for (const [claims, compact] of variants) {
+      const url = buildWebRoomUrl(payload.code, await signWebToken(claims, secret, compact), pass);
+      if (url.length <= DISCORD_LINK_URL_MAX && (!pass || url.includes("&vp="))) return url;
+    }
+  }
+  return buildWebRoomUrl(payload.code);
+}
+
 export function buildWebSyncPassUrl(handoffToken: string): string {
   return `${WEB_APP_ORIGIN}/#sync-pass=${encodeURIComponent(handoffToken)}`;
 }
@@ -349,16 +372,16 @@ export async function claimVerifiedIgn(
   ign: string,
   world: World,
   ownerId: string,
-  force = false
-): Promise<{ ok: true; record: VerifiedIgnRecord } | { ok: false; error: string }> {
+  options: { force?: boolean; requireOwnerId?: string } = {}
+): Promise<{ ok: true; record: VerifiedIgnRecord } | { ok: false; error: string; status: number }> {
   const res = await getDirectoryStub(env).fetch("https://room.internal/verified-ign", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ign, world, ownerId, verifiedAt: Date.now(), force })
+    body: JSON.stringify({ ign, world, ownerId, verifiedAt: Date.now(), ...options })
   });
   const data = (await res.json()) as { ok?: boolean; record?: VerifiedIgnRecord; error?: string };
   if (!res.ok || !data.ok || !data.record) {
-    return { ok: false, error: data.error ?? "IGN is already verified by another player." };
+    return { ok: false, error: data.error ?? "IGN is already verified by another player.", status: res.status };
   }
   return { ok: true, record: data.record };
 }
@@ -652,27 +675,30 @@ async function redeemVerifyHandoff(request: Request, env: Env): Promise<Response
   if (!payload) {
     return fail(
       401,
-      "This sync link has expired or is invalid. Click Sync ✓ to Website in Discord to get a fresh one.",
+      "This sync link has expired or is invalid. Run /map verify in Discord for a fresh link.",
       "HANDOFF_EXPIRED"
     );
   }
-  // Ownership may have been released or taken over since the link was made
-  const rec = await lookupVerifiedIgn(env, payload.ign, payload.w);
-  if (!rec || !isVerifiedOwner(rec, `discord:${payload.d}`)) {
-    return fail(403, "That Discord account is no longer verified for this character.", "HANDOFF_REVOKED");
+  // Ownership may have been released or taken over since the link was made, so the
+  // directory checks the Discord owner and adds the browser in one transaction
+  const claimed = await claimVerifiedIgn(env, payload.ign, payload.w, ownerId, {
+    requireOwnerId: `discord:${payload.d}`
+  }).catch(() => null);
+  if (claimed && !claimed.ok && claimed.status === 403) return fail(403, claimed.error, "HANDOFF_REVOKED");
+  if (!claimed?.ok) {
+    return fail(503, "IGN verification is temporarily unavailable. Please try again shortly.", "VERIFY_UNAVAILABLE");
   }
-  const claimed = await claimVerifiedIgn(env, rec.ign, rec.world, ownerId);
-  if (!claimed.ok) return fail(409, claimed.error);
-  const { verifiedAt } = claimed.record;
-  const verifiedToken = await signWebVerifiedPass(env, ownerId, claimed.record, verifiedAt + VERIFIED_PASS_TTL_MS);
-  const lookup = await lookupClassicRankCharacter(rec.ign, rec.world, fetch, env.CLASSICRANK_API_KEY).catch(
+  const { record } = claimed;
+  const { verifiedAt } = record;
+  const verifiedToken = await signWebVerifiedPass(env, ownerId, record, verifiedAt + VERIFIED_PASS_TTL_MS);
+  const lookup = await lookupClassicRankCharacter(record.ign, record.world, fetch, env.CLASSICRANK_API_KEY).catch(
     () => null
   );
   const character = lookup?.ok ? lookup.character : null;
   return jsonWithCors(request, {
     ok: true,
-    ign: rec.ign,
-    world: rec.world,
+    ign: record.ign,
+    world: record.world,
     verifiedToken,
     verifiedAt,
     photoUrl: character?.photoUrl ?? null,

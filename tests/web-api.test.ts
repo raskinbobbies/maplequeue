@@ -12,6 +12,7 @@ import {
   signWebToken,
   verifyWebToken,
   buildWebRoomUrl,
+  buildSignedWebRoomUrl,
   claimVerifiedIgn,
   lookupVerifiedIgn,
   releaseAllVerifiedIgnsForOwner,
@@ -898,6 +899,69 @@ describe("Discord to web verified IGN handoff", () => {
     await claimVerifiedIgn(env, "Alpha", "Windia", "discord:2");
     expect((await redeem({ token: link, ownerId: "web:abcd1" })).status).toBe(403);
     expect(await owners()).toEqual(["discord:2"]);
+  });
+
+  it("reports a directory outage as 503, not as revocation", async () => {
+    const { env, token, redeem } = await setup();
+    const link = await token();
+    for (const fetch of [
+      async () => new Response("boom", { status: 500 }),
+      async () => {
+        throw new Error("unreachable");
+      }
+    ]) {
+      env.MAP_ROOMS = { idFromName: (n: string) => n, get: () => ({ fetch }) } as unknown as DurableObjectNamespace;
+      const res = await redeem({ token: link, ownerId: "web:abcd1" });
+      expect(res).toMatchObject({ status: 503, body: { code: "VERIFY_UNAVAILABLE" } });
+    }
+  });
+
+  it("does not add the browser when revocation lands just before the claim", async () => {
+    const { env, token, redeem, owners } = await setup();
+    const rooms = env.MAP_ROOMS;
+    env.MAP_ROOMS = {
+      idFromName: (n: string) => n,
+      get: (n: string) => ({
+        fetch: async (url: string, init?: RequestInit) => {
+          const room = rooms.get(n as never);
+          if (init?.method === "PUT" && String(init.body).includes("requireOwnerId")) {
+            await room.fetch(`https://room.internal/verified-ign?ownerId=discord:1&all=1`, { method: "DELETE" });
+          }
+          return room.fetch(url, init);
+        }
+      })
+    } as unknown as DurableObjectNamespace;
+    expect((await redeem({ token: await token(), ownerId: "web:abcd1" })).status).toBe(403);
+    expect(await owners()).toEqual([]);
+  });
+
+  it("keeps every signed room link within Discord's limit at maximum input sizes", async () => {
+    const id = "1234567890123456789";
+    const pass = await signVerifyHandoffToken(
+      { d: id, ign: "Abcdefghijklm", w: "Windia", exp: Date.now() + 60_000 },
+      "secret"
+    );
+    for (const version of ["2026-12-21%2015%3A38%3A52", "f".repeat(64), "f".repeat(300)]) {
+      const claims = {
+        code: "dcabcdefghij",
+        doName: `${id}:${id}`,
+        r: id,
+        u: id,
+        name: "Abcdefghijklm",
+        ign: "Abcdefghijklm",
+        photo: `https://classicrank.com/photos/1017171.png?v=${version}`,
+        v: 1 as const,
+        m: 1 as const,
+        exp: Date.now() + WEB_TOKEN_TTL_MS
+      };
+      for (const vp of [pass, undefined]) {
+        const url = new URL(await buildSignedWebRoomUrl(claims, "secret", vp));
+        expect(url.href.length).toBeLessThanOrEqual(512);
+        const params = new URLSearchParams(url.hash.split("?")[1]);
+        expect(params.get("vp")).toBe(vp ?? null);
+        expect(await verifyWebToken(params.get("t"), "secret")).toMatchObject({ u: id, ign: "Abcdefghijklm" });
+      }
+    }
   });
 
   it("shares the per-IP verify rate limit", async () => {

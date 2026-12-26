@@ -1628,6 +1628,7 @@ export class MapRoomDO extends DurableObject<Env> {
         ownerId?: string;
         verifiedAt?: number;
         force?: boolean;
+        requireOwnerId?: string;
       };
       const ign = String(b?.ign ?? "").trim();
       const world = b?.world === "Zenith" ? "Zenith" : "Windia";
@@ -1636,8 +1637,10 @@ export class MapRoomDO extends DurableObject<Env> {
       const ignLower = ign.toLowerCase();
       const verifiedAt = typeof b.verifiedAt === "number" ? b.verifiedAt : Date.now();
       // Callers only claim after the player proved control of the character
-      this.ctx.storage.transactionSync(() => {
-        this.verifiedOwnerRows(ignLower, world);
+      const granted = this.ctx.storage.transactionSync(() => {
+        const current = this.verifiedOwnerRows(ignLower, world);
+        // A delegated claim is only as good as the owner it is delegated from
+        if (b.requireOwnerId && !current.some((row) => row.owner_id === b.requireOwnerId)) return false;
         if (b.force) {
           this.ctx.storage.sql.exec(
             "DELETE FROM verified_ign_owners WHERE ign_lower = ? AND world = ?",
@@ -1677,7 +1680,14 @@ export class MapRoomDO extends DurableObject<Env> {
             );
           }
         }
+        return true;
       });
+      if (!granted) {
+        return Response.json(
+          { ok: false, code: "HANDOFF_REVOKED", error: "That Discord account is no longer verified for this character." },
+          { status: 403 }
+        );
+      }
       const ownerIds = this.verifiedOwnerRows(ignLower, world).map((r) => r.owner_id);
       return Response.json({ ok: true, record: { ign, world, ownerId, ownerIds, verifiedAt } });
     }

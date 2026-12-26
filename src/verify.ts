@@ -558,7 +558,7 @@ export async function verifyVerifyHandoffToken(
   secret: string,
   now = Date.now()
 ): Promise<VerifyHandoffPayload | null> {
-  if (!token || !secret || !token.startsWith(HANDOFF_PREFIX)) return null;
+  if (!token || !secret || token.length > 512 || !token.startsWith(HANDOFF_PREFIX)) return null;
   const parts = token.slice(HANDOFF_PREFIX.length).split(".");
   if (parts.length !== 2) return null;
   const [payloadB64, sigB64] = parts as [string, string];
