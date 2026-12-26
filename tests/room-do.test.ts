@@ -1,3 +1,4 @@
+import { createSqliteState } from "./shims/sqlite-state.ts";
 import { describe, expect, it, vi } from "vitest";
 import { MapRoomDO } from "../src/room-do.ts";
 import { resolvePreset } from "../src/presets.ts";
@@ -293,6 +294,8 @@ function makeMockDOState(
         }
         return { toArray: () => [] };
       }
+      // Verified IGN storage is exercised against real SQLite below
+      if (q.includes("VERIFIED_IGN")) return { toArray: () => [] };
       throw new Error(`Unhandled SQL in test shim: ${query}`);
     }
   };
@@ -1239,5 +1242,77 @@ describe("MapRoomDO select-menu aliases", () => {
     );
     expect(await res.json()).toMatchObject({ ok: true });
     expect((await read()).queue).toHaveLength(0);
+  });
+});
+
+describe("MapRoomDO verified IGN co-ownership", () => {
+  const env = { DISCORD_BOT_TOKEN: "t" } as never;
+  const call = async (roomDo: MapRoomDO, method: string, query = "", body?: unknown) => {
+    const res = await roomDo.fetch(
+      new Request(`https://room.internal/verified-ign${query}`, {
+        method,
+        ...(body ? { body: JSON.stringify(body) } : {})
+      })
+    );
+    return (await res.json()) as { record?: { ownerId: string; ownerIds: string[] } | null };
+  };
+  const alpha = "?ign=alpha&world=Windia";
+  const claim = (roomDo: MapRoomDO, ownerId: string, verifiedAt = Date.now(), force = false) =>
+    call(roomDo, "PUT", "", { ign: "Alpha", world: "Windia", ownerId, verifiedAt, force });
+  const owners = async (roomDo: MapRoomDO) =>
+    (await call(roomDo, "GET", alpha)).record?.ownerIds.sort() ?? [];
+
+  it("migrates legacy single-owner rows once, so a released owner stays released", async () => {
+    const { state, sql } = createSqliteState();
+    sql.exec(
+      "CREATE TABLE verified_igns (ign_lower TEXT NOT NULL, world TEXT NOT NULL, ign TEXT NOT NULL, owner_id TEXT NOT NULL, verified_at INTEGER NOT NULL, PRIMARY KEY (ign_lower, world))"
+    );
+    sql.exec(
+      "INSERT INTO verified_igns VALUES (?, ?, ?, ?, ?)",
+      "alpha",
+      "Windia",
+      "Alpha",
+      "web:old",
+      Date.now()
+    );
+    const first = new MapRoomDO(state, env);
+    expect(await owners(first)).toEqual(["web:old"]);
+    expect(sql.exec("SELECT * FROM verified_igns").toArray()).toHaveLength(0);
+    await call(first, "DELETE", `${alpha}&ownerId=web:old`);
+    expect(await owners(new MapRoomDO(state, env))).toEqual([]);
+  });
+
+  it("keeps one Discord owner and at most five web owners", async () => {
+    const roomDo = new MapRoomDO(createSqliteState().state, env);
+    const base = Date.now() - 1000;
+    await claim(roomDo, "discord:1", base);
+    for (let i = 1; i <= 6; i++) await claim(roomDo, `web:${i}`, base + i);
+    expect(await owners(roomDo)).toEqual(["discord:1", "web:2", "web:3", "web:4", "web:5", "web:6"]);
+    const res = await claim(roomDo, "discord:2", base + 10);
+    expect(res.record?.ownerId).toBe("discord:2");
+    expect(await owners(roomDo)).toEqual(["discord:2", "web:2", "web:3", "web:4", "web:5", "web:6"]);
+  });
+
+  it("releases one owner, all of an owner's claims, or the whole character", async () => {
+    const roomDo = new MapRoomDO(createSqliteState().state, env);
+    await claim(roomDo, "discord:1");
+    await claim(roomDo, "web:1");
+    await call(roomDo, "DELETE", `${alpha}&ownerId=web:1`);
+    expect(await owners(roomDo)).toEqual(["discord:1"]);
+    await claim(roomDo, "web:1");
+    await call(roomDo, "DELETE", "?ownerId=discord:1&all=1");
+    expect(await owners(roomDo)).toEqual(["web:1"]);
+    await claim(roomDo, "discord:1");
+    await call(roomDo, "DELETE", `${alpha}&force=1`);
+    expect(await owners(roomDo)).toEqual([]);
+  });
+
+  it("prunes expired owners and replaces everyone on a forced claim", async () => {
+    const roomDo = new MapRoomDO(createSqliteState().state, env);
+    await claim(roomDo, "web:stale", 1);
+    await claim(roomDo, "discord:1");
+    expect(await owners(roomDo)).toEqual(["discord:1"]);
+    await claim(roomDo, "web:forced", Date.now(), true);
+    expect(await owners(roomDo)).toEqual(["web:forced"]);
   });
 });

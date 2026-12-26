@@ -15,6 +15,8 @@ import {
 import { parseCustomId } from "../src/discord-security.ts";
 import type { Env, PresetSpot, RoomState } from "../src/types.ts";
 
+import { createRoomNamespace } from "./shims/sqlite-state.ts";
+
 describe("MapleLounge Web Queue API", () => {
   it("handles presets, CORS, standalone web room lifecycle, per-spot queueing, and Discord-synced token auth", async () => {
     const rooms = new Map<string, RoomState>();
@@ -601,7 +603,7 @@ describe("MapleLounge ClassicRank whisper verification API", () => {
       const started = await post("start", who);
       return { ...who, code, checkToken: String(started.body.checkToken) };
     };
-    return { claims, calls, upstream, post, begin };
+    return { claims, calls, upstream, post, begin, env };
   }
 
   it("starts a check with the canonical IGN, or issues a token when ClassicRank already verified it", async () => {
@@ -617,13 +619,35 @@ describe("MapleLounge ClassicRank whisper verification API", () => {
     expect(instant.body).toMatchObject({ status: "verified", via: "classicrank", ign: "Alpha" });
     expect(instant.body.verifiedToken).toBeTruthy();
 
-    expect((await post("start", { ...who, ownerId: "web:someoneelse" })).status).toBe(409);
+    // An IGN verified elsewhere can still be proven by whisper
+    upstream.start = () => Response.json({ data: record() }, { status: 201 });
+    expect(await post("start", { ...who, ownerId: "web:someoneelse" })).toMatchObject({
+      status: 200,
+      body: { status: "pending", code }
+    });
+  });
+
+  it("refuses an instant pass without a whisper for an IGN someone else owns", async () => {
+    const { upstream, post, env } = setup();
+    env.MAP_ROOMS = createRoomNamespace(env);
+    const directory = env.MAP_ROOMS.get("global:web_directory" as never);
+    await directory.fetch("https://room.internal/verified-ign", {
+      method: "PUT",
+      body: JSON.stringify({ ign: "Alpha", world: "Windia", ownerId: "discord:1" })
+    });
+    upstream.start = () => Response.json({ data: { status: "verified", name: "Alpha" } });
+    const res = await post("start", who);
+    expect(res.status).toBe(409);
+    expect(res.body.verifiedToken).toBeUndefined();
+    const stored = await directory.fetch("https://room.internal/verified-ign?ign=alpha&world=Windia");
+    expect(await stored.json()).toMatchObject({ record: { ownerIds: ["discord:1"] } });
   });
 
   it("rejects web callers posing as a Discord owner and reports a missing Scanner", async () => {
     const { upstream, post, calls } = setup();
     for (const path of ["start", "poll", "swap"]) {
       expect((await post(path, { ...who, code, ownerId: "discord:123456" })).status).toBe(400);
+      expect((await post(path, { ...who, code, ownerId: "zzz:1" })).status).toBe(400);
     }
     expect((await post("poll", { ...who, code: "nope" })).status).toBe(400);
     expect(calls).toHaveLength(0);

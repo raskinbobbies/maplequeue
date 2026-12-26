@@ -23,6 +23,7 @@ import {
   serializeRoomForWeb
 } from "./state.ts";
 import {
+  isVerifiedOwner,
   signVerifiedIgnToken,
   VERIFIED_PASS_TTL_MS,
   verifyVerifiedIgnToken,
@@ -362,7 +363,7 @@ async function resolveWebIgnOwnership(
   const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
   if (
     tok &&
-    tok.ownerId === rec.ownerId &&
+    isVerifiedOwner(rec, tok.ownerId) &&
     tok.world === rec.world &&
     tok.ign.toLowerCase() === rec.ign.toLowerCase()
   ) {
@@ -533,8 +534,8 @@ async function readVerifyInput(request: Request, needsCode: boolean): Promise<We
   const ownerId = String(body.ownerId ?? "").trim();
   const code = String(body.code ?? "").trim();
   if (!IGN_RE.test(ign)) return fail("Enter a valid 2–13 character IGN.");
-  // "discord:" owners are proven by signed interactions only; Discord IDs are public, so the web may not claim one
-  if (!/^[a-z0-9_:-]{4,56}$/i.test(ownerId) || /^discord:/i.test(ownerId)) return fail("Missing session ID.");
+  // Only "web:" owners: Discord IDs are public, and other prefixes would slip past the web owner cap
+  if (!/^web:[a-z0-9_-]{4,52}$/i.test(ownerId)) return fail("Missing session ID.");
   if (needsCode && !VERIFY_CODE_RE.test(code)) return fail("Invalid verification code.");
   return { ownerId, ign, world, code, checkToken: String(body.checkToken ?? "") };
 }
@@ -766,7 +767,7 @@ export async function handleWebApiRequest(
     const ownedByCaller = Boolean(
       rec &&
         tok &&
-        tok.ownerId === rec.ownerId &&
+        isVerifiedOwner(rec, tok.ownerId) &&
         tok.world === rec.world &&
         tok.ign.toLowerCase() === rec.ign.toLowerCase()
     );
@@ -801,14 +802,6 @@ export async function handleWebApiRequest(
       return verifyFailure(request, { ok: false, reason: "unavailable" }, world);
     }
     const lookedUp = lookup.ok ? lookup.character.ign : ign;
-    const existing = await lookupVerifiedIgn(env, lookedUp, world);
-    if (existing && existing.ownerId !== ownerId) {
-      return jsonWithCors(
-        request,
-        { ok: false, error: `${lookedUp} (${world}) is already ✓ Verified by another player.` },
-        409
-      );
-    }
     const ref = newVerifyRef();
     const started = await startClassicRankVerify({ world, name: lookedUp, ref }, env.CLASSICRANK_API_KEY);
     if (!started.ok) {
@@ -817,6 +810,15 @@ export async function handleWebApiRequest(
     const data = started.data;
     const canonicalIgn = lookup.ok ? lookedUp : (data.name ?? lookedUp);
     if (data.status === "verified") {
+      // No whisper happened, so this cannot add an owner to a character someone else proved
+      const existing = await lookupVerifiedIgn(env, canonicalIgn, world);
+      if (existing && !isVerifiedOwner(existing, ownerId)) {
+        return jsonWithCors(
+          request,
+          { ok: false, error: `${canonicalIgn} (${world}) is already ✓ Verified by another player.` },
+          409
+        );
+      }
       return completeWebVerification(request, env, canonicalIgn, world, ownerId, {
         via: data.via ?? "classicrank",
         message: data.message ?? "You verified on ClassicRank! Welcome in"
