@@ -17,6 +17,7 @@ import {
 } from "./types.ts";
 import { buildCustomId, isGuestUserId, sanitizeNote, truncateCodePoints } from "./discord-security.ts";
 import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
+import { buildWebRoomUrl } from "./web-api.ts";
 
 function formatBoardUser(user: {
   id: string;
@@ -267,6 +268,8 @@ function renderBoard(
   const nextOpeningAt = leaveTimes.length ? Math.floor(Math.min(...leaveTimes) / 1000) : null;
   const nextOpening =
     nextOpeningAt != null ? ` · next opening <t:${nextOpeningAt}:t> (<t:${nextOpeningAt}:R>)` : "";
+  // Angle brackets stop Discord from unfurling a link preview
+  const webLine = state.webCode ? `\n🌐 <${buildWebRoomUrl(state.webCode)}>` : "";
 
   const containerChildren: DiscordComponent[] = [
     {
@@ -274,6 +277,7 @@ function renderBoard(
       content:
         `## ${state.mapName}\n` +
         `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening} · Leader: ${leaderDisplay}` +
+        webLine +
         claimLine
     }
   ];
