@@ -106,6 +106,7 @@ export const MAX_QUEUE = 25;
 export const MAX_SPOT_NOTE = 60;
 export const MAX_VISIBLE_QUEUE = 10;
 export const MAX_VISUAL_QUEUE = 5;
+export const MAX_VISUAL_SPOT_WAITERS = 2;
 export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 export const CLOSED_ROOM_PURGE_MS = 24 * 60 * 60 * 1000;
 export const OFFER_TTL_MS = 3 * 60 * 1000;

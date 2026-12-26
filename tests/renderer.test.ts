@@ -4,6 +4,7 @@ import { clearAvatarCache, fetchRoomAvatars } from "../src/avatars.ts";
 import { createRoom, joinQueue, leaveRoom } from "../src/state.ts";
 import { parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
 import type { RoomState, UserRef } from "../src/types.ts";
+import { MAP_SCHEMATICS, renderSchematicSvg } from "../src/schematics.ts";
 
 const TINY_PNG = Uint8Array.from(
   atob(
@@ -35,7 +36,7 @@ const u = (id: string, name: string, avatar: string | null = null): UserRef => (
 });
 
 describe("renderer and avatar fetcher", () => {
-  it("renders valid 1280x860 PNGs for tall, wide, 8-spot, empty-party queue-leader, dynamic RS2 zone boxes, and non-ASCII labels", async () => {
+  it("renders valid 1280px-wide PNGs for tall, wide, 8-spot, empty-party queue-leader, dynamic RS2 zone boxes, and non-ASCII labels", async () => {
     const rot2 = resolvePreset("rotting2")!;
     let tallRoom = createRoom({
       roomId: "r-tall",
@@ -63,7 +64,7 @@ describe("renderer and avatar fetcher", () => {
     const tallPng = await renderTacticalCardPng(tallRoom, avatars, {
       rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
     });
-    expect(readPngSize(tallPng)).toEqual({ width: 1280, height: 860 });
+    expect(readPngSize(tallPng)).toEqual({ width: 1280, height: 1000 });
 
     // Tall minimap renders circular player avatar directly on the map with pixelated ClassicRank portrait
     const mapleRoom = createRoom({
@@ -114,7 +115,7 @@ describe("renderer and avatar fetcher", () => {
       now: 1000
     });
     const customPng = await renderTacticalCardPng(customRoom, new Map(), {});
-    expect(readPngSize(customPng)).toEqual({ width: 1280, height: 860 });
+    expect(readPngSize(customPng)).toEqual({ width: 1280, height: 880 });
 
     // RS2 horizontal zone boxes dynamically track edited pin Y midpoints instead of hardcoded 25% bands
     const shiftedRs2 = createRoom({
@@ -133,15 +134,12 @@ describe("renderer and avatar fetcher", () => {
       creator: u("100000000000000001", "BabyMilo"),
       now: 1000
     });
-    const shiftedSvg = buildTacticalCardSvg(shiftedRs2, new Map(), {
-      rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
-    });
+    const shiftedSvg = buildTacticalCardSvg(shiftedRs2, new Map(), {});
     // Midpoint between y=0.1 and y=0.7 is 0.4, so top box is 40% height and bottom box is 60% height (not equal 50/50)
     const bandHeights = Array.from(
-      shiftedSvg.matchAll(/fill-opacity="0\.14"[^>]*|height="([0-9.]+)" rx="4" fill="[^"]+" fill-opacity="0\.14"/g)
-    )
-      .map((m) => (m[1] ? Number(m[1]) : null))
-      .filter((n): n is number => n !== null);
+      shiftedSvg.matchAll(/data-part="band"[^>]*? height="([0-9.]+)"/g),
+      (m) => Number(m[1])
+    );
     expect(bandHeights).toHaveLength(2);
     expect(bandHeights[1]!).toBeGreaterThan(bandHeights[0]! * 1.35);
 
@@ -311,5 +309,342 @@ describe("renderer and avatar fetcher", () => {
     failClassic = true;
     const fallbackDiscord = await fetchRoomAvatars(classicRoom, classicFetch, 2000);
     expect(fallbackDiscord.get("100000000000000001")).toMatch(/^data:image\/jpeg;base64,/);
+  });
+});
+
+const PRESET_SLUGS = ["pd3", "rotting2", "sleepy3", "sleepy4", "dv2", "tomb"] as const;
+
+/** A busy board: seated leader, verified seat, pending offer, open spot, spot waiters and Any waiters. */
+function busyRoom(slug: string): RoomState {
+  const preset = resolvePreset(slug);
+  const spots = preset?.spots ?? parseCustomPlatforms("Top, Mid, Bot");
+  const named = (n: number, ign: string): UserRef => ({ ...u(`2000000000000000${String(n).padStart(2, "0")}`, ign), ign });
+  const room = createRoom({
+    roomId: `r-${slug}`,
+    guildId: "g1",
+    channelId: "c1",
+    mapSlug: slug,
+    mapName: preset?.name ?? "Custom",
+    shortName: preset?.shortName ?? "Custom",
+    ch: 4,
+    world: "Windia",
+    spots,
+    creator: named(1, "Miupha"),
+    now: 1000
+  });
+  room.spots[0]!.occupant = named(1, "Miupha");
+  room.spots[1]!.occupant = { ...named(2, "WWWWWWWWWWWW"), verified: true };
+  room.spots[2]!.pendingOffer = { user: named(3, "BabyMilo"), offeredAt: 1000, expiresAt: 9000 };
+  if (room.spots[3]) room.spots[3].occupant = null;
+  room.queue = [
+    { user: named(4, "SpotFan"), joinedAt: 1, preferredSpots: [0] },
+    { user: named(5, "Asianeu"), joinedAt: 2 },
+    { user: named(6, "Second"), joinedAt: 3, preferredSpots: [0] },
+    { user: named(7, "Third"), joinedAt: 4, preferredSpots: [0] },
+    { user: named(8, "Fourth"), joinedAt: 5, preferredSpots: [0, 2] },
+    ...[9, 10, 11, 12, 13].map((n) => ({ user: named(n, `Any${n}`), joinedAt: n }))
+  ];
+  return room;
+}
+
+describe("full-width schematic card", () => {
+  it.each([...PRESET_SLUGS, "my-custom-map"])("renders %s with architecture, on-map IGNs and the queue dock", async (slug) => {
+    const room = busyRoom(slug);
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+    for (const part of ["platform", "rope"]) {
+      expect(svg).toContain(`data-part="${part}"`);
+    }
+    if (slug !== "my-custom-map") expect(svg).toContain('data-part="ladder"');
+
+    const onMap = svg.slice(svg.indexOf('id="map-spots"'), svg.indexOf('id="queue-dock"'));
+    expect(onMap).toContain('data-label="MIUPHA"');
+    expect(onMap).toContain('data-label="WWWWWWWWWWWW"');
+    expect(onMap).toContain('data-label="OFFERED: BABYMILO"');
+    expect(onMap).toContain('data-verified="true"');
+    expect(onMap).toContain('data-waiter-spot="0" data-rank="1"');
+    expect(onMap).toContain('data-waiter-spot="0" data-rank="3"');
+    expect(onMap).toContain('data-waiter-spot="0" data-overflow="2"');
+    expect(onMap).toContain('data-waiter-spot="2" data-rank="5"');
+    for (const spot of room.spots) expect(onMap).toContain(`data-spot="${spot.index}"`);
+
+    const dock = svg.slice(svg.indexOf('id="queue-dock"'));
+    expect(dock).toContain('data-label="#2 ASIANEU"');
+    expect(dock).not.toContain("SPOTFAN");
+    expect(dock).toContain('data-dock-overflow="1"');
+    expect(dock).toContain(`data-occupancy="2 / ${room.spots.length}"`);
+
+    // No label box leaves the card
+    const [, width, height] = /viewBox="0 0 (\d+) (\d+)"/.exec(svg)!.map(Number);
+    for (const m of onMap.matchAll(/<rect x="([\d.-]+)" y="([\d.-]+)" width="([\d.]+)" height="([\d.]+)"/g)) {
+      const [x, y, w, h] = m.slice(1).map(Number) as [number, number, number, number];
+      expect(x).toBeGreaterThanOrEqual(0);
+      expect(y).toBeGreaterThanOrEqual(0);
+      expect(x + w).toBeLessThanOrEqual(width!);
+      expect(y + h).toBeLessThanOrEqual(height!);
+    }
+
+    const png = await renderTacticalCardPng(room, new Map(), {});
+    expect(png.length).toBeGreaterThan(5000);
+    expect(readPngSize(png).width).toBe(1280);
+  });
+
+  it("shows open spots and an empty dock", () => {
+    const preset = resolvePreset("dv2")!;
+    const room = createRoom({
+      roomId: "r-empty",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: preset.slug,
+      mapName: preset.name,
+      shortName: preset.shortName,
+      ch: 1,
+      world: "Windia",
+      spots: preset.spots,
+      creator: u("200000000000000001", "Solo"),
+      now: 1000
+    });
+    room.spots.forEach((s) => (s.occupant = null));
+    room.queue = [];
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+    expect(svg).toContain('data-label="TOP · OPEN"');
+    expect(svg).toContain('data-label="NO WAITERS"');
+  });
+});
+
+describe("canonical schematic geometry", () => {
+  // Mirrored in maplechat: change both together
+  it.each([
+    ["pd3", 4, 15, 2, 1, 2],
+    ["rotting2", 3, 10, 5, 4, 1],
+    ["sleepy3", 2, 6, 6, 1, 1],
+    ["sleepy4", 4, 4, 3, 1, 1],
+    ["dv2", 5, 12, 2, 1, 1],
+    ["tomb", 4, 17, 3, 4, 1]
+  ] as const)("%s keeps its wall/platform/rope/ladder/portal counts", (slug, walls, platforms, ropes, ladders, portals) => {
+    const map = MAP_SCHEMATICS[slug]!;
+    expect([map.walls, map.platforms, map.ropes, map.ladders, map.portals].map((list) => list.length)).toEqual([
+      walls,
+      platforms,
+      ropes,
+      ladders,
+      portals
+    ]);
+  });
+
+  it("keeps zone tints inside the shaft and rejects non-hex tint colors", () => {
+    const svg = renderSchematicSvg("rotting2", 0, 0, 100, 1000, [
+      { x: 0.5, y: 0.1, color: '"/><script>' },
+      { x: 0.5, y: 0.9, color: "#23a55a" }
+    ]);
+    expect(svg).not.toContain("<script>");
+    const bands = Array.from(svg.matchAll(/data-part="band"[^>]*? y="([0-9.]+)"[^>]*? height="([0-9.]+)"/g));
+    expect(bands).toHaveLength(2);
+    expect(Number(bands[0]![1])).toBeGreaterThanOrEqual(30);
+    expect(Number(bands[1]![1]) + Number(bands[1]![2])).toBeLessThanOrEqual(945);
+  });
+});
+
+describe("dense board layout", () => {
+  const dense = (): RoomState => {
+    const named = (n: number): UserRef => ({
+      id: `4000000000000000${String(n).padStart(2, "0")}`,
+      name: `WWWWWWWWWW${String(n).padStart(2, "0")}`,
+      ign: `WWWWWWWWWW${String(n).padStart(2, "0")}`,
+      avatar: null,
+      verified: true
+    });
+    const room = createRoom({
+      roomId: "r-dense",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "Custom",
+      shortName: "Custom",
+      ch: 1,
+      world: "Windia",
+      spots: Array.from({ length: 8 }, (_, i) => ({ label: `Spot ${i + 1}`, x: 0.08 + i * 0.12, y: 0.1 })),
+      creator: named(1),
+      now: 1000
+    });
+    room.spots.forEach((s, i) => (s.occupant = named(i + 1)));
+    room.queue = Array.from({ length: 16 }, (_, i) => ({
+      user: named(20 + i),
+      joinedAt: i,
+      preferredSpots: [Math.floor(i / 2)]
+    }));
+    room.leaderId = room.queue[0]!.user.id;
+    return room;
+  };
+
+  it("never overlaps labels with each other or with avatars on 8 crowded spots", () => {
+    const svg = buildTacticalCardSvg(dense(), new Map(), {});
+    const labels = Array.from(svg.matchAll(/data-box="([^"]+)"/g), (m) => m[1]!.split(" ").map(Number));
+    expect(labels).toHaveLength(8);
+    const avatars = Array.from(svg.matchAll(/<clipPath id="tav-\d+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g), (m) => {
+      const [cx, cy, r] = m.slice(1).map(Number) as [number, number, number];
+      return [cx - r, cy - r, r * 2, r * 2];
+    });
+    expect(avatars).toHaveLength(8);
+    const hit = (a: number[], b: number[]) =>
+      a[0]! < b[0]! + b[2]! - 0.2 && b[0]! < a[0]! + a[2]! - 0.2 && a[1]! < b[1]! + b[3]! - 0.2 && b[1]! < a[1]! + a[3]! - 0.2;
+    labels.forEach((label, i) => {
+      for (const other of labels.slice(i + 1)) expect(hit(label, other)).toBe(false);
+      for (const avatar of avatars) expect(hit(label, avatar)).toBe(false);
+    });
+    for (let i = 0; i < 8; i++) expect(svg).toContain(`data-avatar-badge="${i}"`);
+  });
+
+  it("crowns and verifies spot waiters, embeds each portrait once and names a waiter-only dock", () => {
+    const room = dense();
+    const leader = room.queue[0]!;
+    leader.preferredSpots = [0, 1, 2];
+    const svg = buildTacticalCardSvg(room, new Map([[leader.user.id, TINY_PNG_URI]]), {});
+    const chip = svg.slice(svg.indexOf('data-waiter-spot="0" data-rank="1"'), svg.indexOf('data-waiter-spot="0" data-rank="2"'));
+    expect(chip).toContain("#ffd156");
+    expect(chip).toContain('data-verified="true"');
+    expect(svg.split(TINY_PNG_URI)).toHaveLength(2);
+    expect(svg.match(/<use href="#av_0"/g)!.length).toBeGreaterThan(1);
+    expect(svg).toContain('data-label="SPOT WAITERS"');
+  });
+});
+
+describe("avatar fetch budget", () => {
+  /** 8 seated, 5 Any waiters and 16 targeted: 29 players, each with a portrait and a Discord avatar. */
+  const fullRoom = (): RoomState => {
+    const named = (n: number): UserRef => ({
+      id: `5000000000000000${String(n).padStart(2, "0")}`,
+      name: `P${n}`,
+      avatar: String(n).padStart(32, "a"),
+      maplePhotoUrl: `https://classicrank.com/photos/${n}.png`
+    });
+    const room = createRoom({
+      roomId: "r-budget",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "Custom",
+      shortName: "Custom",
+      ch: 1,
+      world: "Windia",
+      spots: Array.from({ length: 8 }, (_, i) => ({ label: `S${i}`, x: 0.1 + i * 0.1, y: 0.5 })),
+      creator: named(1),
+      now: 1000
+    });
+    room.spots.forEach((s, i) => (s.occupant = named(i + 1)));
+    // Targeted waiters are first in line, so queue order alone would fetch them before the dock
+    room.queue = [
+      ...Array.from({ length: 16 }, (_, i) => ({ user: named(20 + i), joinedAt: i, preferredSpots: [Math.floor(i / 2)] })),
+      ...Array.from({ length: 5 }, (_, i) => ({ user: named(9 + i), joinedAt: 100 + i }))
+    ];
+    return room;
+  };
+
+  it("caps a cold pass at 36 attempts, occupants first, then the dock, then spot waiters", async () => {
+    clearAvatarCache();
+    const urls: string[] = [];
+    const fail = vi.fn(async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return new Response("nope", { status: 404 });
+    }) as unknown as typeof fetch;
+    await fetchRoomAvatars(fullRoom(), fail, 1000);
+    expect(urls).toHaveLength(36);
+    const order = urls.map((u) => {
+      const n = Number(/photos\/(\d+)/.exec(u)?.[1] ?? /avatars\/5000000000000000(\d\d)/.exec(u)![1]);
+      return n <= 8 ? 0 : n < 20 ? 1 : 2;
+    });
+    expect(order).toEqual([...order].sort());
+    expect(order.filter((t) => t === 0)).toHaveLength(16);
+    expect(order.filter((t) => t === 1)).toHaveLength(10);
+  });
+
+  it("stops ClassicRank portraits after the first 429 and still uses Discord avatars", async () => {
+    clearAvatarCache();
+    const urls: string[] = [];
+    const limited = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      return url.includes("classicrank.com")
+        ? new Response("slow down", { status: 429 })
+        : new Response(TINY_PNG, { status: 200 });
+    }) as unknown as typeof fetch;
+    const out = await fetchRoomAvatars(fullRoom(), limited, 1000);
+    // Only the requests already in flight alongside the first 429 reach ClassicRank
+    expect(urls.filter((u) => u.includes("classicrank.com")).length).toBeLessThanOrEqual(5);
+    expect(out.size).toBe(29);
+  });
+
+  it("gives up on the whole pass after 4 seconds", async () => {
+    clearAvatarCache();
+    vi.useFakeTimers();
+    try {
+      const slow = vi.fn(async () => {
+        vi.setSystemTime(Date.now() + 1000);
+        return new Response("nope", { status: 404 });
+      }) as unknown as typeof fetch;
+      await fetchRoomAvatars(fullRoom(), slow, 1000);
+      expect(slow).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("crowded avatars on a narrow shaft", () => {
+  it("nudges Rotting Shaft II avatars apart so avatars, badges and labels never overlap", () => {
+    const preset = resolvePreset("rotting2")!;
+    const spots = parseCustomPlatforms("Top 1, Top 2, Top 3, Top 4, Top 5, Top 6, Mid, Bot", preset);
+    const named = (n: number): UserRef => ({ ...u(`60000000000000000${n}`, `WWWWWWWWWWW${n}`), verified: true });
+    const room = createRoom({
+      roomId: "r-narrow",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: preset.slug,
+      mapName: preset.name,
+      shortName: preset.shortName,
+      ch: 1,
+      world: "Windia",
+      spots,
+      creator: named(1),
+      now: 1000
+    });
+    room.spots.forEach((s, i) => (s.occupant = named(i + 1)));
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+
+    type Rect = [number, number, number, number];
+    const square = (cx: number, cy: number, r: number): Rect => [cx - r, cy - r, r * 2, r * 2];
+    const circles = (re: RegExp) =>
+      Array.from(svg.matchAll(re), (m) => square(Number(m[1]), Number(m[2]), Number(m[3])));
+    const avatars = circles(/<clipPath id="tav-\d+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g);
+    const badges = circles(/<g data-avatar-badge="\d+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g);
+    const labels = Array.from(svg.matchAll(/data-box="([^"]+)"/g), (m) => m[1]!.split(" ").map(Number) as Rect);
+    expect([avatars.length, badges.length, labels.length]).toEqual([8, 8, 8]);
+
+    const hit = (a: Rect, b: Rect) =>
+      a[0] < b[0] + b[2] - 0.2 && b[0] < a[0] + a[2] - 0.2 && a[1] < b[1] + b[3] - 0.2 && b[1] < a[1] + a[3] - 0.2;
+    for (let i = 0; i < 8; i++) {
+      for (let j = 0; j < 8; j++) {
+        expect(hit(labels[i]!, avatars[j]!)).toBe(false);
+        expect(hit(labels[i]!, badges[j]!)).toBe(false);
+        if (i === j) continue;
+        expect(hit(avatars[i]!, avatars[j]!)).toBe(false);
+        expect(hit(badges[i]!, badges[j]!)).toBe(false);
+        expect(hit(badges[i]!, avatars[j]!)).toBe(false);
+        expect(hit(labels[i]!, labels[j]!)).toBe(false);
+      }
+    }
+    const dots = circles(/<circle data-anchor-dot="\d+" cx="([\d.]+)" cy="([\d.]+)" r="(3)"/g);
+    expect(dots.length).toBeGreaterThan(0);
+    for (const dot of dots) {
+      for (const box of [...avatars, ...badges, ...labels]) expect(hit(dot, box)).toBe(false);
+    }
+  });
+
+  it("keeps zone bands when a pin is dragged off-center and ignores 5 and 7 digit hex tints", () => {
+    const svg = renderSchematicSvg("rotting2", 0, 0, 100, 1000, [
+      { x: 0.25, y: 0.2, color: "#12345" },
+      { x: 0.5, y: 0.8, color: "#1234567" }
+    ]);
+    expect(svg.match(/data-part="band"/g)).toHaveLength(2);
+    expect(svg).not.toContain("#12345");
   });
 });

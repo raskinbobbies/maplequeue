@@ -68,7 +68,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     // Duplicate join blocked
     expect(joinQueue(room, u("2", "Waiter2"), 2500).ok).toBe(false);
 
-    // #6 flips 5 -> 5+ badge (visualChanged: true); #7+ skips re-render
+    // The dock shows an exact "+N" overflow count, so #6 and beyond re-render
     const q6 = joinQueue(room, u("7", "SixthWaiter"), 3050);
     expect(q6.ok).toBe(true);
     if (q6.ok) expect(q6.visualChanged).toBe(true);
@@ -76,7 +76,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
 
     const q7 = joinQueue(room, u("8", "DeepWaiter"), 3060);
     expect(q7.ok).toBe(true);
-    if (q7.ok) expect(q7.visualChanged).toBe(false);
+    if (q7.ok) expect(q7.visualChanged).toBe(true);
     room = mustOk(q7);
   });
 

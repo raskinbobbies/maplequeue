@@ -1,5 +1,5 @@
-import type { PresetSpot, RoomState, UserRef, World } from "./types.ts";
-import { MAX_CHANNEL, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
+import type { PresetSpot, QueueEntry, RoomState, UserRef, World } from "./types.ts";
+import { MAX_CHANNEL, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, MAX_VISUAL_SPOT_WAITERS, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
 import { isGuestUserId, sanitizeLabel, sanitizeNote, validateAvatarHash } from "./discord-security.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
@@ -98,13 +98,39 @@ function bumpRevision(state: RoomState, now: number, visualChanged: boolean): Ro
   return state;
 }
 
+export interface RankedWaiter {
+  /** 1-based position in the whole FIFO queue. */
+  rank: number;
+  entry: QueueEntry;
+}
+
+/** Who the board image shows: Any-Spot waiters in the dock, targeted waiters on their spots. */
+export function selectVisibleWaiters(state: RoomState): {
+  dock: RankedWaiter[];
+  dockOverflow: number;
+  spotWaiters: RankedWaiter[][];
+} {
+  const any: RankedWaiter[] = [];
+  const spotWaiters: RankedWaiter[][] = state.spots.map(() => []);
+  state.queue.forEach((entry, i) => {
+    const waiter = { rank: i + 1, entry };
+    const prefs = entry.preferredSpots ?? [];
+    if (prefs.length === 0) any.push(waiter);
+    else for (const idx of prefs) spotWaiters[idx]?.push(waiter);
+  });
+  const dock = any.slice(0, MAX_VISUAL_QUEUE);
+  return { dock, dockOverflow: any.length - dock.length, spotWaiters };
+}
+
 function visibleQueueSignature(state: RoomState): string {
-  const top = state.queue
-    .slice(0, MAX_VISUAL_QUEUE)
-    .map((q) => `${q.user.id}:${q.user.avatar ?? ""}:${q.user.maplePhotoUrl ?? ""}:${q.user.ign ?? ""}`)
-    .join(",");
-  const hasOverflow = state.queue.length > MAX_VISUAL_QUEUE ? "1" : "0";
-  return `${top}|${hasOverflow}`;
+  const { dock, dockOverflow, spotWaiters } = selectVisibleWaiters(state);
+  const key = ({ rank, entry: { user } }: RankedWaiter) =>
+    [rank, user.id, user.avatar, user.maplePhotoUrl, user.ign, user.name, Boolean(user.verified)].join(":");
+  return JSON.stringify([
+    dock.map(key),
+    dockOverflow,
+    spotWaiters.map((list) => [list.slice(0, MAX_VISUAL_SPOT_WAITERS).map(key), list.length])
+  ]);
 }
 
 export function isRoomLeader(state: RoomState, userId: string): boolean {
@@ -540,16 +566,18 @@ export function updateQueuePreference(
       reply: `Your waitlist preference is already set to ${formatSpotPrefList(prefs, next.spots)}.`
     };
   }
+  const beforeVis = visibleQueueSignature(state);
   if (prefs.length > 0) {
     entry.preferredSpots = prefs;
   } else {
     delete entry.preferredSpots;
   }
-  bumpRevision(next, now, false);
+  const visualChanged = beforeVis !== visibleQueueSignature(next);
+  bumpRevision(next, now, visualChanged);
   return {
     ok: true,
     state: next,
-    visualChanged: false,
+    visualChanged,
     reply: `Updated your waitlist spot preference to ${formatSpotPrefList(prefs, next.spots)} (still **#${qIdx + 1}** in queue).`
   };
 }
@@ -1266,8 +1294,7 @@ export function refreshUserInRoom(
     }
   }
 
-  for (let i = 0; i < next.queue.length; i++) {
-    const entry = next.queue[i]!;
+  for (const entry of next.queue) {
     if (entry.user.id === actor.id) {
       if (
         entry.user.name !== actor.name ||
@@ -1278,7 +1305,6 @@ export function refreshUserInRoom(
       ) {
         entry.user = actor;
         changed = true;
-        if (i < MAX_VISUAL_QUEUE) visualChanged = true;
       }
     }
   }
@@ -1292,6 +1318,7 @@ export function refreshUserInRoom(
   }
 
   if (!changed) return null;
+  visualChanged ||= visibleQueueSignature(state) !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {
     ok: true,
