@@ -544,3 +544,14 @@ describe("independent Leader role", () => {
     expect(room.queue[1]).toMatchObject({ user: { id: "2" }, preferredSpots: [2] });
   });
 });
+
+describe("claimLeader verification", () => {
+  it("keeps cross-device recognition through later mutations", () => {
+    const proven = { ign: "Alpha", verified: true, verifiedWorld: "Windia" as const };
+    let room = makeRoom(1000);
+    room = mustOk(joinQueue(room, { ...u("2", "A"), ign: "Alpha" }, 1100));
+    room = mustOk(claimLeader(room, { ...u("2", "A"), ...proven }, true, 1200));
+    room = mustOk(editChannel(room, 9, "2", false, 1300));
+    expect(canManageRoom(room, { id: "other", ...proven }, false)).toBe(true);
+  });
+});

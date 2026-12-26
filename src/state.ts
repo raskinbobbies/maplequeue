@@ -1149,12 +1149,19 @@ export function claimLeader(
     return { ok: false, error: "You are already the Party Leader." };
   }
   const next = cloneState(state);
+  // bumpRevision re-reads the Leader from their room entry, so that entry must carry the proof
+  const entry = findRoomUser(next, actor.id);
+  if (
+    entry &&
+    actor.verified &&
+    actor.verifiedWorld &&
+    entry.ign?.toLowerCase() === actor.ign?.toLowerCase()
+  ) {
+    entry.verified = true;
+    entry.verifiedWorld = actor.verifiedWorld;
+  }
   setLeader(next, actor);
-  // Their room entry may be older than this live-checked actor
-  next.revision += 1;
-  next.visualRevision += 1;
-  next.updatedAt = now;
-  next.expiresAt = now + ROOM_TTL_MS;
+  bumpRevision(next, now, true);
   return {
     ok: true,
     state: next,

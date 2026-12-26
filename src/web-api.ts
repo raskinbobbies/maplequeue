@@ -1347,7 +1347,7 @@ export async function handleWebApiRequest(
       ? { ign: liveIgn, verified: true, verifiedWorld: state.world }
       : null;
     // Self-service actions always need a room session; a proven Leader IGN only unlocks management
-    const SESSION_ONLY = ["join", "leave", "set_pref", "claim", "adopt_guest"];
+    const SESSION_ONLY = ["join", "leave", "set_pref", "claim", "claim_leader", "adopt_guest"];
 
     // Resolve actor identity strictly:
     // - All privileged and existing-session actions REQUIRE an HMAC-signed room token (validTok).
@@ -1357,6 +1357,7 @@ export async function handleWebApiRequest(
     let isMod = false;
     let reissueToken = false;
     const canEstablishSession = isWebRoom && (body.action === "join" || body.action === "adopt_guest");
+    const hasRoomSession = Boolean(validTok || canEstablishSession);
     if (validTok) {
       isMod = validTok.m === 1;
       const submittedIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
@@ -1483,6 +1484,26 @@ export async function handleWebApiRequest(
     const interactionId = `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
     let cmd: RoomCommand | null = null;
 
+    // A Leader who proves their IGN after creating the room becomes recognisable on other devices
+    if (
+      validTok &&
+      liveClaim &&
+      actor.id === state.leaderId &&
+      !state.leader?.verifiedWorld &&
+      actor.ign?.toLowerCase() === liveClaim.ign.toLowerCase() &&
+      (state.leader?.ign ?? actor.ign).toLowerCase() === liveClaim.ign.toLowerCase()
+    ) {
+      await stub.fetch("https://room.internal/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "refresh_user",
+          interactionId: `${interactionId}:verified`,
+          actor
+        } satisfies RoomCommand)
+      });
+    }
+
     switch (body.action) {
       case "adopt_guest":
         if (!actor.verified) {
@@ -1548,7 +1569,17 @@ export async function handleWebApiRequest(
           interactionId,
           roomId: state.roomId,
           spotIndex: body.spotIndex,
-          actor: isRoomLeader(state, authActor) ? authActor : actor,
+          // The session's own identity: a token for another character must never take the seat
+          actor,
+          isMod
+        };
+        break;
+      case "claim_leader":
+        cmd = {
+          type: "claim_leader",
+          interactionId,
+          roomId: state.roomId,
+          actor,
           isMod
         };
         break;
@@ -1744,7 +1775,7 @@ export async function handleWebApiRequest(
 
     // Issue or refresh a signed session token when a web player joins or adopts a guest seat!
     let nextToken: string | undefined;
-    if (isWebRoom && result.ok && (!validTok || reissueToken)) {
+    if (isWebRoom && result.ok && ((canEstablishSession && !validTok) || reissueToken)) {
       nextToken = await signWebToken(
         {
           code,
@@ -1769,8 +1800,9 @@ export async function handleWebApiRequest(
         reply: sanitizeWebReply(result.reply, state, latestState),
         state: sanitizeRoomForWeb(latestState),
         canManage: canManageRoom(latestState, authActor, isMod),
+        // A proof-only caller has no participant identity to hand back
         userId:
-          result.ok || latestState.publicAliases?.[actor.id]
+          hasRoomSession && (result.ok || latestState.publicAliases?.[actor.id])
             ? opaqueRoomUserId(latestState, actor.id)
             : null,
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})

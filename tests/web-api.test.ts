@@ -997,6 +997,84 @@ describe("Discord to web verified IGN handoff", () => {
   });
 });
 
+describe("web Leader claims and verification", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function setup() {
+    const env = { DISCORD_BOT_TOKEN: "secret" } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    const pass = (ign: string, ownerId: string) =>
+      signVerifiedIgnToken(
+        { ign, world: "Windia", ownerId, verifiedAt: Date.now(), exp: Date.now() + 60_000 },
+        "secret"
+      );
+    const api = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms${path}`, {
+          method: body ? "POST" : "GET",
+          headers,
+          ...(body ? { body: JSON.stringify(body) } : {})
+        }),
+        env
+      );
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const open = async (verifiedToken?: string) => {
+      const res = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha", verifiedToken } });
+      const code = res.body.code as string;
+      const session = { Authorization: `Bearer ${res.body.sessionToken}` };
+      const act = (body: unknown, headers: Record<string, string> = session) => api(`/${code}/action`, body, headers);
+      return { code, session, act };
+    };
+    return { env, pass, api, open };
+  }
+
+  it("lets a queued participant claim a vacated Leader role, but not a proof-only caller", async () => {
+    const { env, pass, open } = await setup();
+    const room = await open();
+    const joined = await room.act({ action: "join", actor: { id: "web_bravo", ign: "Bravo" } }, {});
+    await room.act({ action: "step_down_leader" });
+    await claimVerifiedIgn(env, "Other", "Windia", "web:other");
+    const proofOnly = await room.act({ action: "claim_leader" }, { "X-Verified-Token": await pass("Other", "web:other") });
+    expect(proofOnly.status).toBe(403);
+    const claimed = await room.act(
+      { action: "claim_leader" },
+      { Authorization: `Bearer ${joined.body.sessionToken}` }
+    );
+    expect(claimed.body).toMatchObject({ ok: true, canManage: true });
+    expect(claimed.body.state.leader.ign).toBe("Bravo");
+  });
+
+  it("keeps the offered player seated and Leader when their claim carries another character's proof", async () => {
+    const { env, pass, open } = await setup();
+    await claimVerifiedIgn(env, "Alpha", "Windia", "web:alpha");
+    await claimVerifiedIgn(env, "Other", "Windia", "web:other");
+    const room = await open(await pass("Alpha", "web:alpha"));
+    await room.act({ action: "leave" });
+    await room.act({ action: "join", actor: { ign: "Alpha", verifiedToken: await pass("Alpha", "web:alpha") } });
+    expect((await room.act({ action: "fill", spotIndex: 0 })).body.ok).toBe(true);
+    const claimed = await room.act(
+      { action: "claim", spotIndex: 0 },
+      { ...room.session, "X-Verified-Token": await pass("Other", "web:other") }
+    );
+    expect(claimed.body.ok).toBe(true);
+    expect(claimed.body.state.spots[0].occupant.ign).toBe("Alpha");
+    expect(claimed.body.state.leader.ign).toBe("Alpha");
+  });
+
+  it("recognises a second device once the Leader verifies after creating the room", async () => {
+    const { env, pass, api, open } = await setup();
+    const room = await open();
+    await claimVerifiedIgn(env, "Alpha", "Windia", "web:one");
+    await claimVerifiedIgn(env, "Alpha", "Windia", "web:two");
+    const second = { "X-Verified-Token": await pass("Alpha", "web:two") };
+    expect((await api(`/${room.code}`, undefined, second)).body.canManage).toBe(false);
+    await room.act({ action: "edit_ch", newCh: 2 }, { ...room.session, "X-Verified-Token": await pass("Alpha", "web:one") });
+    expect((await api(`/${room.code}`, undefined, second)).body.canManage).toBe(true);
+  });
+});
+
 describe("verified-IGN Leadership across Discord and Web", () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -1079,7 +1157,9 @@ describe("verified-IGN Leadership across Discord and Web", () => {
     expect(seen.body.state.leader.ign).toBe("Alpha");
     expect((await api(`/${code}`)).body.canManage).toBe(false);
     const edit = await api(`/${code}/action`, { action: "edit_ch", newCh: 3 }, second);
-    expect(edit.body).toMatchObject({ ok: true, canManage: true });
+    expect(edit.body).toMatchObject({ ok: true, canManage: true, userId: null });
+    expect(edit.body).not.toHaveProperty("sessionToken");
+    expect(edit.body).not.toHaveProperty("leaderToken");
     expect((await api(`/${code}/action`, { action: "leave" }, second)).status).toBe(403);
 
     await releaseVerifiedIgn(env, "Alpha", "Windia", "web:two");

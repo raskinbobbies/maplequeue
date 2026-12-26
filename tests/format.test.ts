@@ -437,7 +437,7 @@ describe("unified board and Manage Players panel", () => {
     expect(waiting).not.toContain("mp_off");
     expect(waiting).not.toContain("100000000000000002");
     const leader = JSON.stringify(buildPlayerPanelPayload(room, "100000000000000001")!.components);
-    expect(leader).toContain("Step Off Spot");
+    expect(leader).toContain("Vacate Spot");
     expect(leader).not.toContain("mp_lead");
   });
 });
