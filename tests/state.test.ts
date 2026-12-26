@@ -1152,6 +1152,11 @@ describe("spot stint history", () => {
     expect(brief(expireRoom(expired, T + 200))).toEqual(expected);
   });
 
+  it("records nothing when an opening reservation expires", () => {
+    const opening: RoomState = { ...makeRoom(T), status: "opening" };
+    expect(brief(expireRoom(opening, T + 100))).toEqual([]);
+  });
+
   it(`keeps only the latest ${MAX_SPOT_HISTORY} stints`, () => {
     let room = makeRoom(T);
     for (let i = 0; i < MAX_SPOT_HISTORY + 5; i++) {

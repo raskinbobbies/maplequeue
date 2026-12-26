@@ -1815,8 +1815,9 @@ export function expireRoom(state: RoomState, now: number): RoomState {
   const next = cloneState(state);
   next.status = "closed";
   next.pendingLeaderClaim = null;
-  // An already closed room has its stints recorded
-  if (state.status !== "closed") endAllStints(next, now);
+  // A failed "opening" reservation was never a room, and a closed one has its stints already
+  if (state.status === "active") endAllStints(next, now);
+  for (const spot of next.spots) spot.leavingAt = null;
   next.revision += 1;
   next.updatedAt = now;
   return next;
