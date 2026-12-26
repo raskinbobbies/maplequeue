@@ -1695,3 +1695,23 @@ describe("MapRoomDO board image resilience", () => {
     expect([...posts, ...patches.map((p) => p.multipart)]).not.toContain(true);
   });
 });
+
+describe("MapRoomDO scoped leave", () => {
+  it("passes the scope through to keep the seat", async () => {
+    const preset = resolvePreset("pd3")!;
+    const base = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots,
+      creator: { id: "web_lead", name: "Lead", avatar: null }, now: Date.now()
+    });
+    const joined = joinQueue(base, { id: "web_lead", name: "Lead", avatar: null }, Date.now());
+    if (!joined.ok) throw new Error(joined.error);
+    const mock = makeMockDOState({ initialRoomJson: JSON.stringify(joined.state) });
+    const inst = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "t" } as Env);
+    const res = await sendCmd(inst, { type: "leave", interactionId: "l", roomId: "r1", actorId: "web_lead", scope: "queue" });
+    expect(res.ok).toBe(true);
+    const { state } = (await (await inst.fetch(new Request("https://room.internal/state"))).json()) as { state: RoomState };
+    expect(state.queue).toHaveLength(0);
+    expect(state.spots[0]!.occupant?.id).toBe("web_lead");
+  });
+});

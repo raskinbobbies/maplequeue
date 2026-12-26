@@ -942,3 +942,19 @@ describe("spot waiter names", () => {
     expect(readPngSize(await renderTacticalCardPng(room, new Map(), {}))).toEqual({ width: 960, height: 1040 });
   });
 });
+
+describe("seated player waiting for another spot", () => {
+  it("draws their avatar and waiter chip without duplicate SVG ids", () => {
+    const preset = resolvePreset("pd3")!;
+    const base = createRoom({
+      roomId: "r-hop", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Hopper"), now: 1
+    });
+    const room = mustOk(joinQueue(base, u("1", "Hopper"), 2, [1]));
+    const svg = buildTacticalCardSvg(room, new Map([["1", TINY_PNG_URI]]));
+    expect(svg).toContain("tav-0");
+    expect(svg).toContain("swav-1-1");
+    const ids = [...svg.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+});

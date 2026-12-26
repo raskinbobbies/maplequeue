@@ -77,6 +77,8 @@ export interface QueueEntry {
   user: UserRef;
   joinedAt: number;
   preferredSpots?: number[];
+  /** A seated player asked for "Any other spot"; `preferredSpots` lists what that means now. */
+  anyOtherSpot?: boolean;
 }
 
 export interface RoomState {

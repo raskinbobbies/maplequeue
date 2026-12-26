@@ -160,7 +160,61 @@ function formatSpotPrefList(indices: number[], spots: RoomState["spots"]): strin
     .join(", ");
 }
 
+export type LeaveScope = "all" | "seat" | "queue" | "offer";
+
+export const NO_OTHER_SPOTS_ERROR = "There are no other platforms to queue for.";
+export const OWN_SPOT_ONLY_ERROR = "Pick at least one other platform besides your current spot.";
+
+/** A seated waiter's list never holds their own platform, so "Any" is spelled out as every other one. */
+function queuePrefsFor(
+  state: RoomState,
+  userId: string,
+  raw: number[] | undefined
+): { prefs: number[]; anyOther: boolean } | MutationError {
+  const count = state.spots.length;
+  const seated = state.spots.find((s) => s.occupant?.id === userId);
+  if (!seated) return { prefs: normalizePreferredSpots(raw, count), anyOther: false };
+  if (count <= 1) return { ok: false, error: NO_OTHER_SPOTS_ERROR };
+  const picked = [...new Set(Array.isArray(raw) ? raw : [])].filter(
+    (i) => Number.isInteger(i) && i >= 0 && i < count
+  );
+  const wanted = picked.length > 0 ? picked : state.spots.map((s) => s.index);
+  const prefs = wanted.filter((i) => i !== seated.index).sort((a, b) => a - b);
+  return prefs.length > 0
+    ? { prefs, anyOther: picked.length === 0 }
+    : { ok: false, error: OWN_SPOT_ONLY_ERROR };
+}
+
+function formatQueuePrefs(state: RoomState, prefs: number[], anyOther: boolean): string {
+  return anyOther ? "**Any other spot**" : formatSpotPrefList(prefs, state.spots);
+}
+
+/** "Any other spot" from someone who has lost their seat is just "Any". */
+function releaseUnseatedWaiters(state: RoomState): void {
+  for (const entry of state.queue) {
+    if (!entry.anyOtherSpot || state.spots.some((s) => s.occupant?.id === entry.user.id)) continue;
+    delete entry.anyOtherSpot;
+    delete entry.preferredSpots;
+  }
+}
+
+/** A player who lands on a platform they were waiting for is done waiting. */
+function dropLandedWaiter(state: RoomState, userId: string, spotIndex: number): void {
+  const qIdx = state.queue.findIndex((q) => q.user.id === userId);
+  if (qIdx === -1) return;
+  const prefs = state.queue[qIdx]!.preferredSpots ?? [];
+  if (prefs.length === 0 || prefs.includes(spotIndex)) state.queue.splice(qIdx, 1);
+}
+
+/** A replaced occupant may still be waiting for, or offered, another platform. */
+function displacedText(state: RoomState, user: UserRef): string {
+  return findRoomUser(state, user.id)
+    ? `${formatUserMention(user)} gave up that spot.`
+    : `${formatUserMention(user)} left the party.`;
+}
+
 function bumpRevision(state: RoomState, now: number, visualChanged: boolean): RoomState {
+  releaseUnseatedWaiters(state);
   syncLeader(state);
   state.revision += 1;
   if (visualChanged) state.visualRevision += 1;
@@ -585,7 +639,8 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
       joinedAt: q.joinedAt,
       ...(q.preferredSpots && q.preferredSpots.length > 0
         ? { preferredSpots: [...q.preferredSpots] }
-        : {})
+        : {}),
+      ...(q.anyOtherSpot ? { anyOtherSpot: true } : {})
     })),
     spotHistory: (state.spotHistory ?? []).map((e) => ({
       ign: e.ign,
@@ -690,7 +745,15 @@ export function joinQueue(
   const user = normalizeUser(rawUser, state.world);
   const seated = state.spots.find((s) => s.occupant?.id === user.id);
   if (seated) {
-    return { ok: false, error: `You are already on **${seated.index + 1} · ${seated.label}**.` };
+    const seatedIgn = seated.occupant!.ign;
+    // One ID must not stand on a spot as one character and wait as another
+    if (seatedIgn && user.ign && seatedIgn.toLowerCase() !== user.ign.toLowerCase()) {
+      return {
+        ok: false,
+        error: `You're seated as **${seatedIgn}**; leave your spot first to switch characters.`
+      };
+    }
+    if (state.spots.length <= 1) return { ok: false, error: NO_OTHER_SPOTS_ERROR };
   }
   const offered = state.spots.find((s) => s.pendingOffer?.user.id === user.id);
   if (offered) {
@@ -728,12 +791,15 @@ export function joinQueue(
     return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
   }
 
-  const prefs = normalizePreferredSpots(preferredSpots, next.spots.length);
+  const wanted = queuePrefsFor(next, user.id, preferredSpots);
+  if (!("prefs" in wanted)) return wanted;
+  const prefs = wanted.prefs;
   const beforeVis = visibleQueueSignature(next);
   next.queue.push({
     user,
     joinedAt: now,
-    ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
+    ...(prefs.length > 0 ? { preferredSpots: prefs } : {}),
+    ...(wanted.anyOther ? { anyOtherSpot: true } : {})
   });
   if (
     !next.leaderId &&
@@ -749,7 +815,7 @@ export function joinQueue(
     ok: true,
     state: next,
     visualChanged,
-    reply: `Joined waitlist at **#${next.queue.length}** (${formatSpotPrefList(prefs, next.spots)}). The Party Leader will bump you when a spot opens.`
+    reply: `Joined waitlist at **#${next.queue.length}** (${formatQueuePrefs(next, prefs, wanted.anyOther)}). The Party Leader will bump you when a spot opens.`
   };
 }
 
@@ -842,16 +908,18 @@ export function updateQueuePreference(
     return { ok: false, error: "You are not currently in the waitlist." };
   }
   const next = cloneState(state);
-  const prefs = normalizePreferredSpots(preferredSpots, next.spots.length);
+  const wanted = queuePrefsFor(next, userId, preferredSpots);
+  if (!("prefs" in wanted)) return wanted;
+  const prefs = wanted.prefs;
   const entry = next.queue[qIdx]!;
   const prevKey = (entry.preferredSpots ?? []).join(",");
   const nextKey = prefs.join(",");
-  if (prevKey === nextKey) {
+  if (prevKey === nextKey && Boolean(entry.anyOtherSpot) === wanted.anyOther) {
     return {
       ok: true,
       state: next,
       visualChanged: false,
-      reply: `Your waitlist preference is already set to ${formatSpotPrefList(prefs, next.spots)}.`
+      reply: `Your waitlist preference is already set to ${formatQueuePrefs(next, prefs, wanted.anyOther)}.`
     };
   }
   const beforeVis = visibleQueueSignature(state);
@@ -860,13 +928,15 @@ export function updateQueuePreference(
   } else {
     delete entry.preferredSpots;
   }
+  if (wanted.anyOther) entry.anyOtherSpot = true;
+  else delete entry.anyOtherSpot;
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {
     ok: true,
     state: next,
     visualChanged,
-    reply: `Updated your waitlist spot preference to ${formatSpotPrefList(prefs, next.spots)} (still **#${qIdx + 1}** in queue).`
+    reply: `Updated your waitlist spot preference to ${formatQueuePrefs(next, prefs, wanted.anyOther)} (still **#${qIdx + 1}** in queue).`
   };
 }
 
@@ -903,10 +973,16 @@ export function offerSpot(
     return { ok: false, error: "Waitlist is empty — no one to offer this spot to." };
   }
 
+  const holder = nextSpot.occupant?.id;
+  if (targetUserId && holder === targetUserId) {
+    return { ok: false, error: `That player is already on **${nextSpot.index + 1} · ${nextSpot.label}**.` };
+  }
   const qIdx = targetUserId
     ? next.queue.findIndex((q) => q.user.id === targetUserId)
     : next.queue.findIndex(
-        (q) => !q.preferredSpots || q.preferredSpots.length === 0 || q.preferredSpots.includes(spotIndex)
+        (q) =>
+          q.user.id !== holder &&
+          (!q.preferredSpots || q.preferredSpots.length === 0 || q.preferredSpots.includes(spotIndex))
       );
   if (qIdx === -1) {
     return {
@@ -922,7 +998,11 @@ export function offerSpot(
 
   // Non-Discord in-game guests cannot click Discord's Claim button, so seat them immediately without a Discord ping.
   // On an occupied spot they get an offer instead, which the Leader claims for them once the player has left.
-  if (isGuestUserId(entry.user.id) && !nextSpot.occupant) {
+  if (
+    isGuestUserId(entry.user.id) &&
+    !nextSpot.occupant &&
+    !next.spots.some((s) => s.occupant?.id === entry.user.id)
+  ) {
     nextSpot.pendingOffer = null;
     nextSpot.occupant = entry.user;
     nextSpot.seatedAt = now;
@@ -999,7 +1079,18 @@ export function claimSpot(
   const nextSpot = next.spots[spotIndex]!;
   // The claimer was just checked live, so proof stored on the offer is not carried over
   const claimant = isOfferedUser ? actor : offer.user;
-  // A pre-offered player takes over from whoever is still seated, who leaves the party
+  // A seated claimant moves over; a pre-offer someone else holds on their old spot stays
+  const oldSpot = next.spots.find((s) => s.index !== spotIndex && s.occupant?.id === claimant.id);
+  const carriedSeatedAt = oldSpot?.seatedAt ?? null;
+  const carriedLeavingAt = oldSpot?.leavingAt ?? null;
+  if (oldSpot) {
+    recordSpotStint(next, oldSpot, now, "moved");
+    oldSpot.occupant = null;
+    oldSpot.seatedAt = null;
+    oldSpot.spotSeatedAt = null;
+    oldSpot.leavingAt = null;
+  }
+  // A pre-offered player takes over from whoever is still seated
   const displaced = nextSpot.occupant;
   recordSpotStint(next, nextSpot, now, "replaced");
   nextSpot.occupant = null;
@@ -1009,9 +1100,10 @@ export function claimSpot(
     : claimant;
   nextSpot.pendingOffer = null;
   nextSpot.occupant = seatedUser;
-  nextSpot.seatedAt = now;
+  nextSpot.seatedAt = carriedSeatedAt ?? now;
   nextSpot.spotSeatedAt = now;
-  nextSpot.leavingAt = null;
+  nextSpot.leavingAt = carriedLeavingAt;
+  dropLandedWaiter(next, seatedUser.id, spotIndex);
   ensureLeaderWhenSeated(next, seatedUser);
   // Same as a replacement in seatOrMoveUser: a Leader keeps the role
   if (displaced) {
@@ -1027,7 +1119,7 @@ export function claimSpot(
     ok: true,
     state: next,
     visualChanged: true,
-    reply: displaced ? `${reply} ${formatUserMention(displaced)} left the party.` : reply
+    reply: displaced ? `${reply} ${displacedText(next, displaced)}` : reply
   };
 }
 
@@ -1057,7 +1149,7 @@ export function seatOrMoveUser(
     if (fromSpot.index === dest.index) {
       return { ok: false, error: `That player is already on **${dest.index + 1} · ${dest.label}**.` };
     }
-    if (dest.pendingOffer && now < dest.pendingOffer.expiresAt) {
+    if (dest.pendingOffer && dest.pendingOffer.user.id !== targetUserId && now < dest.pendingOffer.expiresAt) {
       return {
         ok: false,
         error: `**${dest.index + 1} · ${dest.label}** has a pending offer for ${formatUserMention(dest.pendingOffer.user)}. Remove it first.`
@@ -1065,7 +1157,12 @@ export function seatOrMoveUser(
     }
     const displaced = dest.occupant;
     // A swap would seat the other player on a spot that is promised to someone else
-    if (displaced && fromSpot.pendingOffer && now < fromSpot.pendingOffer.expiresAt) {
+    if (
+      displaced &&
+      fromSpot.pendingOffer &&
+      fromSpot.pendingOffer.user.id !== displaced.id &&
+      now < fromSpot.pendingOffer.expiresAt
+    ) {
       return {
         ok: false,
         error: `**${fromSpot.index + 1} · ${fromSpot.label}** has a pending offer for ${formatUserMention(fromSpot.pendingOffer.user)}. Remove it first.`
@@ -1085,7 +1182,13 @@ export function seatOrMoveUser(
     fromSpot.occupant = displaced;
     fromSpot.seatedAt = displacedSeatedAt;
     fromSpot.leavingAt = displacedLeavingAt;
-    if (displaced) recordRecentPlayer(next, displaced);
+    dropLandedWaiter(next, targetUserId, dest.index);
+    if (displaced) {
+      // The swap partner may have been offered the very spot they now stand on
+      if (fromSpot.pendingOffer?.user.id === displaced.id) fromSpot.pendingOffer = null;
+      dropLandedWaiter(next, displaced.id, fromSpot.index);
+      recordRecentPlayer(next, displaced);
+    }
     recordRecentPlayer(next, dest.occupant!);
     bumpRevision(next, now, true);
     return {
@@ -1137,7 +1240,7 @@ export function seatOrMoveUser(
     state: next,
     visualChanged: true,
     reply: displaced
-      ? `${seatedText} ${formatUserMention(displaced)} left the party.`
+      ? `${seatedText} ${displacedText(next, displaced)}`
       : seatedText,
     // Only waitlisted Discord members need a ping; an offer holder was already pinged
     ...(qIdx !== -1 && !isGuest
@@ -1174,7 +1277,9 @@ export function moveToQueue(
   const user = seated?.occupant ?? offered?.pendingOffer?.user;
 
   if (user) {
-    if (next.queue.length >= MAX_QUEUE) {
+    // A seated or offered player may already be waiting; keep that place in line
+    const existing = next.queue.findIndex((q) => q.user.id === targetUserId);
+    if (existing === -1 && next.queue.length >= MAX_QUEUE) {
       return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
     }
     if (seated) {
@@ -1185,14 +1290,19 @@ export function moveToQueue(
       seated.leavingAt = null;
     }
     if (offered) offered.pendingOffer = null;
-    next.queue.push({ user, joinedAt: now, ...(prefs.length > 0 ? { preferredSpots: prefs } : {}) });
+    const rank = existing === -1 ? next.queue.length : existing;
+    next.queue[rank] = {
+      user,
+      joinedAt: next.queue[rank]?.joinedAt ?? now,
+      ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
+    };
     recordRecentPlayer(next, user);
     bumpRevision(next, now, true);
     return {
       ok: true,
       state: next,
       visualChanged: true,
-      reply: `Moved ${formatUserMention(user)} to waitlist **#${next.queue.length}** (${formatSpotPrefList(prefs, next.spots)}).`
+      reply: `Moved ${formatUserMention(user)} to waitlist **#${rank + 1}** (${formatSpotPrefList(prefs, next.spots)}).`
     };
   }
 
@@ -1201,6 +1311,7 @@ export function moveToQueue(
   if (!entry) return { ok: false, error: "That player is no longer in this room." };
   if (prefs.length > 0) entry.preferredSpots = prefs;
   else delete entry.preferredSpots;
+  delete entry.anyOtherSpot;
   recordRecentPlayer(next, entry.user);
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
@@ -1309,7 +1420,12 @@ export function addGuestPlayer(
 }
 
 /** A verified caller with no entry of their own leaves the one their other device made. */
-export function leaveRoom(state: RoomState, actor: LeaderActor, now: number): StateOutcome {
+export function leaveRoom(
+  state: RoomState,
+  actor: LeaderActor,
+  now: number,
+  scope: LeaveScope = "all"
+): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
   }
@@ -1318,62 +1434,64 @@ export function leaveRoom(state: RoomState, actor: LeaderActor, now: number): St
   const userId = findRoomUser(next, ownId) ? ownId : (findVerifiedTwin(next, actor)?.id ?? ownId);
   const kept = next.leaderId === userId ? " You're still Party Leader." : "";
   const departing = findRoomUser(next, userId);
+  const beforeVis = visibleQueueSignature(next);
+  const done: string[] = [];
+  let platformChanged = false;
+
   const seated = next.spots.find((s) => s.occupant?.id === userId);
-  if (seated) {
+  if (seated && (scope === "all" || scope === "seat")) {
     recordSpotStint(next, seated, now, "left");
     seated.occupant = null;
     seated.seatedAt = null;
     seated.spotSeatedAt = null;
     seated.leavingAt = null;
-    settleDeparture(next, departing);
-    bumpRevision(next, now, true);
-    return {
-      ok: true,
-      state: next,
-      visualChanged: true,
-      reply: `Left **${seated.index + 1} · ${seated.label}**.${kept}`
-    };
+    platformChanged = true;
+    done.push(`Left **${seated.index + 1} · ${seated.label}**.`);
   }
 
   const offered = next.spots.find((s) => s.pendingOffer?.user.id === userId);
-  if (offered) {
+  if (offered && (scope === "all" || scope === "offer")) {
     offered.pendingOffer = null;
-    settleDeparture(next, departing);
-    bumpRevision(next, now, true);
-    return {
-      ok: true,
-      state: next,
-      visualChanged: true,
-      reply: `Passed on **${offered.index + 1} · ${offered.label}** and left the queue.${kept}`
-    };
+    platformChanged = true;
+    const gone = findRoomUser(next, userId) || seated ? "" : " and left the queue";
+    done.push(`Passed on **${offered.index + 1} · ${offered.label}**${gone}.`);
   }
 
   const qIdx = next.queue.findIndex((q) => q.user.id === userId);
-  if (qIdx !== -1) {
-    const beforeVis = visibleQueueSignature(next);
+  if (qIdx !== -1 && (scope === "all" || scope === "queue")) {
     next.queue.splice(qIdx, 1);
-    settleDeparture(next, departing);
-    const visualChanged = beforeVis !== visibleQueueSignature(next);
-    bumpRevision(next, now, visualChanged);
-    return {
-      ok: true,
-      state: next,
-      visualChanged,
-      reply: `Removed you from the waitlist.${kept}`
-    };
+    done.push("Removed you from the waitlist.");
   }
 
-  return { ok: false, error: "You are not seated or in the waitlist." };
+  if (done.length === 0) {
+    const missing = {
+      all: "You are not seated or in the waitlist.",
+      seat: "You are not seated on a platform.",
+      queue: "You are not in the waitlist.",
+      offer: "You don't have an active spot offer."
+    };
+    return { ok: false, error: missing[scope] };
+  }
+  if (seated && (scope === "queue" || scope === "offer")) {
+    done.push(`You're still on **${seated.index + 1} · ${seated.label}**.`);
+  }
+  settleDeparture(next, departing);
+  const visualChanged = platformChanged || beforeVis !== visibleQueueSignature(next);
+  bumpRevision(next, now, visualChanged);
+  return { ok: true, state: next, visualChanged, reply: `${done.join(" ")}${kept}` };
 }
 
-/** Without a scope the player is removed from their platform, offer and queue entry at once. */
+/**
+ * Without a scope the player is removed from their platform, offer and queue entry at once.
+ * "seat" vacates their platform, or cancels the offer of a player who has none.
+ */
 export function removeUser(
   state: RoomState,
   targetUserId: string,
   actorId: LeaderActor,
   isMod: boolean,
   now: number,
-  scope?: "seat" | "queue"
+  scope: LeaveScope = "all"
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -1387,31 +1505,33 @@ export function removeUser(
   let platformChanged = false;
   const departing = findRoomUser(next, targetUserId);
 
-  if (scope !== "queue") {
-    const seated = next.spots.find((s) => s.occupant?.id === targetUserId);
-    if (seated) {
-      done.push(`Removed ${formatUserMention(seated.occupant!)} from **${seated.index + 1} · ${seated.label}**.`);
-      recordSpotStint(next, seated, now, "removed");
-      seated.occupant = null;
-      seated.seatedAt = null;
-      seated.spotSeatedAt = null;
-      seated.leavingAt = null;
-      platformChanged = true;
-    }
-    const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
-    if (offered) {
-      // An offer holder is not in the waitlist, so cancelling the offer takes them out of the room
-      const gone = scope === "seat" ? " They're no longer in the room." : "";
-      done.push(`Cancelled ${formatUserMention(offered.pendingOffer!.user)}'s offer on **${offered.index + 1} · ${offered.label}**.${gone}`);
-      offered.pendingOffer = null;
-      platformChanged = true;
-    }
-    if (scope === "seat" && !platformChanged) {
-      return { ok: false, error: "That player is no longer seated or offered a platform." };
-    }
+  const seated = next.spots.find((s) => s.occupant?.id === targetUserId);
+  if (seated && (scope === "all" || scope === "seat")) {
+    done.push(`Removed ${formatUserMention(seated.occupant!)} from **${seated.index + 1} · ${seated.label}**.`);
+    recordSpotStint(next, seated, now, "removed");
+    seated.occupant = null;
+    seated.seatedAt = null;
+    seated.spotSeatedAt = null;
+    seated.leavingAt = null;
+    platformChanged = true;
+  }
+  const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
+  if (offered && (scope === "all" || scope === "offer" || (scope === "seat" && !seated))) {
+    const holder = offered.pendingOffer!.user;
+    offered.pendingOffer = null;
+    platformChanged = true;
+    // An offer-only player is in neither the seats nor the waitlist, so this takes them out
+    const gone = scope !== "all" && !findRoomUser(next, targetUserId) ? " They're no longer in the room." : "";
+    done.push(`Cancelled ${formatUserMention(holder)}'s offer on **${offered.index + 1} · ${offered.label}**.${gone}`);
+  }
+  if (scope === "seat" && !platformChanged) {
+    return { ok: false, error: "That player is no longer seated or offered a platform." };
+  }
+  if (scope === "offer" && !platformChanged) {
+    return { ok: false, error: "That player no longer has an active offer." };
   }
 
-  if (scope !== "seat") {
+  if (scope === "all" || scope === "queue") {
     const qIdx = next.queue.findIndex((q) => q.user.id === targetUserId);
     if (qIdx !== -1) {
       const [removed] = next.queue.splice(qIdx, 1);
@@ -1764,14 +1884,23 @@ export function editSpots(
       pendingOffer: prev?.pendingOffer ?? null
     };
   });
-  for (const entry of next.queue) {
-    const filtered = normalizePreferredSpots(entry.preferredSpots, next.spots.length);
-    if (filtered.length > 0) {
-      entry.preferredSpots = filtered;
+  next.queue = next.queue.filter((entry) => {
+    const seated = next.spots.find((s) => s.occupant?.id === entry.user.id);
+    let filtered: number[];
+    if (seated) {
+      // "Any other spot" keeps meaning that; a specific list only loses what was removed
+      const prefs = entry.anyOtherSpot ? next.spots.map((s) => s.index) : (entry.preferredSpots ?? []);
+      filtered = prefs.filter(
+        (i) => i < next.spots.length && i !== seated.index
+      );
+      if (filtered.length === 0) return false;
     } else {
-      delete entry.preferredSpots;
+      filtered = normalizePreferredSpots(entry.preferredSpots, next.spots.length);
     }
-  }
+    if (filtered.length > 0) entry.preferredSpots = filtered;
+    else delete entry.preferredSpots;
+    return true;
+  });
   // Notes are card text only, so they never force a minimap re-render
   const visualChanged =
     next.spots.length !== state.spots.length ||
