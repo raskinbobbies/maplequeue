@@ -81,11 +81,10 @@ export const MAP_PRESETS: readonly MapPreset[] = [
     shortName: "Tomb",
     aliases: ["dilapidated tomb", "dilapidated", "tomb", "dt", "forgotten hollow"],
     spots: [
-      { label: "Top", x: 0.56, y: 0.28 },
-      { label: "Mid-Left", x: 0.37, y: 0.46 },
-      { label: "Lower-Left", x: 0.26, y: 0.65 },
-      { label: "Lower-Right", x: 0.65, y: 0.7 },
-      { label: "Bot", x: 0.5, y: 0.9 }
+      { label: "Top", x: 0.38, y: 0.28 },
+      { label: "Mid", x: 0.44, y: 0.46 },
+      { label: "Lower", x: 0.6, y: 0.7 },
+      { label: "Bot", x: 0.58, y: 0.89 }
     ]
   }
 ];
