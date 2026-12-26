@@ -34,6 +34,7 @@ import {
   LEADER_CLAIM_TTL_MS,
   MAX_QUEUE,
   MAX_RECENT_PLAYERS,
+  MAX_SPOT_HISTORY,
   OFFER_TTL_MS,
   type PresetSpot,   type RoomState,
   type UserRef
@@ -1061,5 +1062,112 @@ describe("replacing an occupied spot", () => {
     expect(swapped.spots[1]).toMatchObject({ occupant: { id: "1" }, seatedAt: T - 5, leavingAt: T + 1 });
     const moved = mustOk(moveToQueue(room, "2", [], "1", false, T + 100));
     expect(moved.queue.map((q) => q.user.id)).toEqual(["2"]);
+  });
+});
+
+describe("spot stint history", () => {
+  const T = 1_000_000;
+  /** Leader "1" on spot 0 at T, guest "2" on spot 1 at T + 10. */
+  const duo = () => mustOk(addGuestPlayer(makeRoom(T), u("guest_2", "Two"), 1, "1", false, T + 10));
+  const brief = (room: RoomState) =>
+    (room.spotHistory ?? []).map((e) => [e.ign, e.spotIndex, e.startedAt, e.endedAt, e.reason]);
+
+  it("records leaving, removal and vacating to the waitlist", () => {
+    const room = duo();
+    const left = mustOk(leaveRoom(room, "1", T + 100));
+    expect(left.spotHistory).toEqual([
+      {
+        ign: "BabyMilo",
+        maplePhotoUrl: null,
+        spotIndex: 0,
+        spotLabel: room.spots[0]!.label,
+        startedAt: T,
+        endedAt: T + 100,
+        reason: "left"
+      }
+    ]);
+    expect(left.spots[0]?.spotSeatedAt).toBeNull();
+    expect(room.spotHistory).toBeUndefined();
+
+    const removed = mustOk(removeUser(room, "guest_2", "1", false, T + 200));
+    expect(brief(removed)).toEqual([["Two", 1, T + 10, T + 200, "removed"]]);
+    const vacated = mustOk(moveToQueue(room, "guest_2", [], "1", false, T + 300));
+    expect(brief(vacated)).toEqual([["Two", 1, T + 10, T + 300, "vacated"]]);
+  });
+
+  it("restarts the stint on a move but keeps the party seatedAt", () => {
+    const moved = mustOk(seatOrMoveUser(duo(), "guest_2", 2, "1", false, T + 100));
+    expect(brief(moved)).toEqual([["Two", 1, T + 10, T + 100, "moved"]]);
+    expect(moved.spots[2]).toMatchObject({ seatedAt: T + 10, spotSeatedAt: T + 100 });
+    expect(moved.spots[1]?.spotSeatedAt).toBeNull();
+    expect(brief(mustOk(leaveRoom(moved, "guest_2", T + 150)))[1]).toEqual(["Two", 2, T + 100, T + 150, "left"]);
+  });
+
+  it("records both stints on a swap and restarts both", () => {
+    const swapped = mustOk(seatOrMoveUser(duo(), "guest_2", 0, "1", false, T + 100));
+    expect(brief(swapped)).toEqual([
+      ["Two", 1, T + 10, T + 100, "swapped"],
+      ["BabyMilo", 0, T, T + 100, "swapped"]
+    ]);
+    expect(swapped.spots[0]).toMatchObject({ seatedAt: T + 10, spotSeatedAt: T + 100 });
+    expect(swapped.spots[1]).toMatchObject({ seatedAt: T, spotSeatedAt: T + 100 });
+  });
+
+  it("records the player a waitlisted one replaces", () => {
+    const room = mustOk(joinQueue(duo(), u("3", "Three"), T + 20));
+    const next = mustOk(seatOrMoveUser(room, "3", 1, "1", false, T + 100));
+    expect(brief(next)).toEqual([["Two", 1, T + 10, T + 100, "replaced"]]);
+    expect(next.spots[1]).toMatchObject({ seatedAt: T + 100, spotSeatedAt: T + 100 });
+  });
+
+  it("times stints from a claimed offer and from a guest's automatic seat", () => {
+    let room = mustOk(joinQueue(makeRoom(T), u("3", "Three"), T));
+    room = mustOk(offerSpot(room, 1, "1", false, T));
+    room = mustOk(claimSpot(room, 1, u("3", "Three"), false, T + 40));
+    expect(room.spots[1]?.spotSeatedAt).toBe(T + 40);
+    room = mustOk(addGuestPlayer(room, u("guest_4", "Four"), null, "1", false, T + 50));
+    room = mustOk(offerSpot(room, 2, "1", false, T + 60));
+    expect(room.spots[2]?.spotSeatedAt).toBe(T + 60);
+  });
+
+  it("keeps stint times through a platform edit", () => {
+    const room = duo();
+    const edited = mustOk(editSpots(room, room.spots, "1", false, T + 100));
+    expect(edited.spots.map((s) => s.spotSeatedAt).slice(0, 2)).toEqual([T, T + 10]);
+  });
+
+  it("ends every stint once when the room closes or expires", () => {
+    const expected = [
+      ["BabyMilo", 0, T, T + 100, "closed"],
+      ["Two", 1, T + 10, T + 100, "closed"]
+    ];
+    const closed = mustOk(closeRoom(duo(), "1", false, T + 100));
+    expect(brief(closed)).toEqual(expected);
+    expect(closed.spots[0]?.occupant?.id).toBe("1");
+    expect(closeRoom(closed, "1", false, T + 200).ok).toBe(false);
+    expect(brief(expireRoom(closed, T + 200))).toEqual(expected);
+
+    const expired = expireRoom(duo(), T + 100);
+    expect(brief(expired)).toEqual(expected);
+    expect(brief(expireRoom(expired, T + 200))).toEqual(expected);
+  });
+
+  it(`keeps only the latest ${MAX_SPOT_HISTORY} stints`, () => {
+    let room = makeRoom(T);
+    for (let i = 0; i < MAX_SPOT_HISTORY + 5; i++) {
+      room = mustOk(addGuestPlayer(room, u(`guest_${i}`, `G${i}`), 1, "1", false, T + i));
+      room = mustOk(removeUser(room, `guest_${i}`, "1", false, T + i));
+    }
+    expect(room.spotHistory).toHaveLength(MAX_SPOT_HISTORY);
+    expect(room.spotHistory?.[0]?.ign).toBe("G5");
+    expect(room.spotHistory?.at(-1)?.ign).toBe(`G${MAX_SPOT_HISTORY + 4}`);
+  });
+
+  it("loads a room stored before stint history existed", () => {
+    const legacy = duo();
+    for (const spot of legacy.spots) delete spot.spotSeatedAt;
+    expect(serializeRoomForWeb(legacy).spotHistory).toEqual([]);
+    const left = mustOk(leaveRoom(legacy, "guest_2", T + 100));
+    expect(brief(left)).toEqual([["Two", 1, T + 10, T + 100, "left"]]);
   });
 });

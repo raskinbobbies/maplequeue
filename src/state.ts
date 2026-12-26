@@ -1,4 +1,12 @@
-import type { PresetSpot, QueueEntry, RoomState, UserRef, World } from "./types.ts";
+import type {
+  PresetSpot,
+  QueueEntry,
+  RoomState,
+  Spot,
+  SpotHistoryReason,
+  UserRef,
+  World
+} from "./types.ts";
 import {
   LEADER_CLAIM_COOLDOWN_MS,
   LEADER_CLAIM_TTL_MS,
@@ -6,6 +14,7 @@ import {
   MAX_ETA_MINUTES,
   MAX_QUEUE,
   MAX_RECENT_PLAYERS,
+  MAX_SPOT_HISTORY,
   MAX_SPOTS,
   MAX_VISUAL_QUEUE,
   MAX_VISUAL_SPOT_WAITERS,
@@ -89,8 +98,43 @@ function cloneState(state: RoomState): RoomState {
       ...(q.preferredSpots && q.preferredSpots.length > 0
         ? { preferredSpots: [...q.preferredSpots] }
         : {})
-    }))
+    })),
+    ...(state.spotHistory ? { spotHistory: state.spotHistory.map((e) => ({ ...e })) } : {})
   };
+}
+
+/** Call before the occupant leaves the spot; `state` must already be a clone. */
+function recordSpotStint(
+  state: RoomState,
+  spot: Spot,
+  endedAt: number,
+  reason: SpotHistoryReason
+): void {
+  const occupant = spot.occupant;
+  if (!occupant) return;
+  const startedAt = Math.min(spot.spotSeatedAt ?? spot.seatedAt ?? endedAt, endedAt);
+  state.spotHistory = [
+    ...(state.spotHistory ?? []),
+    {
+      ign: occupant.ign || occupant.name,
+      maplePhotoUrl: occupant.maplePhotoUrl ?? null,
+      ...(occupant.verified ? { verified: true } : {}),
+      spotIndex: spot.index,
+      spotLabel: spot.label,
+      startedAt,
+      endedAt,
+      reason
+    }
+  ].slice(-MAX_SPOT_HISTORY);
+}
+
+/** Closing keeps the occupants in the snapshot but ends their stints. */
+function endAllStints(state: RoomState, now: number): void {
+  for (const spot of state.spots) {
+    recordSpotStint(state, spot, now, "closed");
+    spot.spotSeatedAt = null;
+    spot.leavingAt = null;
+  }
 }
 
 export function normalizePreferredSpots(
@@ -513,6 +557,16 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
         ? { preferredSpots: [...q.preferredSpots] }
         : {})
     })),
+    spotHistory: (state.spotHistory ?? []).map((e) => ({
+      ign: e.ign,
+      maplePhotoUrl: isAllowedClassicRankPhotoUrl(e.maplePhotoUrl) ? e.maplePhotoUrl : null,
+      ...(e.verified ? { verified: true } : {}),
+      spotIndex: e.spotIndex,
+      spotLabel: e.spotLabel,
+      startedAt: e.startedAt,
+      endedAt: e.endedAt,
+      reason: e.reason
+    })),
     status: state.status,
     revision: state.revision,
     visualRevision: state.visualRevision,
@@ -556,6 +610,7 @@ export function createRoom(input: CreateRoomInput): RoomState {
       note: sanitizeNote(s.note),
       occupant: idx === 0 ? creator : null,
       seatedAt: idx === 0 ? input.now : null,
+      spotSeatedAt: idx === 0 ? input.now : null,
       leavingAt: null,
       pendingOffer: null
     })),
@@ -839,6 +894,7 @@ export function offerSpot(
     nextSpot.pendingOffer = null;
     nextSpot.occupant = entry.user;
     nextSpot.seatedAt = now;
+    nextSpot.spotSeatedAt = now;
     nextSpot.leavingAt = null;
     recordRecentPlayer(next, entry.user);
     bumpRevision(next, now, true);
@@ -914,6 +970,7 @@ export function claimSpot(
   nextSpot.pendingOffer = null;
   nextSpot.occupant = seatedUser;
   nextSpot.seatedAt = now;
+  nextSpot.spotSeatedAt = now;
   nextSpot.leavingAt = null;
   ensureLeaderWhenSeated(next, seatedUser);
   recordRecentPlayer(next, seatedUser);
@@ -963,6 +1020,11 @@ export function seatOrMoveUser(
     const displaced = dest.occupant;
     const displacedSeatedAt = dest.seatedAt;
     const displacedLeavingAt = dest.leavingAt ?? null;
+    const reason = displaced ? "swapped" : "moved";
+    recordSpotStint(next, fromSpot, now, reason);
+    recordSpotStint(next, dest, now, reason);
+    dest.spotSeatedAt = now;
+    fromSpot.spotSeatedAt = displaced ? now : null;
     dest.occupant = fromSpot.occupant;
     dest.seatedAt = fromSpot.seatedAt;
     dest.leavingAt = fromSpot.leavingAt ?? null;
@@ -998,9 +1060,11 @@ export function seatOrMoveUser(
   if (offerRow) offerRow.pendingOffer = null;
   if (qIdx !== -1) next.queue.splice(qIdx, 1);
   const displaced = dest.occupant;
+  recordSpotStint(next, dest, now, "replaced");
   dest.pendingOffer = null;
   dest.occupant = targetUser;
   dest.seatedAt = now;
+  dest.spotSeatedAt = now;
   dest.leavingAt = null;
   ensureLeaderWhenSeated(next, targetUser);
   // A replaced occupant leaves the party; a Leader keeps the role, as on leaving
@@ -1061,8 +1125,10 @@ export function moveToQueue(
       return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
     }
     if (seated) {
+      recordSpotStint(next, seated, now, "vacated");
       seated.occupant = null;
       seated.seatedAt = null;
+      seated.spotSeatedAt = null;
       seated.leavingAt = null;
     }
     if (offered) offered.pendingOffer = null;
@@ -1156,6 +1222,7 @@ export function addGuestPlayer(
     dest.pendingOffer = null;
     dest.occupant = guest;
     dest.seatedAt = now;
+    dest.spotSeatedAt = now;
     dest.leavingAt = null;
     recordRecentPlayer(next, guest);
     bumpRevision(next, now, true);
@@ -1200,8 +1267,10 @@ export function leaveRoom(state: RoomState, actor: LeaderActor, now: number): St
   const departing = findRoomUser(next, userId);
   const seated = next.spots.find((s) => s.occupant?.id === userId);
   if (seated) {
+    recordSpotStint(next, seated, now, "left");
     seated.occupant = null;
     seated.seatedAt = null;
+    seated.spotSeatedAt = null;
     seated.leavingAt = null;
     settleDeparture(next, departing);
     bumpRevision(next, now, true);
@@ -1269,8 +1338,10 @@ export function removeUser(
     const seated = next.spots.find((s) => s.occupant?.id === targetUserId);
     if (seated) {
       done.push(`Removed ${formatUserMention(seated.occupant!)} from **${seated.index + 1} · ${seated.label}**.`);
+      recordSpotStint(next, seated, now, "removed");
       seated.occupant = null;
       seated.seatedAt = null;
+      seated.spotSeatedAt = null;
       seated.leavingAt = null;
       platformChanged = true;
     }
@@ -1633,6 +1704,7 @@ export function editSpots(
       note: s.note === undefined ? (prev?.note ?? null) : sanitizeNote(s.note),
       occupant: prev?.occupant ?? null,
       seatedAt: prev?.seatedAt ?? null,
+      spotSeatedAt: prev?.spotSeatedAt ?? null,
       leavingAt: prev?.occupant ? (prev.leavingAt ?? null) : null,
       pendingOffer: prev?.pendingOffer ?? null
     };
@@ -1676,7 +1748,7 @@ export function closeRoom(
   const next = cloneState(state);
   next.status = "closed";
   next.pendingLeaderClaim = null;
-  for (const spot of next.spots) spot.leavingAt = null;
+  endAllStints(next, now);
   bumpRevision(next, now, false);
   return { ok: true, state: next, visualChanged: false, reply: "Ended the map queue." };
 }
@@ -1743,7 +1815,8 @@ export function expireRoom(state: RoomState, now: number): RoomState {
   const next = cloneState(state);
   next.status = "closed";
   next.pendingLeaderClaim = null;
-  for (const spot of next.spots) spot.leavingAt = null;
+  // An already closed room has its stints recorded
+  if (state.status !== "closed") endAllStints(next, now);
   next.revision += 1;
   next.updatedAt = now;
   return next;

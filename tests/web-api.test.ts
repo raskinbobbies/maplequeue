@@ -2153,4 +2153,38 @@ describe("direct Web entry into Discord-opened rooms", () => {
     }
     expect(await rawState()).toEqual(before);
   });
+
+  it("sends spot history without raw IDs on GET, /action and the WebSocket", async () => {
+    const { code, api, request, env, discordSession, sockets } = await setup();
+    const sent: string[] = [];
+    const capture = ((payload: string) => sent.push(payload)) as unknown as () => void;
+    sockets.push({ send: capture, close: () => {} });
+    expect((await request(code)).body.state.spotHistory).toEqual([]);
+
+    const left = await api({ action: "leave" }, await discordSession(LEADER, "Alpha"));
+    const stint = { ign: "Alpha", maplePhotoUrl: null, spotIndex: 0, reason: "left" };
+    const fetched = await request(code);
+    const broadcast = JSON.parse(sent.at(-1)!);
+
+    stubWebSockets();
+    vi.stubGlobal("WebSocketPair", class {
+      0 = {};
+      1 = { send: capture, close: () => {} };
+    });
+    await worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/rooms/${code}/ws`, {
+        headers: { Upgrade: "websocket", Origin: "https://maplelounge.app" }
+      }),
+      env
+    );
+    const greeting = JSON.parse(sent.at(-1)!);
+
+    for (const state of [left.body.state, fetched.body.state, broadcast.state, greeting.state]) {
+      expect(state.spotHistory).toEqual([expect.objectContaining(stint)]);
+      expect(JSON.stringify(state)).not.toContain(LEADER);
+    }
+    expect(Object.keys(fetched.body.state.spotHistory[0]).sort()).toEqual(
+      ["endedAt", "ign", "maplePhotoUrl", "reason", "spotIndex", "spotLabel", "startedAt"]
+    );
+  });
 });
