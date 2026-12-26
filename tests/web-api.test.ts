@@ -10,8 +10,15 @@ import {
   signVerifyCheckToken,
   sanitizeWebReply,
   signWebToken,
+  verifyWebToken,
+  buildWebRoomUrl,
+  buildSignedWebRoomUrl,
+  claimVerifiedIgn,
+  lookupVerifiedIgn,
+  releaseAllVerifiedIgnsForOwner,
   WEB_TOKEN_TTL_MS
 } from "../src/web-api.ts";
+import { signVerifyHandoffToken, verifyVerifiedIgnToken, VERIFIED_PASS_TTL_MS } from "../src/verify.ts";
 import { parseCustomId } from "../src/discord-security.ts";
 import type { Env, PresetSpot, RoomState } from "../src/types.ts";
 
@@ -799,5 +806,192 @@ describe("MapleLounge ClassicRank whisper verification API", () => {
     calls.length = 0;
     expect((await post("swap", check)).body).toMatchObject({ status: "expired" });
     expect(calls).toEqual([`GET /verify/${code}`]);
+  });
+});
+
+describe("Discord to web verified IGN handoff", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearClassicRankCache();
+    clearPartnerRateLimits();
+  });
+
+  async function setup() {
+    const env = { DISCORD_BOT_TOKEN: "secret", CLASSICRANK_API_KEY: "cr-key" } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+    const upstream = {
+      character: () =>
+        Response.json({
+          data: { world: "windia", name: "Alpha", level: 94, job: "Hunter", photo: "https://classicrank.com/photos/1.png" }
+        })
+    };
+    globalThis.fetch = vi.fn(async () => upstream.character()) as unknown as typeof fetch;
+    await claimVerifiedIgn(env, "Alpha", "Windia", "discord:1");
+    const token = (over: Partial<{ d: string; exp: number }> = {}) =>
+      signVerifyHandoffToken({ d: "1", ign: "Alpha", w: "Windia", exp: Date.now() + 60_000, ...over }, "secret");
+    const redeem = async (body: unknown) => {
+      const res = await worker.fetch(
+        new Request("https://queue.maplelounge.app/api/web/verify/handoff", {
+          method: "POST",
+          headers: { Origin: "https://maplelounge.app", "CF-Connecting-IP": "9.9.9.9" },
+          body: JSON.stringify(body)
+        }),
+        env
+      );
+      return { status: res.status, headers: res.headers, body: (await res.json()) as Record<string, unknown> };
+    };
+    const owners = async () => (await lookupVerifiedIgn(env, "Alpha", "Windia"))?.ownerIds.sort() ?? [];
+    return { env, upstream, token, redeem, owners };
+  }
+
+  it("adds the browser as a co-owner and returns a pass with character metadata", async () => {
+    const { token, redeem, owners } = await setup();
+    const res = await redeem({ token: await token(), ownerId: "web:abcd1" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("https://maplelounge.app");
+    expect(res.body).toMatchObject({
+      ok: true,
+      ign: "Alpha",
+      world: "Windia",
+      photoUrl: "https://classicrank.com/photos/1.png",
+      level: 94,
+      job: "Hunter",
+      guild: null
+    });
+    const pass = await verifyVerifiedIgnToken(String(res.body.verifiedToken), "secret");
+    expect(pass).toMatchObject({ ownerId: "web:abcd1", ign: "Alpha", world: "Windia", verifiedAt: res.body.verifiedAt });
+    expect(pass!.exp).toBe(pass!.verifiedAt + VERIFIED_PASS_TTL_MS);
+    expect(await owners()).toEqual(["discord:1", "web:abcd1"]);
+  });
+
+  it("still redeems when ClassicRank fails", async () => {
+    const { upstream, token, redeem } = await setup();
+    upstream.character = () => new Response("down", { status: 500 });
+    const res = await redeem({ token: await token(), ownerId: "web:abcd1" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ photoUrl: null, level: null, job: null, guild: null });
+  });
+
+  it("rejects expired, tampered and missing tokens and bad owner IDs", async () => {
+    const { token, redeem, owners } = await setup();
+    for (const bad of [await token({ exp: Date.now() - 1 }), `${await token()}x`]) {
+      const res = await redeem({ token: bad, ownerId: "web:abcd1" });
+      expect(res).toMatchObject({ status: 401, body: { ok: false, code: "HANDOFF_EXPIRED" } });
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+    }
+    expect((await redeem({ ownerId: "web:abcd1" })).status).toBe(400);
+    for (const ownerId of ["WEB:abcd1", "discord:123", "zzz:1234"]) {
+      expect((await redeem({ token: await token(), ownerId })).status).toBe(400);
+    }
+    expect(await owners()).toEqual(["discord:1"]);
+  });
+
+  it("refuses a link whose Discord account was released or replaced", async () => {
+    const { env, token, redeem, owners } = await setup();
+    const link = await token();
+    await releaseAllVerifiedIgnsForOwner(env, "discord:1");
+    const released = await redeem({ token: link, ownerId: "web:abcd1" });
+    expect(released).toMatchObject({ status: 403, body: { code: "HANDOFF_REVOKED" } });
+    expect(await owners()).toEqual([]);
+
+    await claimVerifiedIgn(env, "Alpha", "Windia", "discord:2");
+    expect((await redeem({ token: link, ownerId: "web:abcd1" })).status).toBe(403);
+    expect(await owners()).toEqual(["discord:2"]);
+  });
+
+  it("reports a directory outage as 503, not as revocation", async () => {
+    const { env, token, redeem } = await setup();
+    const link = await token();
+    for (const fetch of [
+      async () => new Response("boom", { status: 500 }),
+      async () => {
+        throw new Error("unreachable");
+      }
+    ]) {
+      env.MAP_ROOMS = { idFromName: (n: string) => n, get: () => ({ fetch }) } as unknown as DurableObjectNamespace;
+      const res = await redeem({ token: link, ownerId: "web:abcd1" });
+      expect(res).toMatchObject({ status: 503, body: { code: "VERIFY_UNAVAILABLE" } });
+    }
+  });
+
+  it("does not add the browser when revocation lands just before the claim", async () => {
+    const { env, token, redeem, owners } = await setup();
+    const rooms = env.MAP_ROOMS;
+    env.MAP_ROOMS = {
+      idFromName: (n: string) => n,
+      get: (n: string) => ({
+        fetch: async (url: string, init?: RequestInit) => {
+          const room = rooms.get(n as never);
+          if (init?.method === "PUT" && String(init.body).includes("requireOwnerId")) {
+            await room.fetch(`https://room.internal/verified-ign?ownerId=discord:1&all=1`, { method: "DELETE" });
+          }
+          return room.fetch(url, init);
+        }
+      })
+    } as unknown as DurableObjectNamespace;
+    expect((await redeem({ token: await token(), ownerId: "web:abcd1" })).status).toBe(403);
+    expect(await owners()).toEqual([]);
+  });
+
+  it("keeps every signed room link within Discord's limit at maximum input sizes", async () => {
+    const id = "1234567890123456789";
+    const pass = await signVerifyHandoffToken(
+      { d: id, ign: "Abcdefghijklm", w: "Windia", exp: Date.now() + 60_000 },
+      "secret"
+    );
+    for (const version of ["2026-12-21%2015%3A38%3A52", "f".repeat(64), "f".repeat(300)]) {
+      const claims = {
+        code: "dcabcdefghij",
+        doName: `${id}:${id}`,
+        r: id,
+        u: id,
+        name: "Abcdefghijklm",
+        ign: "Abcdefghijklm",
+        photo: `https://classicrank.com/photos/1017171.png?v=${version}`,
+        v: 1 as const,
+        m: 1 as const,
+        exp: Date.now() + WEB_TOKEN_TTL_MS
+      };
+      for (const vp of [pass, undefined]) {
+        const url = new URL(await buildSignedWebRoomUrl(claims, "secret", vp));
+        expect(url.href.length).toBeLessThanOrEqual(512);
+        const params = new URLSearchParams(url.hash.split("?")[1]);
+        expect(params.get("vp")).toBe(vp ?? null);
+        expect(await verifyWebToken(params.get("t"), "secret")).toMatchObject({ u: id, ign: "Abcdefghijklm" });
+      }
+    }
+  });
+
+  it("shares the per-IP verify rate limit", async () => {
+    const { redeem } = await setup();
+    for (let i = 0; i < 60; i++) expect((await redeem({ ownerId: "web:abcd1" })).status).toBe(400);
+    const limited = await redeem({ ownerId: "web:abcd1" });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
+  });
+
+  it("fits a room token and handoff pass into a Discord link button with real-sized IDs", async () => {
+    const id = "1234567890123456789";
+    const claims = {
+      code: "dcabcdefghij",
+      doName: `${id}:${id}`,
+      r: id,
+      u: id,
+      name: "Abcdefghijklm",
+      ign: "Abcdefghijklm",
+      photo: "https://classicrank.com/photos/1017171.png?v=1798264000",
+      v: 1 as const,
+      m: 1 as const,
+      exp: Date.now() + WEB_TOKEN_TTL_MS
+    };
+    const room = await signWebToken(claims, "secret", true);
+    const pass = await signVerifyHandoffToken({ d: id, ign: claims.ign, w: "Windia", exp: claims.exp }, "secret");
+    const url = buildWebRoomUrl(claims.code, room, pass);
+    expect(url).toContain(`&vp=${pass}`);
+    expect(url.length).toBeLessThanOrEqual(512);
+    expect(await verifyWebToken(room, "secret")).toEqual(claims);
+    expect(buildWebRoomUrl(claims.code, "x".repeat(400), pass)).not.toContain("&vp=");
   });
 });

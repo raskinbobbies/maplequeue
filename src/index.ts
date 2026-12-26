@@ -51,7 +51,7 @@ import {
   type ClassicRankVerification,
   type ClassicRankVerifyFailure
 } from "./classicrank.ts";
-import { isVerifiedOwner } from "./verify.ts";
+import { HANDOFF_TOKEN_TTL_MS, isVerifiedOwner, signVerifyHandoffToken } from "./verify.ts";
 import {
   EDITOR_TOKEN_TTL_MS,
   editorHeaders,
@@ -62,7 +62,8 @@ import {
 } from "./editor.ts";
 import {
   buildDiscordWebRoomCode,
-  buildWebRoomUrl,
+  buildSignedWebRoomUrl,
+  buildWebSyncPassUrl,
   claimVerifiedIgn,
   extractWebRoomCode,
   handleWebApiRequest,
@@ -70,7 +71,6 @@ import {
   lookupVerifiedIgn,
   releaseAllVerifiedIgnsForOwner,
   releaseVerifiedIgn,
-  signWebToken,
   upsertDirectoryEntry,
   WEB_TOKEN_TTL_MS
 } from "./web-api.ts";
@@ -315,6 +315,28 @@ async function requireLinkedActor(
   };
 }
 
+function handoffToken(env: Env, discordId: string, ign: string, world: World): Promise<string> {
+  return signVerifyHandoffToken(
+    { d: discordId, ign, w: world, exp: Date.now() + HANDOFF_TOKEN_TTL_MS },
+    env.DISCORD_BOT_TOKEN
+  );
+}
+
+/** Handoff pass for an Open in Web link; `linkedActor` comes from requireLinkedActor, which re-checks ownership. */
+async function handoffForVerifiedActor(env: Env, guildId: string, linkedActor: UserRef): Promise<string | undefined> {
+  if (!linkedActor.verified) return undefined;
+  const profile = await fetchUserProfile(env, guildId, linkedActor.id).catch(() => null);
+  return profile ? handoffToken(env, linkedActor.id, profile.ign, profile.world) : undefined;
+}
+
+const SYNC_PASS_NOTE = "\nKeep this link private (expires in 5m).";
+
+/** Personal link button: only ever attach it to ephemeral replies. */
+async function syncPassRows(env: Env, discordId: string, ign: string, world: World): Promise<unknown[]> {
+  const url = buildWebSyncPassUrl(await handoffToken(env, discordId, ign, world));
+  return [{ type: 1, components: [{ type: 2, style: 5, label: "🌐 Sync ✓ to Website", url }] }];
+}
+
 async function handleIgnUpdate(
   env: Env,
   guildId: string,
@@ -414,7 +436,8 @@ async function handleIgnUpdate(
       ? " Your **✓ Verified** badge is active!"
       : "\nWant a **✓ Verified** badge and 1-to-1 IGN lock? Run `/map verify` (a quick in-game whisper).";
   return {
-    content: `Linked **${c.ign}**${meta} · ${c.world}! Your MapleStory character avatar will now show on map boards.${verifyTip}`
+    content: `Linked **${c.ign}**${meta} · ${c.world}! Your MapleStory character avatar will now show on map boards.${verifyTip}${verified ? SYNC_PASS_NOTE : ""}`,
+    ...(verified ? { components: await syncPassRows(env, baseActor.id, c.ign, c.world) } : {})
   };
 }
 
@@ -561,10 +584,10 @@ async function startDiscordVerification(
     return { content: "That check expired. Run `/map verify` again." };
   }
   const done = await completeDiscordVerification(env, guildId, channelId, interactionId, actor, profile);
+  if (!done.ok) return { content: done.error };
   return {
-    content: done.ok
-      ? `✓ **${profile.ign}** (${profile.world}) verified instantly via ClassicRank!`
-      : done.error
+    content: `✓ **${profile.ign}** (${profile.world}) verified instantly via ClassicRank!${SYNC_PASS_NOTE}`,
+    components: await syncPassRows(env, actor.id, profile.ign, profile.world)
   };
 }
 
@@ -586,8 +609,8 @@ async function linkProvenCharacter(
     const lookup = await lookupClassicRankCharacter(ign, world, fetch, env.CLASSICRANK_API_KEY);
     if (!lookup.ok) {
       return {
-        content: `**${ign}** (${world}) is now **✓ Verified** to your Discord account, but it isn't linked yet. ${lookupFailureText(lookup.reason, ign, world)}\nRun \`/map ign\` once ClassicRank has the character portrait and is available.`,
-        components: []
+        content: `**${ign}** (${world}) is now **✓ Verified** to your Discord account, but it isn't linked yet. ${lookupFailureText(lookup.reason, ign, world)}\nRun \`/map ign\` once ClassicRank has the character portrait and is available.${SYNC_PASS_NOTE}`,
+        components: await syncPassRows(env, actor.id, ign, world)
       };
     }
     const c = lookup.character;
@@ -604,9 +627,9 @@ async function linkProvenCharacter(
   const done = await completeDiscordVerification(env, guildId, channelId, interactionId, actor, profile);
   return {
     content: done.ok
-      ? `**✓ Verified ${profile.ign} (${profile.world})!** Your IGN is now locked to your account and displays a **✓** badge on boards.`
+      ? `**✓ Verified ${profile.ign} (${profile.world})!** Your IGN is now locked to your account and displays a **✓** badge on boards.${SYNC_PASS_NOTE}`
       : done.error,
-    components: []
+    components: done.ok ? await syncPassRows(env, actor.id, profile.ign, profile.world) : []
   };
 }
 
@@ -815,7 +838,8 @@ async function handleSlashCommand(
     const existingVerified = await lookupVerifiedIgn(env, profile.ign, profile.world);
     if (isVerifiedOwner(existingVerified, ownerId)) {
       return ephemeralReply(
-        `**${profile.ign}** (${profile.world}) is already **✓ Verified** and locked to your Discord account!`
+        `**${profile.ign}** (${profile.world}) is already **✓ Verified** and locked to your Discord account!${SYNC_PASS_NOTE}`,
+        await syncPassRows(env, actor.id, profile.ign, profile.world)
       );
     }
 
@@ -1141,13 +1165,14 @@ async function buildSignedDiscordWebLink(
   env: Env,
   state: RoomState,
   actor: UserRef,
-  isMod: boolean
+  isMod: boolean,
+  verifyPassToken?: string
 ): Promise<string> {
   const isWeb = state.source === "web" && Boolean(state.webCode);
   const code = state.webCode || buildDiscordWebRoomCode(state.guildId, state.channelId);
   const doName = isWeb ? `web:${state.webCode}` : `${state.guildId}:${state.channelId}`;
   await upsertDirectoryEntry(env, state, code, doName, false);
-  const token = await signWebToken(
+  return buildSignedWebRoomUrl(
     {
       code,
       doName,
@@ -1160,9 +1185,9 @@ async function buildSignedDiscordWebLink(
       m: isMod ? 1 : 0,
       exp: Date.now() + WEB_TOKEN_TTL_MS
     },
-    env.DISCORD_BOT_TOKEN
+    env.DISCORD_BOT_TOKEN,
+    verifyPassToken
   );
-  return buildWebRoomUrl(code, token);
 }
 
 async function handleComponent(
@@ -1239,7 +1264,8 @@ async function handleComponent(
     ) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod);
+    const verifyPass = await handoffForVerifiedActor(env, interaction.guild_id, linkedActor);
+    const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod, verifyPass);
     return Response.json({
       type: 4,
       data: {
@@ -1342,7 +1368,10 @@ async function handleComponent(
     if (!canManageRoom(state, linkedActor.id, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can open Map Settings.");
     }
-    const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod).catch(() => undefined);
+    const verifyPass = await handoffForVerifiedActor(env, interaction.guild_id, linkedActor);
+    const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod, verifyPass).catch(
+      () => undefined
+    );
     return Response.json({
       type: parsed.action === "manage_back" ? 7 : 4,
       data: buildManagePanelPayload(state, { isMod, actorId: linkedActor.id, webUrl })
@@ -1512,7 +1541,10 @@ async function handleComponent(
     const state = await fetchRoomState(stub).catch(() => null);
     const inQueue = state?.queue.find((q) => q.user.id === linkedActor.id);
     if (state && state.status === "active" && state.roomId === parsed.roomId && inQueue) {
-      const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod).catch(() => undefined);
+      const verifyPass = await handoffForVerifiedActor(env, interaction.guild_id, linkedActor);
+      const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod, verifyPass).catch(
+        () => undefined
+      );
       return Response.json({
         type: 4,
         data: buildQueuePreferencePayload(

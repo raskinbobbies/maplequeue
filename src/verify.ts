@@ -4,6 +4,7 @@ export const VERIFY_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const MAX_VERIFY_ATTEMPTS = 5;
 export const MAX_VERIFY_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
 export const VERIFIED_PASS_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 1 year
+export const HANDOFF_TOKEN_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 const ALLOWED_DISCORD_ATTACHMENT_HOSTS = new Set([
   "cdn.discordapp.com",
@@ -58,6 +59,14 @@ export interface VerifiedIgnTokenPayload {
   world: World;
   ownerId: string;
   verifiedAt: number;
+  exp: number;
+}
+
+/** Short-lived proof that Discord user `d` asked to carry their verified IGN to the web. */
+export interface VerifyHandoffPayload {
+  d: string;
+  ign: string;
+  w: World;
   exp: number;
 }
 
@@ -516,6 +525,61 @@ export async function verifyVerifiedIgnToken(
       verifiedAt: parsed.verifiedAt,
       exp: parsed.exp
     };
+  } catch {
+    return null;
+  }
+}
+
+// The "mlh1." prefix and dedicated key keep handoff tokens from ever validating as any other token
+const HANDOFF_PREFIX = "mlh1.";
+
+async function importHandoffKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(`maplequeue-verify-handoff-v1:${secret}`),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"]
+  );
+}
+
+export async function signVerifyHandoffToken(
+  payload: VerifyHandoffPayload,
+  secret: string
+): Promise<string> {
+  const data = HANDOFF_PREFIX + bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const key = await importHandoffKey(secret);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data)));
+  return `${data}.${bytesToBase64Url(sig)}`;
+}
+
+export async function verifyVerifyHandoffToken(
+  token: string | null | undefined,
+  secret: string,
+  now = Date.now()
+): Promise<VerifyHandoffPayload | null> {
+  if (!token || !secret || token.length > 512 || !token.startsWith(HANDOFF_PREFIX)) return null;
+  const parts = token.slice(HANDOFF_PREFIX.length).split(".");
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts as [string, string];
+  const payloadBytes = base64UrlToBytes(payloadB64);
+  const sig = base64UrlToBytes(sigB64);
+  if (!payloadBytes || !sig || sig.length !== 32) return null;
+  const key = await importHandoffKey(secret);
+  const data = new TextEncoder().encode(HANDOFF_PREFIX + payloadB64);
+  if (!(await crypto.subtle.verify("HMAC", key, sig, data))) return null;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as Partial<VerifyHandoffPayload>;
+    if (
+      typeof parsed?.d !== "string" ||
+      typeof parsed.ign !== "string" ||
+      (parsed.w !== "Windia" && parsed.w !== "Zenith") ||
+      typeof parsed.exp !== "number" ||
+      now > parsed.exp
+    ) {
+      return null;
+    }
+    return { d: parsed.d, ign: parsed.ign, w: parsed.w, exp: parsed.exp };
   } catch {
     return null;
   }

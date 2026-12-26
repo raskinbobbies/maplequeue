@@ -27,12 +27,17 @@ import {
   signVerifiedIgnToken,
   VERIFIED_PASS_TTL_MS,
   verifyVerifiedIgnToken,
+  verifyVerifyHandoffToken,
   type VerifiedIgnRecord
 } from "./verify.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export const WEB_APP_ORIGIN = "https://maplelounge.app";
 export const WEB_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+// Only "web:" owners, case-sensitive: the DO's device cap matches on the lowercase prefix
+const WEB_OWNER_ID_RE = /^web:[A-Za-z0-9_-]{4,52}$/;
+const DISCORD_LINK_URL_MAX = 512;
+const PHOTO_PREFIX = "https://classicrank.com/photos/";
 
 const ALLOWED_ORIGINS = new Set([
   "https://maplelounge.app",
@@ -120,11 +125,37 @@ async function importWebHmacKey(secret: string): Promise<CryptoKey> {
   );
 }
 
+// Positional form of the same claims, so a Discord link button can also carry a handoff token
+function compactWebPayload(p: WebRoomTokenPayload): unknown[] {
+  const photo = p.photo?.startsWith(PHOTO_PREFIX) ? p.photo.slice(PHOTO_PREFIX.length) : p.photo ?? null;
+  const name = p.name === p.ign ? null : p.name;
+  return [p.code, p.doName, p.r, p.u, name, p.ign ?? null, photo, p.v ?? 0, p.m, p.exp];
+}
+
+function expandWebPayload(raw: unknown): Partial<WebRoomTokenPayload> | null {
+  if (!Array.isArray(raw)) return raw as Partial<WebRoomTokenPayload> | null;
+  const [code, doName, r, u, name, ign, photo, v, m, exp] = raw;
+  return {
+    code,
+    doName,
+    r,
+    u,
+    name: name ?? ign,
+    ign,
+    photo: typeof photo === "string" && photo.length > 0 && !photo.includes("://") ? PHOTO_PREFIX + photo : photo,
+    v,
+    m,
+    exp
+  };
+}
+
 export async function signWebToken(
   payload: WebRoomTokenPayload,
-  secret: string
+  secret: string,
+  compact = false
 ): Promise<string> {
-  const payloadB64 = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const json = JSON.stringify(compact ? compactWebPayload(payload) : payload);
+  const payloadB64 = bytesToBase64Url(new TextEncoder().encode(json));
   const key = await importWebHmacKey(secret);
   const sig = new Uint8Array(
     await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payloadB64))
@@ -155,7 +186,7 @@ export async function verifyWebToken(
   const payloadBytes = base64UrlToBytes(payloadB64);
   if (!payloadBytes) return null;
   try {
-    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as Partial<WebRoomTokenPayload>;
+    const parsed = expandWebPayload(JSON.parse(new TextDecoder().decode(payloadBytes)));
     if (
       !parsed ||
       typeof parsed.code !== "string" ||
@@ -266,10 +297,42 @@ export function buildDiscordWebRoomCode(guildId: string, channelId: string): str
   return `dc${h1.toString(36).padStart(6, "0").slice(0, 5)}${h2.toString(36).padStart(6, "0").slice(0, 5)}`;
 }
 
-export function buildWebRoomUrl(code: string, token?: string): string {
+export function buildWebRoomUrl(code: string, token?: string, verifyPassToken?: string): string {
   // Put personal signed tokens directly in the URL fragment (#) so they never hit server logs
   const base = `${WEB_APP_ORIGIN}/#queue/${encodeURIComponent(code)}`;
-  return token ? `${base}?t=${encodeURIComponent(token)}` : base;
+  if (!token) return base;
+  const url = `${base}?t=${encodeURIComponent(token)}`;
+  if (!verifyPassToken) return url;
+  const withPass = `${url}&vp=${encodeURIComponent(verifyPassToken)}`;
+  // Discord rejects the whole message over this limit, so drop the pass rather than the button
+  return withPass.length <= DISCORD_LINK_URL_MAX ? withPass : url;
+}
+
+/**
+ * Sign a room token into a link button URL. Over Discord's limit, shed bytes in order:
+ * compact encoding, then the portrait, then the handoff pass, then the token itself.
+ */
+export async function buildSignedWebRoomUrl(
+  payload: WebRoomTokenPayload,
+  secret: string,
+  verifyPassToken?: string
+): Promise<string> {
+  const variants: Array<[WebRoomTokenPayload, boolean]> = [
+    [payload, false],
+    [payload, true],
+    [{ ...payload, photo: null }, true]
+  ];
+  for (const pass of verifyPassToken ? [verifyPassToken, undefined] : [undefined]) {
+    for (const [claims, compact] of variants) {
+      const url = buildWebRoomUrl(payload.code, await signWebToken(claims, secret, compact), pass);
+      if (url.length <= DISCORD_LINK_URL_MAX && (!pass || url.includes("&vp="))) return url;
+    }
+  }
+  return buildWebRoomUrl(payload.code);
+}
+
+export function buildWebSyncPassUrl(handoffToken: string): string {
+  return `${WEB_APP_ORIGIN}/#sync-pass=${encodeURIComponent(handoffToken)}`;
 }
 
 export function extractWebRoomCode(input: string): string | null {
@@ -309,16 +372,16 @@ export async function claimVerifiedIgn(
   ign: string,
   world: World,
   ownerId: string,
-  force = false
-): Promise<{ ok: true; record: VerifiedIgnRecord } | { ok: false; error: string }> {
+  options: { force?: boolean; requireOwnerId?: string } = {}
+): Promise<{ ok: true; record: VerifiedIgnRecord } | { ok: false; error: string; status: number }> {
   const res = await getDirectoryStub(env).fetch("https://room.internal/verified-ign", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ign, world, ownerId, verifiedAt: Date.now(), force })
+    body: JSON.stringify({ ign, world, ownerId, verifiedAt: Date.now(), ...options })
   });
   const data = (await res.json()) as { ok?: boolean; record?: VerifiedIgnRecord; error?: string };
   if (!res.ok || !data.ok || !data.record) {
-    return { ok: false, error: data.error ?? "IGN is already verified by another player." };
+    return { ok: false, error: data.error ?? "IGN is already verified by another player.", status: res.status };
   }
   return { ok: true, record: data.record };
 }
@@ -534,8 +597,8 @@ async function readVerifyInput(request: Request, needsCode: boolean): Promise<We
   const ownerId = String(body.ownerId ?? "").trim();
   const code = String(body.code ?? "").trim();
   if (!IGN_RE.test(ign)) return fail("Enter a valid 2–13 character IGN.");
-  // Only "web:" owners: Discord IDs are public, and other prefixes would slip past the web owner cap
-  if (!/^web:[a-z0-9_-]{4,52}$/i.test(ownerId)) return fail("Missing session ID.");
+  // Discord IDs are public, and other prefixes would slip past the web owner cap
+  if (!WEB_OWNER_ID_RE.test(ownerId)) return fail("Missing session ID.");
   if (needsCode && !VERIFY_CODE_RE.test(code)) return fail("Invalid verification code.");
   return { ownerId, ign, world, code, checkToken: String(body.checkToken ?? "") };
 }
@@ -587,6 +650,64 @@ function pendingBody(data: ClassicRankVerification, code: string) {
   };
 }
 
+function signWebVerifiedPass(env: Env, ownerId: string, record: VerifiedIgnRecord, exp: number): Promise<string> {
+  return signVerifiedIgnToken(
+    { ign: record.ign, world: record.world, ownerId, verifiedAt: record.verifiedAt, exp },
+    env.DISCORD_BOT_TOKEN
+  );
+}
+
+/** Trade a Discord-issued handoff token for a web verified pass. */
+async function redeemVerifyHandoff(request: Request, env: Env): Promise<Response> {
+  const fail = (status: number, error: string, code?: string) =>
+    jsonWithCors(request, { ok: false, ...(code ? { code } : {}), error }, status);
+  let body: { token?: unknown; ownerId?: unknown };
+  try {
+    body = ((await request.json()) ?? {}) as typeof body;
+  } catch {
+    return fail(400, "Invalid JSON body.");
+  }
+  const ownerId = String(body.ownerId ?? "").trim();
+  if (!WEB_OWNER_ID_RE.test(ownerId)) return fail(400, "Missing session ID.");
+  const token = String(body.token ?? "").trim();
+  if (!token) return fail(400, "Missing sync token.");
+  const payload = await verifyVerifyHandoffToken(token, env.DISCORD_BOT_TOKEN);
+  if (!payload) {
+    return fail(
+      401,
+      "This sync link has expired or is invalid. Run /map verify in Discord for a fresh link.",
+      "HANDOFF_EXPIRED"
+    );
+  }
+  // Ownership may have been released or taken over since the link was made, so the
+  // directory checks the Discord owner and adds the browser in one transaction
+  const claimed = await claimVerifiedIgn(env, payload.ign, payload.w, ownerId, {
+    requireOwnerId: `discord:${payload.d}`
+  }).catch(() => null);
+  if (claimed && !claimed.ok && claimed.status === 403) return fail(403, claimed.error, "HANDOFF_REVOKED");
+  if (!claimed?.ok) {
+    return fail(503, "IGN verification is temporarily unavailable. Please try again shortly.", "VERIFY_UNAVAILABLE");
+  }
+  const { record } = claimed;
+  const { verifiedAt } = record;
+  const verifiedToken = await signWebVerifiedPass(env, ownerId, record, verifiedAt + VERIFIED_PASS_TTL_MS);
+  const lookup = await lookupClassicRankCharacter(record.ign, record.world, fetch, env.CLASSICRANK_API_KEY).catch(
+    () => null
+  );
+  const character = lookup?.ok ? lookup.character : null;
+  return jsonWithCors(request, {
+    ok: true,
+    ign: record.ign,
+    world: record.world,
+    verifiedToken,
+    verifiedAt,
+    photoUrl: character?.photoUrl ?? null,
+    level: character?.level ?? null,
+    job: character?.job ?? null,
+    guild: character?.guild ?? null
+  });
+}
+
 async function completeWebVerification(
   request: Request,
   env: Env,
@@ -600,16 +721,7 @@ async function completeWebVerification(
     return jsonWithCors(request, { ok: false, error: claimed.error }, 409);
   }
   const { record } = claimed;
-  const verifiedToken = await signVerifiedIgnToken(
-    {
-      ign: record.ign,
-      world: record.world,
-      ownerId: record.ownerId,
-      verifiedAt: record.verifiedAt,
-      exp: Date.now() + VERIFIED_PASS_TTL_MS
-    },
-    env.DISCORD_BOT_TOKEN
-  );
+  const verifiedToken = await signWebVerifiedPass(env, record.ownerId, record, Date.now() + VERIFIED_PASS_TTL_MS);
   return jsonWithCors(request, {
     ok: true,
     status: "verified",
@@ -779,10 +891,14 @@ export async function handleWebApiRequest(
     });
   }
 
-  if (request.method === "POST" && /^\/api\/web\/verify\/(start|poll|swap)$/.test(url.pathname)) {
+  if (request.method === "POST" && /^\/api\/web\/verify\/(start|poll|swap|handoff)$/.test(url.pathname)) {
     const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
     const retryAfter = slidingRetryAfter(verifyHits, VERIFY_LIMIT, ip);
     if (retryAfter > 0) return rateLimitedResponse(request, retryAfter);
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/web/verify/handoff") {
+    return redeemVerifyHandoff(request, env);
   }
 
   if (request.method === "POST" && url.pathname === "/api/web/verify/start") {
