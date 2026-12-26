@@ -372,6 +372,12 @@ export function buildBoardPayload(
           style: 2,
           label: "🌐 Open in Web",
           custom_id: buildCustomId(state.roomId, "open_web")
+        },
+        {
+          type: 2,
+          style: 2,
+          label: "? Help",
+          custom_id: buildCustomId(state.roomId, "help")
         }
       ]
     });
@@ -415,6 +421,16 @@ export function buildBoardPayload(
       type: 10,
       content: "_This map queue has ended._"
     });
+  }
+
+  // 8 spot Sections + map image lands at 41: fold the footer into the last Section
+  // (the +1 is the Container itself)
+  if (countComponents(containerChildren) + 1 > 40) {
+    const footerAt = containerChildren.findIndex((c) => c.content === footerText);
+    const lastSection = containerChildren[footerAt - 1]!;
+    const text = (lastSection.components as DiscordComponent[])[0]!;
+    text.content = `${text.content}\n${footerText}`;
+    containerChildren.splice(footerAt, 1);
   }
 
   const payload: DiscordMessagePayload = {
@@ -988,6 +1004,12 @@ export function buildLauncherPayload(): DiscordMessagePayload {
                 style: 1, // Primary
                 label: "Link Maple IGN",
                 custom_id: buildCustomId("launcher", "ign")
+              },
+              {
+                type: 2, // Button
+                style: 2, // Secondary
+                label: "? Help",
+                custom_id: buildCustomId("launcher", "help")
               }
             ]
           }
@@ -995,6 +1017,31 @@ export function buildLauncherPayload(): DiscordMessagePayload {
       }
     ]
   };
+}
+
+/** Ephemeral quick-guide behind the "? Help" buttons. Button labels must match the cards. */
+export function buildDiscordHelpText(): string {
+  return [
+    "## MapleQueue — Quick Guide",
+    "**Join a queue**",
+    "1. Click **Link Maple IGN** once (**My IGN** on a map board).",
+    "2. Click **+ Join Queue** and pick your platform spot(s), or Any.",
+    "3. When the Party Leader offers you a spot, click **✓ Claim Spot** within **3 minutes**, or use **🌐 Open in Web** for live chimes and drag-and-drop.",
+    "",
+    "**Verify your IGN (optional)**",
+    "Already verified on [ClassicRank](<https://classicrank.com>)? Linking your IGN verifies you instantly. Otherwise run `/map verify` and whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",
+    "",
+    "**Party Leader controls**",
+    "• On the board: **↑ Offer #1**, **+ Add Player** (in-game guests), **Move / Assign**, **Remove Player**.",
+    "• **Map Settings:** edit channel (1–40) or spots, pass leadership, bump or end the map.",
+    "• **🌐 Open in Web:** drag-and-drop buddies, move pins, add one-line spot notes (like `Rec. Lv 55+`).",
+    "",
+    "**Sync a web room**",
+    "Start a map on [maplelounge.app](<https://maplelounge.app>), copy its room code, then click **Sync Web Room** on the launcher (or `/map attach <code>`).",
+    "",
+    "**Commands**",
+    "`/map open` · `/map close` · `/map ign` · `/map verify` · `/map attach` · `/map panel` · `/map deletedata`"
+  ].join("\n");
 }
 
 export function buildAttachWebModal(): {

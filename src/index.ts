@@ -31,6 +31,7 @@ import {
   buildIgnRequiredPayload,
   buildLauncherOpenModal,
   buildLauncherPayload,
+  buildDiscordHelpText,
   buildLinkIgnModal,
   buildManageAssignTargetPayload,
   buildManagePanelPayload,
@@ -1061,6 +1062,9 @@ async function handleComponent(
 
   const parsed = parseCustomId(interaction.data?.custom_id);
   if (!parsed) return ephemeralReply("Invalid button payload.");
+
+  // Help works for everyone: no linked IGN or live room needed
+  if (parsed.action === "help") return ephemeralReply(buildDiscordHelpText());
 
   // Always allow linking IGN and leaving a queue/spot even before linking an IGN
   if (parsed.roomId === "launcher" && parsed.action === "ign") {

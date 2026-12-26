@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildAddGuestModal,
   buildBoardPayload,
+  buildDiscordHelpText,
   buildEditChannelModal,
   buildEditSpotsModal,
   buildIgnRequiredPayload,
@@ -12,7 +13,8 @@ import {
   buildMovePanelPayload,
   buildRemovePanelPayload,
   countComponents,
-  countTextChars
+  countTextChars,
+  type DiscordComponent
 } from "../src/format.ts";
 import {
   addGuestPlayer,
@@ -27,6 +29,13 @@ import { autocompletePresets, MAP_PRESETS, parseCustomPlatforms, resolvePreset }
 import { DISCORD_IS_COMPONENTS_V2, MAX_QUEUE, type RoomState, type UserRef } from "../src/types.ts";
 
 const u = (id: string, name: string): UserRef => ({ id, name, avatar: null });
+
+function actionRows(components: DiscordComponent[]): DiscordComponent[][] {
+  return components.flatMap((c) => {
+    const children = (c.components ?? []) as DiscordComponent[];
+    return c.type === 1 ? [children] : actionRows(children);
+  });
+}
 
 function mustOk<T extends { ok: boolean; state?: RoomState }>(res: T): RoomState {
   expect(res.ok).toBe(true);
@@ -81,6 +90,19 @@ describe("format and Discord limits", () => {
     const offeredPayload = buildBoardPayload(offered);
     expect(JSON.stringify(offeredPayload.components)).toContain("✓ Claim Spot");
     expect(countComponents(offeredPayload.components)).toBeLessThanOrEqual(40);
+
+    // ? Help fits on every variant, including with the map image and a pending offer
+    for (const state of [room, offered]) {
+      for (const opts of [{}, { attachmentFilename: "map-r42.png" }]) {
+        const board = buildBoardPayload(state, opts);
+        const json = JSON.stringify(board.components);
+        expect(json).toContain(`mq:${state.roomId}:help`);
+        expect(json).toContain("Data & avatars by [ClassicRank]");
+        expect(countComponents(board.components)).toBeLessThanOrEqual(40);
+        expect(countTextChars(board.components)).toBeLessThanOrEqual(4000);
+        for (const row of actionRows(board.components)) expect(row.length).toBeLessThanOrEqual(5);
+      }
+    }
 
     // Keeping an existing attachment also emits the MediaGallery referencing that filename
     const kept = buildBoardPayload(room, {
@@ -242,6 +264,15 @@ describe("format and Discord limits", () => {
     const launcherStr = JSON.stringify(launcher.components);
     expect(launcherStr).toContain("mq:launcher:pick");
     expect(launcherStr).toContain("mq:launcher:custom");
+    expect(launcherStr).toContain("mq:launcher:help");
+    for (const row of actionRows(launcher.components)) expect(row.length).toBeLessThanOrEqual(5);
+    expect(JSON.stringify(activeBoard.components)).toContain("? Help");
+    expect(JSON.stringify(closedBoard.components)).not.toContain("? Help");
+
+    // Guide stays short and never unfurls embeds
+    const help = buildDiscordHelpText();
+    expect(help.length).toBeLessThanOrEqual(1800);
+    expect(help).not.toMatch(/\]\(https?:|(^|\s)https?:/);
     for (const preset of MAP_PRESETS) {
       const m = buildLauncherOpenModal(preset);
       expect(m.type).toBe(9);

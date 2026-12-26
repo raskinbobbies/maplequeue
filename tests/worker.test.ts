@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearClassicRankCache } from "../src/classicrank.ts";
 import worker from "../src/index.ts";
+import { buildDiscordHelpText } from "../src/format.ts";
 import { createDiscordClient, DiscordApiError } from "../src/discord-api.ts";
 import { createRoom } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
@@ -245,6 +246,29 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
         expect(r.status).toBe(200);
         expect(sentCmds[0]?.type).toBe(tc.expectedType);
       }
+
+      // ? Help is ephemeral and needs neither a linked IGN nor a room
+      sentCmds.length = 0;
+      for (const custom_id of ["mq:launcher:help", "mq:room77:help", "mq:gone:help"]) {
+        const res = await worker.fetch(
+          await signedRequest(kp, {
+            id: `i-help-${custom_id}`,
+            type: 3,
+            token: "t",
+            guild_id: "g1",
+            channel_id: "c1",
+            member: { user: { id: "u-noign", username: "NoIgnUser" }, permissions: "0" },
+            data: { custom_id }
+          }),
+          env
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { type: number; data: { flags: number; content: string } };
+        expect(body.type).toBe(4);
+        expect(body.data.flags).toBe(64);
+        expect(body.data.content).toBe(buildDiscordHelpText());
+      }
+      expect(sentCmds).toHaveLength(0);
 
       // Unlinked user is gated on Join with a 1-click Link My IGN button, but can still Leave
       sentCmds.length = 0;
