@@ -57,6 +57,8 @@ export interface DiscordClient {
   ): Promise<"exists" | "missing" | "forbidden" | "unknown">;
   getLatestChannelMessageId(channelId: string): Promise<string | null>;
   deleteChannelMessage(channelId: string, messageId: string): Promise<void>;
+  /** Like `deleteChannelMessage`, but throws `DiscordApiError` so the caller can retry. */
+  deleteChannelMessageOrThrow(channelId: string, messageId: string): Promise<void>;
   createPublicThread(
     channelId: string,
     name: string,
@@ -332,6 +334,24 @@ export function createDiscordClient(
       } catch {
         // Best-effort cleanup
       }
+    },
+
+    async deleteChannelMessageOrThrow(channelId, messageId) {
+      const res = await fetchImpl(`${DISCORD_API_BASE}/channels/${channelId}/messages/${messageId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bot ${botToken}`, "User-Agent": USER_AGENT },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+      });
+      if (res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return;
+      }
+      if (res.status === 429) {
+        const { ms, bodyText } = await parseRetryAfterMs(res);
+        throw new DiscordApiError(429, bodyText, ms, parseDiscordCode(bodyText));
+      }
+      const text = await res.text().catch(() => "");
+      throw new DiscordApiError(res.status, text, null, parseDiscordCode(text));
     },
 
     async createPublicThread(channelId, name, autoArchiveDuration = 1440) {

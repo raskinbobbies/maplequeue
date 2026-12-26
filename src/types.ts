@@ -137,6 +137,8 @@ export const OPENING_TIMEOUT_MS = 45 * 1000;
 export const MAX_ETA_MINUTES = 720;
 export const ETA_PRESET_MINUTES = [15, 30, 60, 120] as const;
 export const PING_TTL_MS = 10 * 60 * 1000;
+/** Discord only dedupes a message nonce for a few minutes, so a retry later than this could post twice. */
+export const EXPIRY_PING_MAX_AGE_MS = 2 * 60 * 1000;
 export const SYNC_RECOVERY_ALARM_MS = 15 * 1000;
 export const DISCORD_IS_COMPONENTS_V2 = 1 << 15; // 32768
 export const DISCORD_EPHEMERAL = 1 << 6; // 64

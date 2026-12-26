@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MapRoomDO } from "../src/room-do.ts";
-import { OFFER_TTL_MS, PING_TTL_MS, type Env, type RoomState } from "../src/types.ts";
+import {
+  EXPIRY_PING_MAX_AGE_MS,
+  OFFER_TTL_MS,
+  PING_TTL_MS,
+  type Env,
+  type RoomState
+} from "../src/types.ts";
 import { createSqliteState } from "./shims/sqlite-state.ts";
 
 const T0 = 1_000_000;
@@ -18,6 +24,10 @@ describe("MapRoomDO spot offer expiry", () => {
   let notices: Notice[];
   let deletes: string[];
   let noticeStatus: number;
+  let noticeAttempts: number;
+  let deleteStatus: number;
+  let unarchives: number;
+  let archived: boolean;
 
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -25,18 +35,32 @@ describe("MapRoomDO spot offer expiry", () => {
     notices = [];
     deletes = [];
     noticeStatus = 200;
+    noticeAttempts = 0;
+    deleteStatus = 204;
+    unarchives = 0;
+    archived = false;
+    const archivedError = () => Response.json({ code: 50083 }, { status: 400 });
+    const failure = (status: number) => Response.json({ retry_after: 30 }, { status });
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (init?.method === "DELETE") {
+          if (archived) return archivedError();
           deletes.push(url.split("/").pop()!);
-          return new Response(null, { status: 204 });
+          return deleteStatus === 204 ? new Response(null, { status: 204 }) : failure(deleteStatus);
         }
         if (typeof init?.body === "string") {
           const body = JSON.parse(init.body);
+          if (body.archived === false) {
+            unarchives += 1;
+            archived = false;
+            return Response.json({});
+          }
           if (typeof body.content === "string" && body.content.startsWith("⏰")) {
-            if (noticeStatus !== 200) return new Response("{}", { status: noticeStatus });
+            noticeAttempts += 1;
+            if (archived) return archivedError();
+            if (noticeStatus !== 200) return failure(noticeStatus);
             notices.push(body);
             return Response.json({ id: `notice-${notices.length}` });
           }
@@ -195,6 +219,97 @@ describe("MapRoomDO spot offer expiry", () => {
       expect(rows("pending_expiry_pings")).toEqual([]);
       expect(notices).toEqual([]);
     }
+  });
+
+  async function expire() {
+    const room = await setup();
+    vi.setSystemTime(EXPIRY);
+    await room.state();
+    return room;
+  }
+
+  async function wake(room: Awaited<ReturnType<typeof setup>>, at: number) {
+    vi.setSystemTime(at);
+    await room.room.alarm();
+    await room.flush();
+  }
+
+  it("waits out a 429 on the ping and then sends it once", async () => {
+    noticeStatus = 429;
+    const room = await expire();
+    expect(room.alarms.at(-1)).toBe(EXPIRY + 30_000);
+
+    noticeStatus = 200;
+    await wake(room, EXPIRY + 29_000);
+    expect(noticeAttempts).toBe(1);
+    await wake(room, EXPIRY + 30_000);
+    await wake(room, EXPIRY + 31_000);
+    expect(notices).toHaveLength(1);
+  });
+
+  it("unarchives the thread to send the ping and to delete it", async () => {
+    const room = await setup();
+    archived = true;
+    vi.setSystemTime(EXPIRY);
+    await room.state();
+    expect(notices).toHaveLength(1);
+    expect(unarchives).toBe(1);
+
+    archived = true;
+    await wake(room, EXPIRY + PING_TTL_MS);
+    expect(unarchives).toBe(2);
+    expect(deletes).toContain("notice-1");
+    expect(room.rows("pending_deletes")).toEqual([]);
+  });
+
+  it.each([429, 500])("keeps the delete queued through a %i and retries it", async (status) => {
+    const room = await expire();
+    deleteStatus = status;
+    await wake(room, EXPIRY + PING_TTL_MS);
+    expect(room.rows("pending_deletes")).toHaveLength(1);
+    const retryAt = room.alarms.at(-1)!;
+    expect(retryAt).toBeGreaterThan(EXPIRY + PING_TTL_MS);
+
+    deleteStatus = 204;
+    await wake(room, retryAt);
+    expect(deletes.filter((id) => id === "notice-1")).toHaveLength(2);
+    expect(room.rows("pending_deletes")).toEqual([]);
+  });
+
+  it("drops the delete when the notice is already gone", async () => {
+    const room = await expire();
+    deleteStatus = 404;
+    await wake(room, EXPIRY + PING_TTL_MS);
+    expect(room.rows("pending_deletes")).toEqual([]);
+  });
+
+  it("pings whoever leads at send time, and nobody once the Leader steps down", async () => {
+    const next = "323456789012345678";
+    for (const stepDown of [false, true]) {
+      vi.setSystemTime(T0);
+      notices = [];
+      noticeStatus = 500;
+      const room = await expire();
+      await room.command({ type: "join", actor: { id: next, name: "Next", avatar: null } });
+      await room.command(
+        stepDown
+          ? { type: "step_down_leader", actor: room.leader, isMod: false }
+          : { type: "pass_leader", targetUserId: next, actor: room.leader, isMod: false }
+      );
+      noticeStatus = 200;
+      await wake(room, EXPIRY + 60_000);
+      expect(notices.map((n) => n.allowed_mentions.users)).toEqual(stepDown ? [] : [[next]]);
+      expect(room.rows("pending_expiry_pings")).toEqual([]);
+    }
+  });
+
+  it("does not send late once Discord may have forgotten the nonce", async () => {
+    noticeStatus = 500;
+    const room = await expire();
+    noticeStatus = 200;
+    await wake(room, EXPIRY + EXPIRY_PING_MAX_AGE_MS);
+    expect(noticeAttempts).toBe(1);
+    expect(room.rows("pending_expiry_pings")).toEqual([]);
   });
 
   it("boots a deployed database that has neither new table", async () => {

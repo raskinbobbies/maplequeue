@@ -64,7 +64,7 @@ function makeRoom(now = 1_000_000) {
   });
 }
 
-describe("room state machine (leader-only + 3m soft claim)", () => {
+describe("room state machine (leader-only + 5m soft claim)", () => {
   it("seats creator as Leader, always queues regular players FIFO, and respects #6/#7 visual boundary", () => {
     let room = makeRoom(1000);
     expect(room.spots).toHaveLength(5); // PD3 has 5 spots (Top, Mid-Right, Lower, Bot-Left, Bot-Right)
@@ -134,7 +134,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     expect(room.spots[1]?.pendingOffer).toBeNull();
     expect(room.spots[1]?.occupant?.id).toBe("2");
 
-    // Leader offers Spot 3 to Cipro, then Cipro does not claim before 3m -> expires automatically
+    // Leader offers Spot 3 to Cipro, then Cipro does not claim before 5m -> expires automatically
     room = mustOk(offerSpot(room, 2, "1", false, 3000));
     expect(room.spots[2]?.pendingOffer?.user.id).toBe("3");
     expect(expirePendingOffers(room, 3000 + OFFER_TTL_MS - 1)).toBeNull();
@@ -293,7 +293,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     // Duplicate IGN blocked (case-insensitive)
     expect(addGuestPlayer(room, { ...guest1, id: "guest_asianeu" }, 2, "1", false, 1350).ok).toBe(false);
 
-    // Offering Spot 3 to waitlisted guest2 seats immediately (no 3m Discord claim or ping)
+    // Offering Spot 3 to waitlisted guest2 seats immediately (no 5m Discord claim or ping)
     const offeredGuest = offerSpot(room, 2, "1", false, 1400);
     expect(offeredGuest.ok).toBe(true);
     if (offeredGuest.ok) {

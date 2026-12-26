@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserProfile, UserRef, World } from "./types.ts";
 import {
   CLOSED_ROOM_PURGE_MS,
+  EXPIRY_PING_MAX_AGE_MS,
   MAX_SPOTS,
   OPENING_TIMEOUT_MS,
   PING_TTL_MS,
@@ -348,8 +349,7 @@ type PendingExpiryPingRow = {
   channel_id: string;
   room_id: string;
   spot_index: number;
-  content: string;
-  mention_user_id: string | null;
+  offered_name: string;
   expires_at: number;
   next_retry_at: number;
   attempts: number;
@@ -473,8 +473,7 @@ export class MapRoomDO extends DurableObject<Env> {
           channel_id TEXT NOT NULL,
           room_id TEXT NOT NULL,
           spot_index INTEGER NOT NULL,
-          content TEXT NOT NULL,
-          mention_user_id TEXT,
+          offered_name TEXT NOT NULL,
           expires_at INTEGER NOT NULL,
           next_retry_at INTEGER NOT NULL,
           attempts INTEGER NOT NULL
@@ -482,7 +481,8 @@ export class MapRoomDO extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS pending_deletes (
           message_id TEXT PRIMARY KEY,
           channel_id TEXT NOT NULL,
-          next_retry_at INTEGER NOT NULL
+          next_retry_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS sync_meta (
           id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -856,30 +856,25 @@ export class MapRoomDO extends DurableObject<Env> {
     );
   }
 
-  /** Tells the Party Leader about each offer on `before` that just expired, since nothing re-offers it. */
+  /** Queues a Leader notice for each offer on `before` that just expired, since nothing re-offers it. */
   private enqueueExpiryPings(before: RoomState, after: RoomState, now: number): void {
-    const { leaderId, channelId, messageId, roomId } = after;
-    if (!leaderId || !messageId || !channelId || channelId === "web") return;
-    const mentionId = /^\d{15,22}$/.test(leaderId) ? leaderId : null;
-    const leaderName = after.leader?.ign || after.leader?.name || after.leaderName || "";
-    const leader = mentionId ? `<@${mentionId}>` : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
+    const { channelId, messageId, roomId } = after;
+    if (!messageId || !channelId || channelId === "web") return;
     for (const spot of before.spots) {
       const offer = spot.pendingOffer;
       if (!offer || now < offer.expiresAt) continue;
-      const offered = sanitizeLabel(offer.user.ign || offer.user.name, 32) || "Player";
       // Doubles as the Discord nonce, which is capped at 25 characters
       const id = `x${offer.offeredAt.toString(36)}-${spot.index}-${roomId.slice(-8)}`;
       this.ctx.storage.sql.exec(
         `INSERT OR IGNORE INTO pending_expiry_pings
-         (id, channel_id, room_id, spot_index, content, mention_user_id, expires_at, next_retry_at, attempts)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+         (id, channel_id, room_id, spot_index, offered_name, expires_at, next_retry_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
         id,
         channelId,
         roomId,
         spot.index,
-        `⏰ ${leader} — **${offered}** didn't claim **${spot.index + 1} · ${spot.label}** in time. The spot is open again.`,
-        mentionId,
-        now + PING_TTL_MS,
+        sanitizeLabel(offer.user.ign || offer.user.name, 32) || "Player",
+        now + EXPIRY_PING_MAX_AGE_MS,
         Math.max(now, this.getBlockedUntil())
       );
     }
@@ -888,7 +883,7 @@ export class MapRoomDO extends DurableObject<Env> {
   private async flushExpiryPings(stickyRepostRooms: Set<string>): Promise<void> {
     const due = this.ctx.storage.sql
       .exec<PendingExpiryPingRow>(
-        "SELECT id, channel_id, room_id, spot_index, content, mention_user_id, expires_at, next_retry_at, attempts FROM pending_expiry_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
+        "SELECT id, channel_id, room_id, spot_index, offered_name, expires_at, next_retry_at, attempts FROM pending_expiry_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
         Date.now()
       )
       .toArray();
@@ -899,11 +894,12 @@ export class MapRoomDO extends DurableObject<Env> {
       if (Date.now() < this.getBlockedUntil()) return;
       const latest = this.loadState();
       const spot = latest?.spots[ping.spot_index];
-      // "The spot is open again" must still be true when it arrives
+      // "The spot is open again" must still be true when it arrives, and someone must be leading
       if (
         Date.now() >= ping.expires_at ||
         latest?.roomId !== ping.room_id ||
         latest.status !== "active" ||
+        !latest.leaderId ||
         !spot ||
         spot.occupant ||
         spot.pendingOffer
@@ -911,12 +907,14 @@ export class MapRoomDO extends DurableObject<Env> {
         drop(ping.id);
         continue;
       }
+      // Built at send time, so a retry reaches whoever leads now
+      const mentionId = /^\d{15,22}$/.test(latest.leaderId) ? latest.leaderId : null;
+      const leaderName = latest.leader?.ign || latest.leader?.name || latest.leaderName || "";
+      const leader = mentionId ? `<@${mentionId}>` : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
+      const content = `⏰ ${leader} — **${ping.offered_name}** didn't claim **${spot.index + 1} · ${sanitizeLabel(spot.label, 24)}** in time. The spot is open again.`;
       try {
-        const messageId = await this.discord.sendNotice(
-          ping.channel_id,
-          ping.content,
-          ping.mention_user_id ? [ping.mention_user_id] : [],
-          ping.id
+        const messageId = await this.withUnarchive(ping.channel_id, () =>
+          this.discord.sendNotice(ping.channel_id, content, mentionId ? [mentionId] : [], ping.id)
         );
         this.ctx.storage.transactionSync(() => {
           drop(ping.id);
@@ -959,17 +957,52 @@ export class MapRoomDO extends DurableObject<Env> {
     }
   }
 
-  /** Best-effort removal of notices that have been up long enough. */
+  /** Removes notices that have been up long enough. */
   private async flushDueDeletes(): Promise<void> {
     const due = this.ctx.storage.sql
-      .exec<{ message_id: string; channel_id: string }>(
-        "SELECT message_id, channel_id FROM pending_deletes WHERE next_retry_at <= ?",
+      .exec<{ message_id: string; channel_id: string; attempts: number }>(
+        "SELECT message_id, channel_id, attempts FROM pending_deletes WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
         Date.now()
       )
       .toArray();
+    const drop = (messageId: string) =>
+      this.ctx.storage.sql.exec("DELETE FROM pending_deletes WHERE message_id = ?", messageId);
+
     for (const row of due) {
-      await this.discord.deleteChannelMessage(row.channel_id, row.message_id);
-      this.ctx.storage.sql.exec("DELETE FROM pending_deletes WHERE message_id = ?", row.message_id);
+      if (Date.now() < this.getBlockedUntil()) return;
+      try {
+        await this.withUnarchive(row.channel_id, () =>
+          this.discord.deleteChannelMessageOrThrow(row.channel_id, row.message_id)
+        );
+        drop(row.message_id);
+      } catch (err) {
+        const status = err instanceof DiscordApiError ? err.status : 0;
+        if (err instanceof DiscordApiError && status === 429) {
+          const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
+          this.ctx.storage.transactionSync(() => {
+            this.setBlockedUntil(retryAt);
+            this.ctx.storage.sql.exec(
+              "UPDATE pending_deletes SET next_retry_at = ? WHERE message_id = ?",
+              retryAt,
+              row.message_id
+            );
+          });
+          return;
+        }
+        // 404 means it is already gone; other 4xx will not succeed later either
+        if ((status >= 400 && status < 500) || row.attempts + 1 >= MAX_SYNC_ATTEMPTS) {
+          drop(row.message_id);
+          if (status !== 404) console.error("Giving up deleting a notice:", err);
+          continue;
+        }
+        const delayMs = BACKOFF_MS[Math.min(row.attempts, BACKOFF_MS.length - 1)] ?? 5000;
+        this.ctx.storage.sql.exec(
+          "UPDATE pending_deletes SET next_retry_at = ?, attempts = ? WHERE message_id = ?",
+          Date.now() + delayMs,
+          row.attempts + 1,
+          row.message_id
+        );
+      }
     }
   }
 
@@ -1162,31 +1195,31 @@ export class MapRoomDO extends DurableObject<Env> {
     return this.syncPromise;
   }
 
+  /** Runs a channel write, unarchiving the thread and retrying once if Discord says it is archived. */
+  private async withUnarchive<T>(channelId: string, write: () => Promise<T>): Promise<T> {
+    try {
+      return await write();
+    } catch (err) {
+      if (
+        err instanceof DiscordApiError &&
+        err.status === 400 &&
+        err.discordCode === DISCORD_THREAD_ARCHIVED_CODE &&
+        (await this.discord.unarchiveThread(channelId))
+      ) {
+        return await write();
+      }
+      throw err;
+    }
+  }
+
   private async editWithArchivedRecovery(
     entry: PendingEditRow,
     payload: DiscordMessagePayload,
     file?: FileUpload
   ): Promise<DiscordMessageResult> {
-    try {
-      return await this.discord.editChannelMessage(entry.channel_id, entry.message_id, payload, file);
-    } catch (err) {
-      if (
-        err instanceof DiscordApiError &&
-        err.status === 400 &&
-        err.discordCode === DISCORD_THREAD_ARCHIVED_CODE
-      ) {
-        const unarchived = await this.discord.unarchiveThread(entry.channel_id);
-        if (unarchived) {
-          return await this.discord.editChannelMessage(
-            entry.channel_id,
-            entry.message_id,
-            payload,
-            file
-          );
-        }
-      }
-      throw err;
-    }
+    return this.withUnarchive(entry.channel_id, () =>
+      this.discord.editChannelMessage(entry.channel_id, entry.message_id, payload, file)
+    );
   }
 
   private async editWithImageFallback(
@@ -1317,6 +1350,9 @@ export class MapRoomDO extends DurableObject<Env> {
           }
 
           await this.flushDueDeletes();
+          if (Date.now() < this.getBlockedUntil()) {
+            break;
+          }
 
           // 2. Drain due board edits (with sticky-at-bottom repost when pinged, bumped, or scrolled past)
           const dueEdits = this.getDuePendingEdits(Date.now());
