@@ -36,6 +36,7 @@ import {
   removeUser,
   seatOrMoveUser,
   serializeRoomForWeb,
+  isStaleDiscordCode,
   updateQueuePreference,
   setSpotEta,
   type LeaderActor,
@@ -284,6 +285,8 @@ export type RoomCommand =
   | {
       type: "refresh_user";
       interactionId: string;
+      /** When set, only that room is refreshed, never a replacement in the same channel. */
+      roomId?: string;
       actor: UserRef;
     };
 
@@ -291,6 +294,8 @@ export interface RoomCommandResponse {
   ok: boolean;
   reply: string;
   state?: RoomState;
+  /** Set by `adopt_guest`: false when there was no guest seat to link. */
+  adopted?: boolean;
 }
 
 type PendingEditRow = {
@@ -1540,10 +1545,15 @@ export class MapRoomDO extends DurableObject<Env> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/ws" && request.method === "GET") {
+      const current = this.reconcileExpiry(Date.now());
+      // Checked here, with no await before the accept, so a replacement board cannot slip in between
+      const discordCode = url.searchParams.get("discordCode");
+      if (discordCode !== null && (current?.status !== "active" || isStaleDiscordCode(current, discordCode))) {
+        return Response.json({ ok: false, error: "This map queue is no longer active." }, { status: 404 });
+      }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server);
-      const current = this.reconcileExpiry(Date.now());
       if (current) {
         try {
           server.send(
@@ -2259,31 +2269,42 @@ export class MapRoomDO extends DurableObject<Env> {
       }
     }
 
-    const reservation = createRoom({
-      roomId: cmd.roomId,
-      guildId: cmd.guildId,
-      channelId: cmd.channelId,
-      mapSlug: cmd.mapSlug,
-      mapName: cmd.mapName,
-      shortName: cmd.shortName,
-      ch: cmd.ch,
-      world: cmd.world,
-      spots: cmd.spots,
-      creator: cmd.creator,
-      now: Date.now(),
-      status: "opening"
-    });
-    this.saveState(reservation);
-
     const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
     const codeBytes = new Uint8Array(8);
     crypto.getRandomValues(codeBytes);
     let randomWebCode = "dc";
     for (const b of codeBytes) randomWebCode += alphabet[b % alphabet.length];
+    const reservation: RoomState = {
+      ...createRoom({
+        roomId: cmd.roomId,
+        guildId: cmd.guildId,
+        channelId: cmd.channelId,
+        mapSlug: cmd.mapSlug,
+        mapName: cmd.mapName,
+        shortName: cmd.shortName,
+        ch: cmd.ch,
+        world: cmd.world,
+        spots: cmd.spots,
+        creator: cmd.creator,
+        now: Date.now(),
+        status: "opening"
+      }),
+      // Set now, so a board still opening, or one that failed to post, never matches the channel's legacy code
+      webCode: randomWebCode
+    };
+    // Sockets opened with the previous room's code must not follow this one; reconnecting re-checks the code
+    for (const ws of this.ctx.getWebSockets?.() ?? []) {
+      try {
+        ws.close(1012, "Room replaced");
+      } catch {
+        // Already closed
+      }
+    }
+    this.saveState(reservation);
+
     const activeView: RoomState = {
       ...reservation,
       source: "discord",
-      webCode: randomWebCode,
       discordLinked: true,
       status: "active"
     };
@@ -2546,7 +2567,7 @@ export class MapRoomDO extends DurableObject<Env> {
 
     if (cmd.type === "refresh_user") {
       const current = this.reconcileExpiry(now);
-      if (!current || current.status !== "active") {
+      if (!current || current.status !== "active" || (cmd.roomId && current.roomId !== cmd.roomId)) {
         return { ok: true, reply: "No active board to refresh." };
       }
       const outcome = refreshUserInRoom(current, cmd.actor, now);
@@ -2632,7 +2653,8 @@ export class MapRoomDO extends DurableObject<Env> {
           const res: RoomCommandResponse = {
             ok: true,
             reply: "No matching guest slot to link.",
-            state: current
+            state: current,
+            adopted: false
           };
           this.recordSeen(cmd.interactionId, res, now);
           return res;
@@ -2744,7 +2766,12 @@ export class MapRoomDO extends DurableObject<Env> {
       return res;
     }
 
-    const res: RoomCommandResponse = { ok: true, reply: outcome.reply, state: outcome.state };
+    const res: RoomCommandResponse = {
+      ok: true,
+      reply: outcome.reply,
+      state: outcome.state,
+      ...(cmd.type === "adopt_guest" ? { adopted: true } : {})
+    };
     const hasDiscordBoard = Boolean(
       outcome.state.messageId && outcome.state.channelId && outcome.state.channelId !== "web"
     );
