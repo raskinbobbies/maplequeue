@@ -1,5 +1,5 @@
 import type { PresetSpot, QueueEntry, RoomState, UserRef, World } from "./types.ts";
-import { MAX_CHANNEL, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, MAX_VISUAL_SPOT_WAITERS, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
+import { MAX_CHANNEL, MAX_ETA_MINUTES, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, MAX_VISUAL_SPOT_WAITERS, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
 import { isGuestUserId, sanitizeLabel, sanitizeNote, validateAvatarHash } from "./discord-security.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
@@ -322,6 +322,7 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
       note: s.note ?? null,
       occupant: s.occupant ? sanitizeWebUser(state, s.occupant) : null,
       seatedAt: s.seatedAt,
+      leavingAt: s.leavingAt ?? null,
       pendingOffer: s.pendingOffer
         ? {
             user: sanitizeWebUser(state, s.pendingOffer.user),
@@ -377,6 +378,7 @@ export function createRoom(input: CreateRoomInput): RoomState {
       note: sanitizeNote(s.note),
       occupant: idx === 0 ? creator : null,
       seatedAt: idx === 0 ? input.now : null,
+      leavingAt: null,
       pendingOffer: null
     })),
     queue: [],
@@ -637,6 +639,7 @@ export function offerSpot(
     nextSpot.pendingOffer = null;
     nextSpot.occupant = entry.user;
     nextSpot.seatedAt = now;
+    nextSpot.leavingAt = null;
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -716,6 +719,7 @@ export function claimSpot(
   nextSpot.pendingOffer = null;
   nextSpot.occupant = seatedUser;
   nextSpot.seatedAt = now;
+  nextSpot.leavingAt = null;
   ensureLeaderWhenSeated(next, seatedUser);
   bumpRevision(next, now, true);
   return {
@@ -762,11 +766,14 @@ export function seatOrMoveUser(
     }
     const displaced = dest.occupant;
     const displacedSeatedAt = dest.seatedAt;
+    const displacedLeavingAt = dest.leavingAt ?? null;
     dest.occupant = fromSpot.occupant;
     dest.seatedAt = fromSpot.seatedAt;
+    dest.leavingAt = fromSpot.leavingAt ?? null;
     dest.pendingOffer = null;
     fromSpot.occupant = displaced;
     fromSpot.seatedAt = displacedSeatedAt;
+    fromSpot.leavingAt = displacedLeavingAt;
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -802,6 +809,7 @@ export function seatOrMoveUser(
   dest.pendingOffer = null;
   dest.occupant = targetUser;
   dest.seatedAt = now;
+  dest.leavingAt = null;
   ensureLeaderWhenSeated(next, targetUser);
   bumpRevision(next, now, true);
   const isGuest = isGuestUserId(targetUser.id);
@@ -857,6 +865,7 @@ export function moveToQueue(
     if (seated) {
       seated.occupant = null;
       seated.seatedAt = null;
+      seated.leavingAt = null;
     }
     if (offered) offered.pendingOffer = null;
     next.queue.push({ user, joinedAt: now, ...(prefs.length > 0 ? { preferredSpots: prefs } : {}) });
@@ -947,6 +956,7 @@ export function addGuestPlayer(
     dest.pendingOffer = null;
     dest.occupant = guest;
     dest.seatedAt = now;
+    dest.leavingAt = null;
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -986,6 +996,7 @@ export function leaveRoom(state: RoomState, userId: string, now: number): StateO
   if (seated) {
     seated.occupant = null;
     seated.seatedAt = null;
+    seated.leavingAt = null;
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -1050,6 +1061,7 @@ export function removeUser(
       done.push(`Removed ${formatUserMention(seated.occupant!)} from **${seated.index + 1} · ${seated.label}**.`);
       seated.occupant = null;
       seated.seatedAt = null;
+      seated.leavingAt = null;
       platformChanged = true;
     }
     const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
@@ -1259,6 +1271,7 @@ export function editSpots(
       note: s.note === undefined ? (prev?.note ?? null) : sanitizeNote(s.note),
       occupant: prev?.occupant ?? null,
       seatedAt: prev?.seatedAt ?? null,
+      leavingAt: prev?.occupant ? (prev.leavingAt ?? null) : null,
       pendingOffer: prev?.pendingOffer ?? null
     };
   });
@@ -1300,13 +1313,66 @@ export function closeRoom(
   }
   const next = cloneState(state);
   next.status = "closed";
+  for (const spot of next.spots) spot.leavingAt = null;
   bumpRevision(next, now, false);
   return { ok: true, state: next, visualChanged: false, reply: "Ended the map queue." };
+}
+
+export const ETA_FORBIDDEN_ERROR = "Only the seated player, Leader, or a Mod can set a leaving ETA.";
+
+/** Short static countdown for places where Discord timestamps do not render. */
+export function formatLeavingIn(leavingAt: number, now: number): string {
+  const ms = leavingAt - now;
+  if (ms <= 60_000) return "leaving soon";
+  const total = Math.round(ms / 60_000);
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  const span = hours === 0 ? `${minutes}m` : minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
+  return `leaving in ~${span}`;
+}
+
+/** Sets or clears (null / 0) when a seated player plans to leave. Text only, so no re-render. */
+export function setSpotEta(
+  state: RoomState,
+  spotIndex: number,
+  minutes: number | null,
+  actor: LeaderActor,
+  isMod: boolean,
+  now: number = Date.now()
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue has ended." };
+  }
+  const spot = Number.isInteger(spotIndex) ? state.spots[spotIndex] : undefined;
+  if (!spot) return { ok: false, error: "That platform no longer exists." };
+  if (!spot.occupant) return { ok: false, error: "No one is seated on that spot." };
+  if (!canManageRoom(state, actor, isMod) && spot.occupant.id !== actorUserId(actor)) {
+    return { ok: false, error: ETA_FORBIDDEN_ERROR };
+  }
+  const clear = minutes === null || minutes === 0;
+  if (!clear && !(Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_ETA_MINUTES)) {
+    return { ok: false, error: `ETA must be 1–${MAX_ETA_MINUTES} minutes (or clear).` };
+  }
+
+  const next = cloneState(state);
+  const nextSpot = next.spots[spotIndex]!;
+  nextSpot.leavingAt = clear ? null : now + minutes * 60_000;
+  bumpRevision(next, now, false);
+  const who = `**${nextSpot.label}** (**${spot.occupant.ign || spot.occupant.name}**)`;
+  return {
+    ok: true,
+    state: next,
+    visualChanged: false,
+    reply: nextSpot.leavingAt
+      ? `Set leaving ETA for ${who}: leaving <t:${Math.floor(nextSpot.leavingAt / 1000)}:R>.`
+      : `Cleared leaving ETA for ${who}.`
+  };
 }
 
 export function expireRoom(state: RoomState, now: number): RoomState {
   const next = cloneState(state);
   next.status = "closed";
+  for (const spot of next.spots) spot.leavingAt = null;
   next.revision += 1;
   next.updatedAt = now;
   return next;

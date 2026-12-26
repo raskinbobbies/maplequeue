@@ -35,6 +35,8 @@ import {
   seatOrMoveUser,
   serializeRoomForWeb,
   updateQueuePreference,
+  setSpotEta,
+  type LeaderActor,
   type StateOutcome
 } from "./state.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
@@ -245,6 +247,18 @@ export type RoomCommand =
       /** Live-checked identity, for cross-device Leader matching. */
       actor?: UserRef;
       isMod: boolean;
+    }
+  | {
+      type: "set_eta";
+      interactionId: string;
+      roomId: string;
+      spotIndex: number;
+      /** 1–720, or null / 0 to clear. */
+      minutes: number | null;
+      actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: LeaderActor;
+      isMod?: boolean;
     }
   | {
       type: "refresh_user";
@@ -2569,6 +2583,16 @@ export class MapRoomDO extends DurableObject<Env> {
       }
       case "join":
         outcome = joinQueue(current, cmd.actor, now, cmd.preferredSpots);
+        break;
+      case "set_eta":
+        outcome = setSpotEta(
+          current,
+          cmd.spotIndex,
+          cmd.minutes,
+          cmd.actor ?? cmd.actorId,
+          cmd.isMod ?? false,
+          now
+        );
         break;
       case "set_pref":
         outcome = updateQueuePreference(current, cmd.actorId, cmd.preferredSpots, now);

@@ -1,5 +1,5 @@
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
-import { MAX_CHANNEL } from "./types.ts";
+import { MAX_CHANNEL, MAX_ETA_MINUTES } from "./types.ts";
 import { MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import { MAP_PNG_ASSETS } from "./map-assets.ts";
 import {
@@ -18,6 +18,8 @@ import {
 import { sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
   canManageRoom,
+  ETA_FORBIDDEN_ERROR,
+  formatLeavingIn,
   isRoomLeader,
   opaqueRoomUserId,
   resolveRealRoomUserId,
@@ -550,6 +552,10 @@ export function sanitizeRoomForWeb(state: RoomState): RoomState {
 }
 
 export function sanitizeWebReply(reply: string, ...states: RoomState[]): string {
+  // Browsers cannot render Discord timestamps
+  reply = reply?.replace(/leaving <t:(\d+):R>/g, (_m, sec: string) =>
+    formatLeavingIn(Number(sec) * 1000, Date.now())
+  );
   if (!reply || !reply.includes("<@")) return reply;
   const namesById = new Map<string, string>();
   for (const state of states) {
@@ -1372,6 +1378,7 @@ export async function handleWebApiRequest(
       guest?: { ign?: string; world?: string; maplePhotoUrl?: string | null };
       newCh?: number;
       spots?: PresetSpot[];
+      minutes?: number | null;
       verifiedToken?: string | null;
     };
     try {
@@ -1773,6 +1780,33 @@ export async function handleWebApiRequest(
           isMod
         };
         break;
+      case "set_eta": {
+        const { spotIndex, minutes } = body;
+        if (typeof spotIndex !== "number" || !Number.isInteger(spotIndex)) {
+          return jsonWithCors(request, { ok: false, error: "Missing or invalid spot." }, 400);
+        }
+        if (
+          minutes !== null &&
+          !(typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 0 && minutes <= MAX_ETA_MINUTES)
+        ) {
+          return jsonWithCors(
+            request,
+            { ok: false, error: `ETA must be 1–${MAX_ETA_MINUTES} minutes (or clear).` },
+            400
+          );
+        }
+        cmd = {
+          type: "set_eta",
+          interactionId,
+          roomId: state.roomId,
+          spotIndex,
+          minutes,
+          actorId: actor.id,
+          actor: authActor,
+          isMod
+        };
+        break;
+      }
       case "close":
         cmd = {
           type: "close",
@@ -1843,7 +1877,7 @@ export async function handleWebApiRequest(
             : null,
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})
       },
-      result.ok ? 200 : 400
+      result.ok ? 200 : result.reply === ETA_FORBIDDEN_ERROR ? 403 : 400
     );
   }
 

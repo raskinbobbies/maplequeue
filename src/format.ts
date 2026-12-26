@@ -1,8 +1,16 @@
-import { isRoomLeader, opaqueRoomUserId, type LeaderActor } from "./state.ts";
-import type { MapPreset, RoomState } from "./types.ts";
+import {
+  actorUserId,
+  canManageRoom,
+  formatLeavingIn,
+  isRoomLeader,
+  opaqueRoomUserId,
+  type LeaderActor
+} from "./state.ts";
+import type { MapPreset, RoomState, Spot } from "./types.ts";
 import {
   DISCORD_EPHEMERAL,
-  DISCORD_IS_COMPONENTS_V2
+  DISCORD_IS_COMPONENTS_V2,
+  ETA_PRESET_MINUTES
 } from "./types.ts";
 import { buildCustomId, isGuestUserId, sanitizeNote, truncateCodePoints } from "./discord-security.ts";
 import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
@@ -85,7 +93,8 @@ export function buildQueuePreferencePayload(
   state: RoomState,
   content: string,
   currentPrefs?: number[],
-  webUrl?: string
+  webUrl?: string,
+  now: number = Date.now()
 ): {
   flags: number;
   content: string;
@@ -110,6 +119,7 @@ export function buildQueuePreferencePayload(
             : s.note
               ? "Open"
               : "Currently open",
+          s.occupant && s.leavingAt != null ? formatLeavingIn(s.leavingAt, now) : null,
           sanitizeNote(s.note)
         ]
           .filter(Boolean)
@@ -321,8 +331,12 @@ function renderBoard(
         spot.seatedAt !== null && state.status === "active"
           ? ` · <t:${Math.floor(spot.seatedAt / 1000)}:R>`
           : "";
+      const leaving =
+        spot.leavingAt != null && state.status === "active"
+          ? ` · leaving <t:${Math.floor(spot.leavingAt / 1000)}:R>`
+          : "";
       occupiedBuffer.push(
-        `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}` +
+        `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}` +
           noteLine +
           (queueLine ? `\n${queueLine}` : "")
       );
@@ -437,7 +451,7 @@ function renderBoard(
       ]
     });
     containerChildren.push({
-      type: 1, // ActionRow — leader & admin controls (4 buttons fit one mobile row pair)
+      type: 1, // ActionRow — ETA, leader & admin controls (5 is Discord's row limit)
       components: [
         {
           type: 2,
@@ -450,6 +464,12 @@ function renderBoard(
           style: 1, // Primary
           label: "Manage Players",
           custom_id: buildCustomId(state.roomId, "manage_players")
+        },
+        {
+          type: 2,
+          style: 2, // Secondary
+          label: "⏰ Set ETA",
+          custom_id: buildCustomId(state.roomId, "eta_menu")
         },
         {
           type: 2,
@@ -472,12 +492,12 @@ function renderBoard(
     });
   }
 
-  // 8 spot Sections + map image lands at 41: fold the footer into the last Section
-  // (the +1 is the Container itself)
+  // 8 spot Sections + map image lands at 41: fold the footer into the block above it,
+  // a Section or a TextDisplay (the +1 is the Container itself)
   if (countComponents(containerChildren) + 1 > 40) {
     const footerAt = containerChildren.findIndex((c) => c.content === footerText);
-    const lastSection = containerChildren[footerAt - 1]!;
-    const text = (lastSection.components as DiscordComponent[])[0]!;
+    const above = containerChildren[footerAt - 1]!;
+    const text = above.type === 9 ? (above.components as DiscordComponent[])[0]! : above;
     text.content = `${text.content}\n${footerText}`;
     containerChildren.splice(footerAt, 1);
   }
@@ -517,7 +537,7 @@ function ephemeralPanel(content: string, components: DiscordComponent[]): Epheme
 function selectRow(
   customId: string,
   placeholder: string,
-  options: Array<{ label: string; value: string; description?: string }>
+  options: Array<{ label: string; value: string; description?: string; default?: boolean }>
 ): DiscordComponent {
   return {
     type: 1,
@@ -563,6 +583,84 @@ export function buildPlayerListPayload(state: RoomState): EphemeralPanel | null 
   return ephemeralPanel(`**Manage Players — ${state.mapName} (Ch. ${state.ch})**`, rows);
 }
 
+const MANAGE_ETA_OPTIONS = [
+  { label: "15 min", value: "15" },
+  { label: "30 min", value: "30" },
+  { label: "45 min", value: "45" },
+  { label: "1 hour", value: "60" },
+  { label: "1.5 hours", value: "90" },
+  { label: "2 hours", value: "120" },
+  { label: "3 hours", value: "180" },
+  { label: "Clear ETA", value: "0" }
+];
+
+function etaButtonLabel(minutes: number): string {
+  return minutes < 60 ? `${minutes}m` : `${minutes / 60}h`;
+}
+
+/** The "⏰ Set ETA" panel, or the reason this player cannot use it. */
+export function buildEtaPanelPayload(
+  state: RoomState,
+  actor: LeaderActor,
+  isMod: boolean,
+  selectedSpot?: number
+): EphemeralPanel | string {
+  const manager = canManageRoom(state, actor, isMod);
+  const userId = actorUserId(actor);
+  const eligible = state.spots.filter(
+    (s): s is Spot & { occupant: NonNullable<Spot["occupant"]> } =>
+      s.occupant !== null && (manager || s.occupant.id === userId)
+  );
+  const target =
+    eligible.find((s) => s.index === selectedSpot) ??
+    eligible.find((s) => s.occupant.id === userId) ??
+    eligible[0];
+  if (!target) {
+    return manager
+      ? "No one is seated on a platform yet."
+      : "Only seated players (for their own spot) or the Leader/Mod can set a leaving ETA.";
+  }
+
+  const rows: DiscordComponent[] = [];
+  if (eligible.length > 1) {
+    rows.push(
+      selectRow(
+        buildCustomId(state.roomId, "eta_pick"),
+        "Pick a spot...",
+        eligible.map((s) => ({
+          label: truncateCodePoints(`${s.index + 1} · ${s.label} (${s.occupant.ign || s.occupant.name})`, 100),
+          value: String(s.index),
+          description:
+            s.leavingAt != null ? formatLeavingIn(s.leavingAt, Date.now()) : "No ETA set",
+          default: s === target
+        }))
+      )
+    );
+  }
+  const button = (minutes: number, label: string, style: number): DiscordComponent => ({
+    type: 2,
+    style,
+    label,
+    custom_id: buildCustomId(state.roomId, "eta_set", `${target.index}_${minutes}`)
+  });
+  rows.push({
+    type: 1,
+    components: [
+      ...ETA_PRESET_MINUTES.map((m) => button(m, etaButtonLabel(m), 1)),
+      button(0, "Clear ETA", 2)
+    ]
+  });
+
+  const current =
+    target.leavingAt != null
+      ? `Leaving <t:${Math.floor(target.leavingAt / 1000)}:R>`
+      : "No ETA set";
+  return ephemeralPanel(
+    `**Leaving ETA — Spot ${target.index + 1} · ${target.label}** (${formatBoardUser(target.occupant)})\n${current}`,
+    rows
+  );
+}
+
 /** Step 2 of Manage Players: every action for one player. */
 export function buildPlayerPanelPayload(state: RoomState, targetUserId: string): EphemeralPanel | null {
   const seated = state.spots.find((s) => s.occupant?.id === targetUserId);
@@ -599,6 +697,10 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
     ])
   );
 
+  if (seated) {
+    rows.push(selectRow(buildCustomId(state.roomId, "mp_eta", arg), "Leaving in…", MANAGE_ETA_OPTIONS));
+  }
+
   const button = (action: string, label: string, style: number): DiscordComponent => ({
     type: 2,
     style,
@@ -617,8 +719,10 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
     ]
   });
 
+  const leaving =
+    seated?.leavingAt != null ? ` · leaving <t:${Math.floor(seated.leavingAt / 1000)}:R>` : "";
   const where = seated
-    ? `currently on **${seated.index + 1} · ${seated.label}**`
+    ? `currently on **${seated.index + 1} · ${seated.label}**${leaving}`
     : offered
       ? `currently claiming **${offered.index + 1} · ${offered.label}**`
       : `Waitlist **#${queuedIdx + 1}**`;
@@ -960,6 +1064,7 @@ export function buildDiscordHelpText(): string {
     "**Party Leader controls**",
     "• On the board: **↑ Offer #1**, **+ Add** (in-game guests), **Manage Players** (seat, queue, pass Leader, remove), **📌 Bump**.",
     "• **Map Settings:** edit channel (1–40) or spots, pass leadership or step down, bump or end the map.",
+    "• **⏰ Set ETA:** seated players can share when they're leaving (Leader/Mods can set it for anyone seated).",
     "• The Leader stays Leader even after leaving their spot or the queue.",
     "• **🌐 Open in Web:** drag-and-drop buddies, move pins, add one-line spot notes (like `Rec. Lv 55+`).",
     "",

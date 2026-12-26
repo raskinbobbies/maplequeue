@@ -37,6 +37,8 @@ export interface Spot {
   note?: string | null;
   occupant: UserRef | null;
   seatedAt: number | null;
+  /** When the occupant plans to leave (epoch ms); null/absent when unset. */
+  leavingAt?: number | null;
   pendingOffer?: PendingOffer | null;
 }
 
@@ -115,6 +117,8 @@ export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 export const CLOSED_ROOM_PURGE_MS = 24 * 60 * 60 * 1000;
 export const OFFER_TTL_MS = 3 * 60 * 1000;
 export const OPENING_TIMEOUT_MS = 45 * 1000;
+export const MAX_ETA_MINUTES = 720;
+export const ETA_PRESET_MINUTES = [15, 30, 60, 120] as const;
 export const PING_TTL_MS = 10 * 60 * 1000;
 export const SYNC_RECOVERY_ALARM_MS = 15 * 1000;
 export const DISCORD_IS_COMPONENTS_V2 = 1 << 15; // 32768

@@ -36,7 +36,8 @@ import {
   buildPlayerListPayload,
   buildPlayerPanelPayload,
   buildManagePanelPayload,
-  buildQueuePreferencePayload
+  buildQueuePreferencePayload,
+  buildEtaPanelPayload
 } from "./format.ts";
 import { canManageRoom, resolveRealRoomUserId } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
@@ -1352,6 +1353,55 @@ async function handleComponent(
     });
   }
 
+  if (parsed.action === "eta_menu" || parsed.action === "eta_pick" || parsed.action === "eta_set") {
+    const fromBoard = parsed.action === "eta_menu";
+    const isActive = (s: RoomState | null): s is RoomState =>
+      Boolean(s && s.status === "active" && s.roomId === parsed.roomId);
+    let state = await fetchRoomState(stub);
+    // Only the board button carries the board's message id; panel clicks come from the ephemeral
+    if (
+      !isActive(state) ||
+      (fromBoard && sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+    ) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+
+    let selected: number | undefined;
+    let notice = "";
+    if (parsed.action === "eta_pick") {
+      selected = Number(interaction.data?.values?.[0]);
+    } else if (parsed.action === "eta_set") {
+      const [spotIndex, minutes] = (parsed.arg ?? "").split("_").map(Number) as [number, number];
+      selected = spotIndex;
+      const res = await sendRoomCommand(stub, {
+        type: "set_eta",
+        interactionId: interaction.id,
+        roomId: parsed.roomId,
+        spotIndex,
+        minutes,
+        actorId: linkedActor.id,
+        actor: linkedActor,
+        isMod
+      });
+      notice = res.reply;
+      state = await fetchRoomState(stub).catch(() => null);
+    }
+
+    const panel = isActive(state)
+      ? buildEtaPanelPayload(state, linkedActor, isMod, selected)
+      : "That map queue is no longer active.";
+    if (fromBoard) {
+      return typeof panel === "string" ? ephemeralReply(panel) : Response.json({ type: 4, data: panel });
+    }
+    return Response.json({
+      type: 7,
+      data:
+        typeof panel === "string"
+          ? { flags: DISCORD_EPHEMERAL, content: notice || panel, allowed_mentions: { parse: [] }, components: [] }
+          : { ...panel, content: notice ? `${notice}\n\n${panel.content}` : panel.content }
+    });
+  }
+
   if (parsed.action === "claim_leader") {
     const res = await sendRoomCommand(stub, {
       type: "claim_leader",
@@ -1378,7 +1428,7 @@ async function handleComponent(
     return Response.json({ type: 7, data: subPanel });
   }
 
-  if (["mp_seat", "mp_queue", "mp_off", "mp_lead", "mp_remove"].includes(parsed.action)) {
+  if (["mp_seat", "mp_queue", "mp_eta", "mp_off", "mp_lead", "mp_remove"].includes(parsed.action)) {
     const targetUserId = parsed.arg;
     if (!targetUserId) return ephemeralReply("Invalid button payload.");
     const base = {
@@ -1391,8 +1441,22 @@ async function handleComponent(
     };
     const value = interaction.data?.values?.[0];
     const spotIndex = value !== undefined && /^\d+$/.test(value) ? Number(value) : null;
-    let cmd: RoomCommand;
-    if (parsed.action === "mp_seat") {
+    let cmd: RoomCommand | null;
+    let notice = "";
+    if (parsed.action === "mp_eta") {
+      if (spotIndex === null) return ephemeralReply("Invalid ETA selection.");
+      const current = await fetchRoomState(stub);
+      if (!current || current.status !== "active" || current.roomId !== parsed.roomId) {
+        return ephemeralReply("That map queue is no longer active.");
+      }
+      if (!canManageRoom(current, linkedActor, isMod)) {
+        return ephemeralReply("Only the current Leader or a Mod can manage players.");
+      }
+      const realId = resolveRealRoomUserId(current, targetUserId);
+      const seat = current.spots.find((s) => s.occupant?.id === realId);
+      cmd = seat ? { type: "set_eta", ...base, spotIndex: seat.index, minutes: spotIndex } : null;
+      if (!seat) notice = "That player is no longer seated.";
+    } else if (parsed.action === "mp_seat") {
       if (spotIndex === null) return ephemeralReply("Invalid spot selection.");
       cmd = { type: "seat_move", spotIndex, ...base };
     } else if (parsed.action === "mp_queue") {
@@ -1405,7 +1469,7 @@ async function handleComponent(
     } else {
       cmd = { type: "remove", ...base };
     }
-    const res = await sendRoomCommand(stub, cmd);
+    if (cmd) notice = (await sendRoomCommand(stub, cmd)).reply;
 
     // Refresh the panel in place; fall back to the player list once the target is gone
     const state = await fetchRoomState(stub).catch(() => null);
@@ -1417,8 +1481,8 @@ async function handleComponent(
     return Response.json({
       type: 7,
       data: panel
-        ? { ...panel, content: `${res.reply}\n\n${panel.content}` }
-        : { flags: DISCORD_EPHEMERAL, content: res.reply, allowed_mentions: { parse: [] }, components: [] }
+        ? { ...panel, content: `${notice}\n\n${panel.content}` }
+        : { flags: DISCORD_EPHEMERAL, content: notice, allowed_mentions: { parse: [] }, components: [] }
     });
   }
 

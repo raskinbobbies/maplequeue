@@ -1416,6 +1416,31 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     return { press, add, state };
   }
 
+  it("sets and clears a leaving ETA from the board panel and Manage Players", async () => {
+    const { press, state } = await setup();
+    expect((await press("eta_menu", undefined, "u2")).data.content).toContain("Only seated players");
+    const own = await press("eta_menu");
+    expect(own.type).toBe(4);
+    expect(own.data.content).toContain("Leaving ETA — Spot 1 · Top");
+
+    const set = await press("eta_set:0_30");
+    expect(set.type).toBe(7);
+    expect(set.data.content).toContain("Set leaving ETA for **Top** (**BabyMilo**)");
+    expect((await state()).spots[0]?.leavingAt).toBeGreaterThan(Date.now());
+    expect((await press("eta_set:0_0", undefined, "u2")).data.content).toContain("Only the seated player");
+
+    const alias = (await state()).publicAliases!["u2"]!;
+    expect((await press(`mp_eta:${alias}`, ["15"])).data.content).toContain("no longer seated");
+    await press(`mp_seat:${alias}`, ["1"]);
+    expect((await press("eta_pick", ["1"])).data.content).toContain("Spot 2 · Mid");
+    const managed = await press(`mp_eta:${alias}`, ["90"]);
+    expect(managed.type).toBe(7);
+    expect(managed.data.content).toContain("Set leaving ETA for **Mid** (**Aimie**)");
+    expect((await press(`mp_eta:${alias}`, ["0"], "u2")).data.content).toContain("Only the current Leader");
+    await press(`mp_eta:${alias}`, ["0"]);
+    expect((await state()).spots[1]?.leavingAt).toBeNull();
+  });
+
   it("runs pick, queue, seat, step off, pass leader and remove from one panel", async () => {
     const { press, state } = await setup();
     expect((await press("manage_players", undefined, "u2")).data.content).toContain("Only the current Leader");

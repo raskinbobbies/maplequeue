@@ -21,6 +21,7 @@ import {
   removeUser,
   seatOrMoveUser,
   serializeRoomForWeb,
+  setSpotEta,
   updateQueuePreference
 } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
@@ -567,5 +568,73 @@ describe("claimSpot verification", () => {
     expect(room.spots[1]?.occupant).toMatchObject(proven);
     expect(room.leader).toMatchObject(proven);
     expect(canManageRoom(room, { id: "other", ...proven }, false)).toBe(true);
+  });
+});
+
+describe("leaving ETA", () => {
+  const T = 1_000_000;
+  const eta = (room: RoomState, spot: number, minutes: number | null = 30, actor = "1") =>
+    mustOk(setSpotEta(room, spot, minutes, actor, false, T));
+  /** Leader "1" on spot 0, "2" on spot 1. */
+  const duo = () => mustOk(seatOrMoveUser(mustOk(joinQueue(makeRoom(T), u("2", "Two"), T)), "2", 1, "1", false, T));
+  const both = () => eta(eta(duo(), 0, 15), 1, 60);
+  const etas = (room: RoomState) => room.spots.slice(0, 3).map((s) => s.leavingAt ?? null);
+
+  it("allows the occupant for their own spot and the Leader or a Mod for any", () => {
+    const room = duo();
+    expect(eta(room, 1, 30, "2").spots[1]?.leavingAt).toBe(T + 30 * 60_000);
+    expect(eta(room, 1, 30, "1").spots[1]?.leavingAt).toBe(T + 30 * 60_000);
+    expect(mustOk(setSpotEta(room, 1, 30, "99", true, T)).spots[1]?.leavingAt).toBeTruthy();
+    for (const actor of ["2", "99"]) {
+      expect(setSpotEta(room, 0, 30, actor, false, T)).toEqual({
+        ok: false,
+        error: "Only the seated player, Leader, or a Mod can set a leaving ETA."
+      });
+    }
+  });
+
+  it("validates the spot and minutes, and clears on 0 or null", () => {
+    const room = duo();
+    for (const bad of [-1, 721, 1.5, NaN]) {
+      expect(setSpotEta(room, 0, bad, "1", false, T).ok).toBe(false);
+    }
+    for (const spot of [-1, 0.5, 99, 2]) expect(setSpotEta(room, spot, 30, "1", false, T).ok).toBe(false);
+    expect(eta(room, 0, 1).spots[0]?.leavingAt).toBe(T + 60_000);
+    expect(eta(room, 0, 720).spots[0]?.leavingAt).toBe(T + 720 * 60_000);
+    for (const clear of [0, null]) expect(eta(eta(room, 0), 0, clear).spots[0]?.leavingAt).toBeNull();
+    const closed = mustOk(closeRoom(room, "1", false, T));
+    expect(setSpotEta(closed, 0, 30, "1", false, T)).toEqual({ ok: false, error: "This map queue has ended." });
+  });
+
+  it("bumps the revision but not the visual revision", () => {
+    const room = duo();
+    const next = eta(room, 0);
+    expect(next.revision).toBe(room.revision + 1);
+    expect(next.visualRevision).toBe(room.visualRevision);
+    expect(serializeRoomForWeb(next).spots.map((s) => s.leavingAt)).toEqual([T + 1_800_000, null, null, null, null]);
+  });
+
+  it("travels with a moved or swapped player", () => {
+    expect(etas(mustOk(seatOrMoveUser(both(), "2", 2, "1", false, T)))).toEqual([T + 900_000, null, T + 3_600_000]);
+    const swapped = mustOk(seatOrMoveUser(both(), "2", 0, "1", false, T));
+    expect(etas(swapped)).toEqual([T + 3_600_000, T + 900_000, null]);
+    expect(swapped.spots[0]?.seatedAt).toBe(T);
+  });
+
+  it("is cleared when the occupant leaves, is removed, queued, replaced or the room closes", () => {
+    expect(etas(mustOk(leaveRoom(both(), "2", T)))[1]).toBeNull();
+    expect(etas(mustOk(removeUser(both(), "2", "1", false, T)))[1]).toBeNull();
+    expect(etas(mustOk(moveToQueue(both(), "2", [], "1", false, T)))[1]).toBeNull();
+    const waiting = mustOk(joinQueue(both(), u("3", "Three"), T));
+    expect(etas(mustOk(seatOrMoveUser(waiting, "3", 1, "1", false, T)))[1]).toBeNull();
+    expect(etas(mustOk(closeRoom(both(), "1", false, T)))).toEqual([null, null, null]);
+    expect(etas(expireRoom(both(), T))).toEqual([null, null, null]);
+  });
+
+  it("survives a spot edit only while the occupant stays", () => {
+    const room = both();
+    room.spots[2]!.leavingAt = T; // stale value on an empty spot
+    const spots = room.spots.map((s) => ({ label: s.label, x: s.x, y: s.y }));
+    expect(etas(mustOk(editSpots(room, spots, "1", false, T)))).toEqual([T + 900_000, T + 3_600_000, null]);
   });
 });
