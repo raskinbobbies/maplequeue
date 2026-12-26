@@ -13,11 +13,15 @@ Runs serverless on **Cloudflare Workers + SQLite Durable Objects** using Discord
 - **Leader-Only Roster + 3-Min Soft Claim** — Players join the FIFO waitlist; the Party Leader has dedicated buttons on the board for **+ Add Player** (in-game ClassicRank IGN guests), **Move / Assign** (3-min auto-expiring `✓ Claim Spot` offer, force-seat, or move/swap spots), **Remove Player** (kick seated or waitlisted players), and **Map Settings** (Pass Leader, Edit Ch, **1-Click Visual Drag-and-Drop Pin Editor** with optional per-server defaults, ↓ Bump, and End Map).
 - **Admin Claim Leader (`👑 Claim Leader`)** — Discord Admins/Mods can claim Party Leader directly from the board or **Map Settings**.
 - **24h sliding expiry** — Durable Object alarm closes stale boards automatically.
-- **Live HiDPI Minimap PNG + Visual Waitlist Rail** — Renders a `1280×860` (2× HiDPI) Tactical Card PNG via `@resvg/resvg-wasm` with circular ClassicRank character avatars, Leader crown, dynamic pin-tracking zone bands on vertical shafts (`Rotting Shaft II`), and an enlarged bottom Waitlist avatar rail (`#1`–`#5` with IGN labels + `5+`). Falls back cleanly to text-only if rendering fails.
+- **Live HiDPI Map Card** — Renders a full-width `1280px` (2× HiDPI; `880` tall, `1000` for vertical shafts) PNG via `@resvg/resvg-wasm`: vector map architecture with avatars, IGN pills, Leader crown and verified ring directly on each spot, spot-specific waiter chips, pin-tracking zone bands on `Rotting Shaft II`, and a bottom Any-Spot queue dock (`#1`–`#5` + `+N`). Falls back cleanly to text-only if rendering fails.
+
+## Map Schematics
+
+`src/schematics.ts` holds the original vector geometry (walls, platforms, ropes, ladders, portals, theme) for every preset in normalized `0..1` coordinates; custom maps get a blueprint derived from their pins. When adding or redrawing a preset, follow `docs/MAP_REDRAW_GUIDE.md` in the `maplechat` repo so both projects stay in sync.
 
 ## Bundling Real Minimap PNGs (Optional, Private)
 
-By default, presets render clean built-in vector schematics so no extracted game binaries live in git. To bundle your private Classic World minimap PNGs before deploying:
+By default, presets render the built-in vector schematics so no extracted game binaries live in git. To bundle your private Classic World minimap PNGs before deploying:
 
 ```bash
 npm run sync-assets -- /path/to/extracted/minimaps

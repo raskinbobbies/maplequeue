@@ -1,5 +1,5 @@
 import type { RoomState, UserRef } from "./types.ts";
-import { MAX_VISUAL_QUEUE } from "./types.ts";
+import { selectVisibleWaiters } from "./state.ts";
 import { validateAvatarHash } from "./discord-security.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
@@ -219,7 +219,8 @@ export async function fetchRoomAvatars(
       unique.set(spot.pendingOffer.user.id, spot.pendingOffer.user);
     }
   }
-  for (const entry of state.queue.slice(0, MAX_VISUAL_QUEUE)) {
+  const { dock, spotWaiters } = selectVisibleWaiters(state);
+  for (const { entry } of [...dock, ...spotWaiters.flatMap((list) => list.slice(0, 2))]) {
     if (!unique.has(entry.user.id)) {
       unique.set(entry.user.id, entry.user);
     }

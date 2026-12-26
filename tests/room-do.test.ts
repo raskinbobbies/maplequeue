@@ -490,7 +490,7 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
     }
   });
 
-  it("extracts Components V2 media.attachment_id, preserves it on #7 deep-waitlist JSON PATCH, and falls back to text-only on 4xx image error", async () => {
+  it("extracts Components V2 media.attachment_id, preserves it on a non-visual JSON PATCH, and falls back to text-only on 4xx image error", async () => {
     const mock = makeMockDOState();
     const patches: Array<{ multipart: boolean; payload: Record<string, unknown> }> = [];
     let failNextImagePatch = false;
@@ -542,7 +542,7 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       });
       expect(mock.getAttachment("board-v1")?.attachment_id).toBe("gal-1");
 
-      // Fill spots 2 & 3 + waitlist #1..#6 (#6 flips 5 -> 5+ badge -> multipart)
+      // Waitlist #1..#8
       for (let i = 2; i <= 9; i++) {
         await sendCmd(roomDo, {
           type: "join",
@@ -556,13 +556,15 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       const latestFilename = mock.getAttachment("board-v1")?.attachment_filename;
       expect(latestAttId).toBeTruthy();
 
-      // Waitlist #7 skips PNG render -> JSON-only PATCH referencing exact media.attachment_id & gallery filename!
+      // A channel edit skips PNG render -> JSON-only PATCH referencing exact media.attachment_id & gallery filename!
       patches.length = 0;
       await sendCmd(roomDo, {
-        type: "join",
-        interactionId: "jv-deep7",
+        type: "edit_ch",
+        interactionId: "ev-ch",
         roomId: "rv1",
-        actor: { id: "u10", name: "Deep7", avatar: null }
+        newCh: 8,
+        actorId: "u1",
+        isMod: false
       });
       await mock.flushBackground();
       expect(patches).toHaveLength(1);
