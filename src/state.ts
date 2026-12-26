@@ -979,18 +979,16 @@ export function seatOrMoveUser(
   if (offerRow) offerRow.pendingOffer = null;
   if (qIdx !== -1) next.queue.splice(qIdx, 1);
   const displaced = dest.occupant;
-  if (displaced) {
-    if (next.queue.length >= MAX_QUEUE) {
-      return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
-    }
-    next.queue.unshift({ user: displaced, joinedAt: now });
-  }
   dest.pendingOffer = null;
   dest.occupant = targetUser;
   dest.seatedAt = now;
   dest.leavingAt = null;
   ensureLeaderWhenSeated(next, targetUser);
-  if (displaced) recordRecentPlayer(next, displaced);
+  // A replaced occupant leaves the party; a Leader keeps the role, as on leaving
+  if (displaced) {
+    recordRecentPlayer(next, displaced);
+    dropAbsentClaim(next);
+  }
   recordRecentPlayer(next, targetUser);
   bumpRevision(next, now, true);
   const isGuest = isGuestUserId(targetUser.id);
@@ -1003,7 +1001,7 @@ export function seatOrMoveUser(
     state: next,
     visualChanged: true,
     reply: displaced
-      ? `${seatedText} ${formatUserMention(displaced)} moved to **#1** in the waitlist.`
+      ? `${seatedText} ${formatUserMention(displaced)} left the party.`
       : seatedText,
     // Only waitlisted Discord members need a ping; an offer holder was already pinged
     ...(qIdx !== -1 && !isGuest

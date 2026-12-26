@@ -547,7 +547,7 @@ describe("independent Leader role", () => {
     room = mustOk(joinQueue(room, u("3", "Zed"), 1150));
     room = mustOk(seatOrMoveUser(room, "3", 0, "1", false, 1200));
     expect(room.spots[0]?.occupant?.id).toBe("3");
-    expect(room.queue.map((q) => q.user.id)).toEqual(["1", "2"]);
+    expect(room.queue.map((q) => q.user.id)).toEqual(["2"]);
     expect(room.leaderId).toBe("1");
 
     expect(moveToQueue(room, "3", [1], "2", false, 1300).ok).toBe(false);
@@ -555,7 +555,7 @@ describe("independent Leader role", () => {
     expect(room.spots[0]?.occupant).toBeNull();
     expect(room.queue.at(-1)).toMatchObject({ user: { id: "3" }, preferredSpots: [1] });
     room = mustOk(moveToQueue(room, "2", [2], "1", false, 1400));
-    expect(room.queue[1]).toMatchObject({ user: { id: "2" }, preferredSpots: [2] });
+    expect(room.queue[0]).toMatchObject({ user: { id: "2" }, preferredSpots: [2] });
   });
 });
 
@@ -998,5 +998,68 @@ describe("revocation, departures and takeover eligibility", () => {
     expect(isLeaderPlayer(room, proven("web_two", "Two"))).toBe(true);
     expect(isLeaderPlayer(room, { ...player("2", "Two"), world: "Windia" })).toBe(true);
     expect(isLeaderPlayer(room, { ...player("2", "Two"), world: "Zenith" })).toBe(false);
+  });
+});
+
+describe("replacing an occupied spot", () => {
+  const T = 10_000;
+  // Leader "1" sits on Spot 1 and player "2" on Spot 2
+  const duo = () => mustOk(seatOrMoveUser(mustOk(joinQueue(makeRoom(T), u("2", "Two"), T)), "2", 1, "1", false, T));
+  const inRoom = (state: RoomState, id: string) =>
+    state.spots.some((s) => s.occupant?.id === id || s.pendingOffer?.user.id === id) ||
+    state.queue.some((q) => q.user.id === id);
+
+  it("removes the replaced occupant even when the waitlist is full", () => {
+    let room = duo();
+    for (let i = 0; i < MAX_QUEUE; i++) room = mustOk(joinQueue(room, u(`q${i}`, `Queued${i}`), T + i));
+    room.spots[1]!.leavingAt = T + 60_000;
+    room.recentPlayers = [];
+    const res = seatOrMoveUser(room, "q0", 1, "1", false, T + 100);
+    const next = mustOk(res);
+    expect(res.ok && res.reply).toContain("left the party.");
+    expect(inRoom(next, "2")).toBe(false);
+    expect(next.queue).toHaveLength(MAX_QUEUE - 1);
+    expect(next.spots[1]).toMatchObject({ occupant: { id: "q0" }, seatedAt: T + 100, leavingAt: null });
+    expect(next.recentPlayers?.map((p) => p.id)).toContain("2");
+  });
+
+  it("withdraws the replaced occupant's Leadership request", () => {
+    let room = mustOk(joinQueue(duo(), u("3", "Three"), T));
+    room = mustOk(claimLeader(room, u("2", "Two"), false, T));
+    expect(room.pendingLeaderClaim?.requester.id).toBe("2");
+    const next = mustOk(seatOrMoveUser(room, "3", 1, "1", false, T + 100));
+    expect(next.pendingLeaderClaim).toBeNull();
+    expect(next.leaderId).toBe("1");
+  });
+
+  it("keeps a replaced Leader as Leader", () => {
+    const room = mustOk(joinQueue(duo(), u("3", "Three"), T));
+    const next = mustOk(seatOrMoveUser(room, "3", 0, "1", false, T + 100));
+    expect(inRoom(next, "1")).toBe(false);
+    expect(next.leaderId).toBe("1");
+    expect(next.leader?.id).toBe("1");
+  });
+
+  it("removes the occupant when an offer holder replaces them", () => {
+    let room = mustOk(joinQueue(duo(), u("3", "Three"), T));
+    room = mustOk(offerSpot(room, 2, "1", false, T));
+    expect(room.spots[2]?.pendingOffer?.user.id).toBe("3");
+    const next = mustOk(seatOrMoveUser(room, "3", 1, "1", false, T + 100));
+    expect(next.spots[1]?.occupant?.id).toBe("3");
+    expect(next.spots[2]?.pendingOffer).toBeNull();
+    expect(inRoom(next, "2")).toBe(false);
+    expect(next.queue).toEqual([]);
+  });
+
+  it("still swaps seated players and still waitlists on an explicit move", () => {
+    const room = duo();
+    room.spots[0]!.seatedAt = T - 5;
+    room.spots[0]!.leavingAt = T + 1;
+    room.spots[1]!.leavingAt = T + 2;
+    const swapped = mustOk(seatOrMoveUser(room, "2", 0, "1", false, T + 100));
+    expect(swapped.spots[0]).toMatchObject({ occupant: { id: "2" }, seatedAt: T, leavingAt: T + 2 });
+    expect(swapped.spots[1]).toMatchObject({ occupant: { id: "1" }, seatedAt: T - 5, leavingAt: T + 1 });
+    const moved = mustOk(moveToQueue(room, "2", [], "1", false, T + 100));
+    expect(moved.queue.map((q) => q.user.id)).toEqual(["2"]);
   });
 });

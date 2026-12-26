@@ -1620,8 +1620,21 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     expect((await state()).spots[1]?.leavingAt).toBeNull();
   });
 
-  it("runs pick, queue, seat, step off, pass leader and remove from one panel", async () => {
+  it("opens Manage Players on an empty room and still serves the legacy + Add button", async () => {
     const { press, state } = await setup();
+    await press(`mp_remove:${(await state()).publicAliases!["u2"]!}`);
+    await press(`mp_remove:${(await state()).publicAliases!["u1"]!}`);
+    const panel = await press("manage_players");
+    expect(panel.type).toBe(4);
+    expect(panel.data.content).toContain("No players in this room or waitlist yet.");
+    expect(JSON.stringify(panel.data.components)).toContain("mq:w_abcd1234:addign");
+    const modal = (await press("addign")) as unknown as { type: number; data: { custom_id: string } };
+    expect(modal.type).toBe(9);
+    expect(modal.data.custom_id).toBe("mq:w_abcd1234:addign_modal");
+  });
+
+  it("runs pick, queue, seat, step off, pass leader and remove from one panel", async () => {
+    const { press, state, command } = await setup();
     expect((await press("manage_players", undefined, "u2")).data.content).toContain("Only the current Leader");
     const list = await press("manage_players");
     expect(JSON.stringify(list.data.components)).toContain("mq:w_abcd1234:mp_pick");
@@ -1633,20 +1646,23 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     const seated = await press(`mp_seat:${alias}`, ["0"]);
     expect(seated.type).toBe(7);
     expect((await state()).spots[0]?.occupant?.id).toBe("u2");
-    expect((await state()).queue[0]?.user.id).toBe("u1");
+    expect((await state()).queue).toEqual([]);
+    expect((await state()).leaderId).toBe("u1");
     await press(`mp_queue:${alias}`, ["1"]);
     expect((await state()).queue.find((q) => q.user.id === "u2")?.preferredSpots).toEqual([1]);
     await press(`mp_seat:${alias}`, ["1"]);
     await press(`mp_off:${alias}`);
     expect((await state()).spots[1]?.occupant).toBeNull();
     const removed = await press(`mp_remove:${alias}`);
-    expect((await state()).queue.map((q) => q.user.id)).toEqual(["u1"]);
-    expect(JSON.stringify(removed.data.components)).toContain("mp_pick");
+    expect((await state()).queue).toEqual([]);
+    expect(JSON.stringify(removed.data.components)).toContain("mq:w_abcd1234:addign");
     expect((await press("mp_back")).type).toBe(7);
 
     expect((await press("step_down_leader")).data.content).toContain("stepped down");
     expect((await state()).leaderId).toBeNull();
-    expect((await press("claim_leader")).data.content).toContain("now Party Leader");
+    // u1 was replaced out of the party; rejoining a leaderless room restores the role
+    await command({ type: "join", interactionId: "j2", roomId: "w_abcd1234", actor: { id: "u1", name: "BabyMilo", ign: "BabyMilo", avatar: null } });
+    expect((await state()).leaderId).toBe("u1");
   });
 
   it("parses + Add spot input into seating or a specific queue", async () => {
