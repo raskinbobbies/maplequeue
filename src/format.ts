@@ -259,13 +259,21 @@ function renderBoard(
   const claimLine = claim
     ? `\n⏳ **${claim.requester.ign || claim.requester.name}** requested Leadership — transfers <t:${Math.floor(claim.expiresAt / 1000)}:R> unless Leader clicks **Keep Leader**.`
     : "";
+  // A spot already offered to someone isn't an opening for anyone else
+  const leaveTimes =
+    state.status === "active" && openCount === 0
+      ? state.spots.flatMap((s) => (s.occupant && !s.pendingOffer && s.leavingAt != null ? [s.leavingAt] : []))
+      : [];
+  const nextOpeningAt = leaveTimes.length ? Math.floor(Math.min(...leaveTimes) / 1000) : null;
+  const nextOpening =
+    nextOpeningAt != null ? ` · next opening <t:${nextOpeningAt}:t> (<t:${nextOpeningAt}:R>)` : "";
 
   const containerChildren: DiscordComponent[] = [
     {
       type: 10, // TextDisplay
       content:
         `## ${state.mapName}\n` +
-        `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}** · Leader: ${leaderDisplay}` +
+        `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening} · Leader: ${leaderDisplay}` +
         claimLine
     }
   ];

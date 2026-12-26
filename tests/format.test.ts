@@ -754,3 +754,50 @@ describe("seated players who are also waiting", () => {
     }
   });
 });
+
+describe("board header next opening", () => {
+  const NOW = 1_000_000;
+  const fullRoom = () => {
+    const preset = resolvePreset("pd3")!;
+    let room = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Lead"), now: 1
+    });
+    for (let i = 0; i < room.spots.length; i++) {
+      room = mustOk(joinQueue(room, u(String(i + 1), `P${i + 1}`), 2 + i));
+      if (!room.spots.some((s) => s.occupant?.id === String(i + 1))) {
+        room = mustOk(seatOrMoveUser(room, String(i + 1), i, "1", false, 10 + i));
+      }
+    }
+    return room;
+  };
+  const withEtas = () => {
+    const room = mustOk(setSpotEta(fullRoom(), 0, 30, "1", false, NOW));
+    return mustOk(setSpotEta(room, 1, 10, "1", false, NOW));
+  };
+  const header = (room: RoomState) =>
+    (buildBoardPayload(room).components[0]!.components as DiscordComponent[])[0]!.content as string;
+  const opening = (minutes: number) => {
+    const t = Math.floor((NOW + minutes * 60_000) / 1000);
+    return `**Full party** · next opening <t:${t}:t> (<t:${t}:R>) · Leader:`;
+  };
+
+  it("shows the earliest leave time on a full party", () => {
+    expect(header(withEtas())).toContain(opening(10));
+  });
+
+  it("skips spots that are already offered", () => {
+    const waiting = mustOk(joinQueue(mustOk(joinQueue(withEtas(), u("8", "P8"), NOW)), u("9", "P9"), NOW));
+    const once = mustOk(offerSpot(waiting, 1, "1", false, NOW, "9"));
+    expect(header(once)).toContain(opening(30));
+    const twice = mustOk(offerSpot(once, 0, "1", false, NOW, "8"));
+    expect(header(twice)).not.toContain("next opening");
+  });
+
+  it("is omitted with an open spot, without ETAs, or once closed", () => {
+    const open = mustOk(leaveRoom(withEtas(), "3", NOW));
+    expect(header(open)).not.toContain("next opening");
+    expect(header(fullRoom())).not.toContain("next opening");
+    expect(header({ ...withEtas(), status: "closed" })).not.toContain("next opening");
+  });
+});
