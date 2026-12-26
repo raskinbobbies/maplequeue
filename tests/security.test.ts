@@ -151,9 +151,11 @@ describe("leaving ETA custom_ids", () => {
       expect(parseCustomId(`mq:r1:${action}`)).toEqual({ roomId: "r1", action });
       expect(parseCustomId(`mq:r1:${action}:1`)).toBeNull();
     }
-    expect(parseCustomId("mq:r1:eta_set:7_120")).toEqual({ roomId: "r1", action: "eta_set", arg: "7_120" });
+    for (const arg of ["7_120_p_0123456789abcdef", "0_0_guest_abcdefghijklm"]) {
+      expect(parseCustomId(`mq:r1:eta_set:${arg}`)).toEqual({ roomId: "r1", action: "eta_set", arg });
+    }
     expect(parseCustomId("mq:r1:mp_eta:p_abc")).toEqual({ roomId: "r1", action: "mp_eta", arg: "p_abc" });
-    for (const id of ["eta_set", "eta_set:1", "eta_set:1_", "eta_set:a_15", "eta_set:1_-5", "eta_set:1_1000", "mp_eta"]) {
+    for (const id of ["eta_set", "eta_set:1", "eta_set:7_120", "eta_set:1_15_", "eta_set:a_15_p_a", "eta_set:1_-5_p_a", "eta_set:1_1000_p_a", "mp_eta"]) {
       expect(parseCustomId(`mq:r1:${id}`)).toBeNull();
     }
   });

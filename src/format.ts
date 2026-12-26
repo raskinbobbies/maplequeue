@@ -333,7 +333,7 @@ function renderBoard(
           : "";
       const leaving =
         spot.leavingAt != null && state.status === "active"
-          ? ` · leaving <t:${Math.floor(spot.leavingAt / 1000)}:R>`
+          ? ` · ETA <t:${Math.floor(spot.leavingAt / 1000)}:R>`
           : "";
       occupiedBuffer.push(
         `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}` +
@@ -637,11 +637,12 @@ export function buildEtaPanelPayload(
       )
     );
   }
+  const occupantId = opaqueRoomUserId(state, target.occupant.id);
   const button = (minutes: number, label: string, style: number): DiscordComponent => ({
     type: 2,
     style,
     label,
-    custom_id: buildCustomId(state.roomId, "eta_set", `${target.index}_${minutes}`)
+    custom_id: buildCustomId(state.roomId, "eta_set", `${target.index}_${minutes}_${occupantId}`)
   });
   rows.push({
     type: 1,
@@ -653,7 +654,7 @@ export function buildEtaPanelPayload(
 
   const current =
     target.leavingAt != null
-      ? `Leaving <t:${Math.floor(target.leavingAt / 1000)}:R>`
+      ? `ETA <t:${Math.floor(target.leavingAt / 1000)}:R>`
       : "No ETA set";
   return ephemeralPanel(
     `**Leaving ETA — Spot ${target.index + 1} · ${target.label}** (${formatBoardUser(target.occupant)})\n${current}`,
@@ -720,7 +721,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   });
 
   const leaving =
-    seated?.leavingAt != null ? ` · leaving <t:${Math.floor(seated.leavingAt / 1000)}:R>` : "";
+    seated?.leavingAt != null ? ` · ETA <t:${Math.floor(seated.leavingAt / 1000)}:R>` : "";
   const where = seated
     ? `currently on **${seated.index + 1} · ${seated.label}**${leaving}`
     : offered

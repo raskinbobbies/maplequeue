@@ -464,11 +464,12 @@ describe("leaving ETA on Discord", () => {
   it("shows the countdown on the card and a short ETA in the queue picker", () => {
     const room = mustOk(setSpotEta(make(), 0, 25, "100000000000000001", false, NOW));
     const card = JSON.stringify(buildBoardPayload(room).components);
-    expect(card).toContain(`<t:${NOW / 1000}:R> · leaving <t:${NOW / 1000 + 1500}:R>`);
+    expect(card).toContain(`<t:${NOW / 1000}:R> · ETA <t:${NOW / 1000 + 1500}:R>`);
     const picker = (now: number) =>
       JSON.stringify(buildQueuePreferencePayload(room, "x", [], undefined, now).components);
     expect(picker(NOW)).toContain("Occupied by Lead · leaving in ~25m");
-    expect(picker(NOW + 24 * 60_000)).toContain("leaving soon");
+    expect(picker(NOW + 25 * 60_000 - 1000)).toContain("leaving in ~1m");
+    expect(picker(NOW + 25 * 60_000)).toContain("leaving soon");
   });
 
   it("gates the panel to the occupant or a manager", () => {
@@ -478,7 +479,9 @@ describe("leaving ETA on Discord", () => {
     if (typeof own === "string") throw new Error(own);
     expect(own.components).toHaveLength(1);
     const json = JSON.stringify(own.components);
-    for (const arg of ["0_15", "0_30", "0_60", "0_120", "0_0"]) expect(json).toContain(`mq:r8:eta_set:${arg}`);
+    const lead = resolveRealRoomUserId(room, /eta_set:0_15_(p_[0-9a-f]+)/.exec(json)![1]!);
+    expect(lead).toBe("100000000000000001");
+    for (const arg of ["0_15_", "0_30_", "0_60_", "0_120_", "0_0_"]) expect(json).toContain(`mq:r8:eta_set:${arg}p_`);
 
     room = mustOk(addGuestPlayer(room, { id: "guest_bob", name: "Bob", avatar: null, ign: "Bob" }, 1, "100000000000000001", false, NOW));
     const manager = buildEtaPanelPayload(room, "999", true, 1);

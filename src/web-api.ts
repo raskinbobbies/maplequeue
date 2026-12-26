@@ -19,6 +19,7 @@ import { sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
   canManageRoom,
   ETA_FORBIDDEN_ERROR,
+  ETA_STALE_ERROR,
   formatLeavingIn,
   isRoomLeader,
   opaqueRoomUserId,
@@ -1379,6 +1380,7 @@ export async function handleWebApiRequest(
       newCh?: number;
       spots?: PresetSpot[];
       minutes?: number | null;
+      expectedOccupantId?: unknown;
       verifiedToken?: string | null;
     };
     try {
@@ -1795,12 +1797,18 @@ export async function handleWebApiRequest(
             400
           );
         }
+        const rawExpected = body.expectedOccupantId ?? undefined;
+        const expectedOccupantId = typeof rawExpected === "string" ? rawExpected.trim() : undefined;
+        if (rawExpected !== undefined && !expectedOccupantId) {
+          return jsonWithCors(request, { ok: false, error: "Invalid expected occupant." }, 400);
+        }
         cmd = {
           type: "set_eta",
           interactionId,
           roomId: state.roomId,
           spotIndex,
           minutes,
+          ...(expectedOccupantId ? { expectedOccupantId } : {}),
           actorId: actor.id,
           actor: authActor,
           isMod
@@ -1863,10 +1871,12 @@ export async function handleWebApiRequest(
       );
     }
 
+    const stale = !result.ok && result.reply === ETA_STALE_ERROR;
     return jsonWithCors(
       request,
       {
         ok: result.ok,
+        ...(stale ? { error: result.reply } : {}),
         reply: sanitizeWebReply(result.reply, state, latestState),
         state: sanitizeRoomForWeb(latestState),
         canManage: canManageRoom(latestState, authActor, isMod),
@@ -1877,7 +1887,7 @@ export async function handleWebApiRequest(
             : null,
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})
       },
-      result.ok ? 200 : result.reply === ETA_FORBIDDEN_ERROR ? 403 : 400
+      result.ok ? 200 : stale ? 409 : result.reply === ETA_FORBIDDEN_ERROR ? 403 : 400
     );
   }
 

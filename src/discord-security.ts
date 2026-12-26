@@ -258,9 +258,9 @@ export function parseCustomId(raw?: string): ParsedCustomId | null {
     if (parts.length !== 4 || !arg || !/^\d+$/.test(arg)) return null;
     return { roomId, action, arg };
   }
-  // <spot index>_<minutes>, where 0 minutes clears
+  // <spot index>_<minutes>_<opaque occupant id>, where 0 minutes clears
   if (action === "eta_set") {
-    return parts.length === 4 && arg && /^\d_\d{1,3}$/.test(arg) ? { roomId, action, arg } : null;
+    return parts.length === 4 && arg && /^\d_\d{1,3}_[a-z0-9_-]{1,24}$/i.test(arg) ? { roomId, action, arg } : null;
   }
   if (ACTIONS_WITH_SLUG.has(action) && parts.length === 4) {
     if (!arg || !/^[a-z0-9_-]{1,24}$/i.test(arg)) return null;

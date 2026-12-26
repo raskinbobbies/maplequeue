@@ -1281,6 +1281,23 @@ describe("web leaving ETA", () => {
     for (const spotIndex of [undefined, 1.5, -1, 99, 2]) {
       expect((await act({ spotIndex, minutes: 5 }, leader)).status).toBe(400);
     }
+    const short = await act({ spotIndex: 1, minutes: 1 }, leader);
+    expect(short.body.reply).toContain("leaving in ~1m");
+
+    // A panel drawn before a swap still names Beta on spot 1
+    const betaId = joined.body.userId as string;
+    const fresh = await act({ spotIndex: 1, minutes: 30, expectedOccupantId: betaId }, leader);
+    expect(fresh.status).toBe(200);
+    await api(`/${code}/action`, { action: "seat_move", targetUserId: betaId, spotIndex: 0 }, leader);
+    const before = (await api(`/${code}`)).body.state.spots;
+    const stale = await act({ spotIndex: 1, minutes: 5, expectedOccupantId: betaId }, leader);
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ ok: false, error: expect.stringContaining("no longer on that spot") });
+    expect((await api(`/${code}`)).body.state.spots).toEqual(before);
+    for (const expectedOccupantId of ["  ", 5]) {
+      expect((await act({ spotIndex: 1, minutes: 5, expectedOccupantId }, leader)).status).toBe(400);
+    }
+
     await act({ spotIndex: 1, minutes: 720 }, leader);
     expect((await act({ spotIndex: 1, minutes: 0 }, leader)).body.state.spots[1].leavingAt).toBeNull();
   });

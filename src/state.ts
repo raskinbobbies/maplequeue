@@ -1323,13 +1323,15 @@ export const ETA_FORBIDDEN_ERROR = "Only the seated player, Leader, or a Mod can
 /** Short static countdown for places where Discord timestamps do not render. */
 export function formatLeavingIn(leavingAt: number, now: number): string {
   const ms = leavingAt - now;
-  if (ms <= 60_000) return "leaving soon";
-  const total = Math.round(ms / 60_000);
+  if (ms <= 0) return "leaving soon";
+  const total = Math.max(1, Math.round(ms / 60_000));
   const hours = Math.floor(total / 60);
   const minutes = total % 60;
   const span = hours === 0 ? `${minutes}m` : minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
   return `leaving in ~${span}`;
 }
+
+export const ETA_STALE_ERROR = "That player is no longer on that spot — please reopen and try again.";
 
 /** Sets or clears (null / 0) when a seated player plans to leave. Text only, so no re-render. */
 export function setSpotEta(
@@ -1338,7 +1340,9 @@ export function setSpotEta(
   minutes: number | null,
   actor: LeaderActor,
   isMod: boolean,
-  now: number = Date.now()
+  now: number = Date.now(),
+  /** Who the caller saw on the spot; guards stale panels against editing a replacement. */
+  expectedOccupantId?: string
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue has ended." };
@@ -1346,6 +1350,9 @@ export function setSpotEta(
   const spot = Number.isInteger(spotIndex) ? state.spots[spotIndex] : undefined;
   if (!spot) return { ok: false, error: "That platform no longer exists." };
   if (!spot.occupant) return { ok: false, error: "No one is seated on that spot." };
+  if (expectedOccupantId !== undefined && spot.occupant.id !== expectedOccupantId) {
+    return { ok: false, error: ETA_STALE_ERROR };
+  }
   if (!canManageRoom(state, actor, isMod) && spot.occupant.id !== actorUserId(actor)) {
     return { ok: false, error: ETA_FORBIDDEN_ERROR };
   }
