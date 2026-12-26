@@ -2314,7 +2314,12 @@ describe("web seated spot-hopping", () => {
     expect(cancelled.body.state.spots[1].pendingOffer).toBeNull();
     expect(cancelled.body.state.spots[0].occupant.id).toBe(me);
 
-    await api(action, { action: "join" }, leader);
+    const swapped = await api(action, { action: "join", actor: { ign: "Beta" }, preferredSpots: [1] }, leader);
+    expect(swapped.body).toMatchObject({ ok: false });
+    expect(JSON.stringify(swapped.body)).toContain("switch characters");
+    expect(swapped.body.sessionToken).toBeUndefined();
+
+    await api(action, { action: "join", actor: { ign: "alpha" } }, leader);
     const left = await api(action, { action: "leave", scope: "queue" }, leader);
     expect(left.body.state.queue).toHaveLength(0);
     expect(left.body.state.spots[0].occupant.id).toBe(me);

@@ -747,6 +747,10 @@ describe("seated players who are also waiting", () => {
     const panel = JSON.stringify(buildPlayerPanelPayload(state, "1")!.components);
     expect(panel).toContain("mq:r1:mp_off:");
     expect(panel).toContain("mq:r1:mp_unoffer:");
-    expect(JSON.stringify(buildLeaveChoicePayload(state, "1"))).toContain("leave:offer");
+    expect(panel).toContain("Vacate & queue for");
+    const choice = JSON.stringify(buildLeaveChoicePayload(state, "1"));
+    for (const text of ["Pass on Offer Only", "Leave Spot & Offer", "leave:offer", "leave:all"]) {
+      expect(choice).toContain(text);
+    }
   });
 });

@@ -1413,6 +1413,32 @@ describe("seated players queueing for other spots", () => {
     expect(swapped.queue.map((q) => q.user.id)).toEqual(["a"]);
   });
 
+  it("turns \"Any other\" into \"Any\" when the waiter loses their seat", () => {
+    const room = hopRoom();
+    const replaced = mustOk(joinQueue(room, u("b", "B"), 3500));
+    for (const res of [
+      leaveRoom(room, "a", 5000, "seat"),
+      removeUser(room, "a", "1", false, 5000, "seat"),
+      seatOrMoveUser(replaced, "b", 1, "1", false, 5000)
+    ]) {
+      const entry = mustOk(res).queue.find((q) => q.user.id === "a")!;
+      expect(entry.preferredSpots).toBeUndefined();
+      expect(entry.anyOtherSpot).toBeUndefined();
+    }
+  });
+
+  it("widens only \"Any other\" when a two-spot map grows", () => {
+    const room = makeRoom();
+    const all = room.spots;
+    room.spots = all.slice(0, 2);
+    const grow = (from: RoomState) => mustOk(editSpots(from, all, "1", false, 4000));
+    const picked = mustOk(joinQueue(room, u("1", "BabyMilo"), 2, [1]));
+    expect(prefsOf(grow(picked), "1")).toEqual([1]);
+    const any = mustOk(updateQueuePreference(picked, "1", [], 3));
+    expect(any.queue[0]!.anyOtherSpot).toBe(true);
+    expect(prefsOf(grow(any), "1")).toEqual([1, 2, 3, 4]);
+  });
+
   it("prunes seated waiters' choices when spots are edited", () => {
     const resize = (room: RoomState, count: number) =>
       mustOk(editSpots(room, room.spots.slice(0, count), "1", false, 4000));

@@ -1434,6 +1434,19 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     expect((await state()).spots[0]!.occupant?.id).toBe("u1");
   });
 
+  it("lets a seated player pass on an offer without losing their seat", async () => {
+    const { press, state } = await setup();
+    await press("join");
+    const alias = (await state()).publicAliases!["u1"]!;
+    await press(`mp_hand:${alias}`, ["1"]);
+    const choice = JSON.stringify((await press("leave")).data.components);
+    expect(choice).toContain("Pass on Offer Only");
+    expect(choice).toContain("Leave Spot & Offer");
+    await press("leave:offer");
+    expect((await state()).spots[1]!.pendingOffer).toBeNull();
+    expect((await state()).spots[0]!.occupant?.id).toBe("u1");
+  });
+
   it("offers a non-manager Request Leadership from Map Settings, and Keep Leader declines it", async () => {
     const { press, state } = await setup();
     const alias = (await state()).publicAliases!["u2"]!;

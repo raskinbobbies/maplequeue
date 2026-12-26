@@ -109,7 +109,9 @@ export function buildQueuePreferencePayload(
   const own = userId ? state.spots.find((s) => s.occupant?.id === userId) : undefined;
   const others = state.spots.filter((s) => s !== own);
   const chosen = new Set(currentPrefs ?? []);
-  const anyChosen = chosen.size === 0 || (own !== undefined && others.every((s) => chosen.has(s.index)));
+  const anyChosen = own
+    ? Boolean(state.queue.find((q) => q.user.id === userId)?.anyOtherSpot)
+    : chosen.size === 0;
   const prefSet = anyChosen ? new Set<number>() : chosen;
   const options: Array<{ label: string; value: string; description: string; default?: boolean }> = [
     {
@@ -759,6 +761,8 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   const name = truncateCodePoints(target.ign || target.name, 40);
   const rows: DiscordComponent[] = [];
 
+  const staysInRoom = (id: string): boolean =>
+    state.queue.some((q) => q.user.id === id) || state.spots.some((s) => s.pendingOffer?.user.id === id);
   const seatOptions = state.spots
     .filter((s) => s !== seated && (!s.pendingOffer || s === offered))
     .map((s) => {
@@ -767,7 +771,13 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
         label: truncateCodePoints(`${s.index + 1} · ${s.label} (${holder})`, 100),
         value: String(s.index),
         ...(s.occupant
-          ? { description: seated ? "Swap spots" : "Replaces occupant (leaves party)" }
+          ? {
+              description: seated
+                ? "Swap spots"
+                : staysInRoom(s.occupant.id)
+                  ? "Replaces occupant"
+                  : "Replaces occupant (leaves party)"
+            }
           : {})
       };
     });
@@ -777,7 +787,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
     );
   }
   rows.push(
-    selectRow(buildCustomId(state.roomId, "mp_queue", arg), `Queue for Spot...`, [
+    selectRow(buildCustomId(state.roomId, "mp_queue", arg), seated ? "Vacate & queue for…" : "Queue for Spot...", [
       { label: "Any Spot", value: "any" },
       ...state.spots.map((s) => ({
         label: truncateCodePoints(`Queue: ${s.index + 1} · ${s.label}`, 100),

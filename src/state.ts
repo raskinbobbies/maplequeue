@@ -170,24 +170,32 @@ function queuePrefsFor(
   state: RoomState,
   userId: string,
   raw: number[] | undefined
-): { prefs: number[] } | MutationError {
+): { prefs: number[]; anyOther: boolean } | MutationError {
   const count = state.spots.length;
   const seated = state.spots.find((s) => s.occupant?.id === userId);
-  if (!seated) return { prefs: normalizePreferredSpots(raw, count) };
+  if (!seated) return { prefs: normalizePreferredSpots(raw, count), anyOther: false };
   if (count <= 1) return { ok: false, error: NO_OTHER_SPOTS_ERROR };
   const picked = [...new Set(Array.isArray(raw) ? raw : [])].filter(
     (i) => Number.isInteger(i) && i >= 0 && i < count
   );
   const wanted = picked.length > 0 ? picked : state.spots.map((s) => s.index);
   const prefs = wanted.filter((i) => i !== seated.index).sort((a, b) => a - b);
-  return prefs.length > 0 ? { prefs } : { ok: false, error: OWN_SPOT_ONLY_ERROR };
+  return prefs.length > 0
+    ? { prefs, anyOther: picked.length === 0 }
+    : { ok: false, error: OWN_SPOT_ONLY_ERROR };
 }
 
-function formatQueuePrefs(state: RoomState, userId: string, prefs: number[]): string {
-  const seated = state.spots.some((s) => s.occupant?.id === userId);
-  return seated && prefs.length === state.spots.length - 1
-    ? "**Any other spot**"
-    : formatSpotPrefList(prefs, state.spots);
+function formatQueuePrefs(state: RoomState, prefs: number[], anyOther: boolean): string {
+  return anyOther ? "**Any other spot**" : formatSpotPrefList(prefs, state.spots);
+}
+
+/** "Any other spot" from someone who has lost their seat is just "Any". */
+function releaseUnseatedWaiters(state: RoomState): void {
+  for (const entry of state.queue) {
+    if (!entry.anyOtherSpot || state.spots.some((s) => s.occupant?.id === entry.user.id)) continue;
+    delete entry.anyOtherSpot;
+    delete entry.preferredSpots;
+  }
 }
 
 /** A player who lands on a platform they were waiting for is done waiting. */
@@ -206,6 +214,7 @@ function displacedText(state: RoomState, user: UserRef): string {
 }
 
 function bumpRevision(state: RoomState, now: number, visualChanged: boolean): RoomState {
+  releaseUnseatedWaiters(state);
   syncLeader(state);
   state.revision += 1;
   if (visualChanged) state.visualRevision += 1;
@@ -630,7 +639,8 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
       joinedAt: q.joinedAt,
       ...(q.preferredSpots && q.preferredSpots.length > 0
         ? { preferredSpots: [...q.preferredSpots] }
-        : {})
+        : {}),
+      ...(q.anyOtherSpot ? { anyOtherSpot: true } : {})
     })),
     spotHistory: (state.spotHistory ?? []).map((e) => ({
       ign: e.ign,
@@ -733,8 +743,17 @@ export function joinQueue(
     return { ok: false, error: "This map queue is already closed." };
   }
   const user = normalizeUser(rawUser, state.world);
-  if (state.spots.length <= 1 && state.spots.some((s) => s.occupant?.id === user.id)) {
-    return { ok: false, error: NO_OTHER_SPOTS_ERROR };
+  const seated = state.spots.find((s) => s.occupant?.id === user.id);
+  if (seated) {
+    const seatedIgn = seated.occupant!.ign;
+    // One ID must not stand on a spot as one character and wait as another
+    if (seatedIgn && user.ign && seatedIgn.toLowerCase() !== user.ign.toLowerCase()) {
+      return {
+        ok: false,
+        error: `You're seated as **${seatedIgn}**; leave your spot first to switch characters.`
+      };
+    }
+    if (state.spots.length <= 1) return { ok: false, error: NO_OTHER_SPOTS_ERROR };
   }
   const offered = state.spots.find((s) => s.pendingOffer?.user.id === user.id);
   if (offered) {
@@ -779,7 +798,8 @@ export function joinQueue(
   next.queue.push({
     user,
     joinedAt: now,
-    ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
+    ...(prefs.length > 0 ? { preferredSpots: prefs } : {}),
+    ...(wanted.anyOther ? { anyOtherSpot: true } : {})
   });
   if (
     !next.leaderId &&
@@ -795,7 +815,7 @@ export function joinQueue(
     ok: true,
     state: next,
     visualChanged,
-    reply: `Joined waitlist at **#${next.queue.length}** (${formatQueuePrefs(next, user.id, prefs)}). The Party Leader will bump you when a spot opens.`
+    reply: `Joined waitlist at **#${next.queue.length}** (${formatQueuePrefs(next, prefs, wanted.anyOther)}). The Party Leader will bump you when a spot opens.`
   };
 }
 
@@ -894,12 +914,12 @@ export function updateQueuePreference(
   const entry = next.queue[qIdx]!;
   const prevKey = (entry.preferredSpots ?? []).join(",");
   const nextKey = prefs.join(",");
-  if (prevKey === nextKey) {
+  if (prevKey === nextKey && Boolean(entry.anyOtherSpot) === wanted.anyOther) {
     return {
       ok: true,
       state: next,
       visualChanged: false,
-      reply: `Your waitlist preference is already set to ${formatQueuePrefs(next, userId, prefs)}.`
+      reply: `Your waitlist preference is already set to ${formatQueuePrefs(next, prefs, wanted.anyOther)}.`
     };
   }
   const beforeVis = visibleQueueSignature(state);
@@ -908,13 +928,15 @@ export function updateQueuePreference(
   } else {
     delete entry.preferredSpots;
   }
+  if (wanted.anyOther) entry.anyOtherSpot = true;
+  else delete entry.anyOtherSpot;
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {
     ok: true,
     state: next,
     visualChanged,
-    reply: `Updated your waitlist spot preference to ${formatQueuePrefs(next, userId, prefs)} (still **#${qIdx + 1}** in queue).`
+    reply: `Updated your waitlist spot preference to ${formatQueuePrefs(next, prefs, wanted.anyOther)} (still **#${qIdx + 1}** in queue).`
   };
 }
 
@@ -1289,6 +1311,7 @@ export function moveToQueue(
   if (!entry) return { ok: false, error: "That player is no longer in this room." };
   if (prefs.length > 0) entry.preferredSpots = prefs;
   else delete entry.preferredSpots;
+  delete entry.anyOtherSpot;
   recordRecentPlayer(next, entry.user);
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
@@ -1866,9 +1889,8 @@ export function editSpots(
     let filtered: number[];
     if (seated) {
       // "Any other spot" keeps meaning that; a specific list only loses what was removed
-      const prefs = entry.preferredSpots ?? [];
-      const anyOther = prefs.length === 0 || prefs.length >= state.spots.length - 1;
-      filtered = (anyOther ? next.spots.map((s) => s.index) : prefs).filter(
+      const prefs = entry.anyOtherSpot ? next.spots.map((s) => s.index) : (entry.preferredSpots ?? []);
+      filtered = prefs.filter(
         (i) => i < next.spots.length && i !== seated.index
       );
       if (filtered.length === 0) return false;
