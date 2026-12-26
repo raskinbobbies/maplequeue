@@ -101,6 +101,9 @@ describe("discord-security", () => {
       action: "open_modal",
       arg: "rotting2"
     });
+    expect(parseCustomId("mq:launcher:help")).toEqual({ roomId: "launcher", action: "help" });
+    expect(parseCustomId("mq:r1:help")).toEqual({ roomId: "r1", action: "help" });
+    expect(parseCustomId("mq:r1:help:x")).toBeNull();
     expect(parseCustomId("mq:launcher:open_modal:")).toBeNull();
     expect(parseCustomId("mq:launcher:pick:extra")).toBeNull();
 

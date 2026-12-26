@@ -211,7 +211,8 @@ const ACTIONS_NO_ARG = new Set([
   "attach",
   "attach_modal",
   "ign",
-  "ign_modal"
+  "ign_modal",
+  "help"
 ]);
 
 export function parseCustomId(raw?: string): ParsedCustomId | null {
