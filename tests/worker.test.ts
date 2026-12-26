@@ -5,6 +5,7 @@ import { buildDiscordHelpText } from "../src/format.ts";
 import { createDiscordClient, DiscordApiError } from "../src/discord-api.ts";
 import { createRoom } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
+import { buildCustomId } from "../src/discord-security.ts";
 import type { Env } from "../src/types.ts";
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -1053,6 +1054,14 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
 describe("Discord ClassicRank verification", () => {
   const code = "LOUNGE-ABC123";
 
+  function expectSyncButton(components: unknown) {
+    const [row] = components as Array<{ components: Array<{ style: number; label: string; url: string }> }>;
+    const button = row!.components[0]!;
+    expect(button).toMatchObject({ style: 5, label: "🌐 Sync ✓ to Website" });
+    expect(button.url).toMatch(/^https:\/\/maplelounge\.app\/#sync-pass=mlh1\./);
+    expect(button.url.length).toBeLessThan(512);
+  }
+
   async function setup() {
     const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
     const pubHex = bytesToHex(new Uint8Array((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer));
@@ -1071,6 +1080,20 @@ describe("Discord ClassicRank verification", () => {
         }),
       swap: () => Response.json({ data: { status: "pending", code, scanner: "Other" } })
     };
+    const preset = resolvePreset("pd3")!;
+    const room = createRoom({
+      roomId: "room1",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: preset.slug,
+      mapName: preset.name,
+      shortName: preset.shortName,
+      ch: 7,
+      world: "Windia",
+      spots: preset.spots,
+      creator: { id: "42", name: "Tester", avatar: null },
+      now: Date.now()
+    });
     const stub = {
       fetch: vi.fn(async (url: string, init?: RequestInit) => {
         const parsed = new URL(url);
@@ -1094,6 +1117,8 @@ describe("Discord ClassicRank verification", () => {
           }
           return Response.json({ record: claims.get((parsed.searchParams.get("ign") ?? "").toLowerCase()) ?? null });
         }
+        if (parsed.pathname === "/state") return Response.json({ state: room });
+        if (parsed.pathname === "/directory") return Response.json({ ok: true });
         sentCmds.push(JSON.parse(String(init?.body)));
         return Response.json({ ok: true, reply: "ok" });
       })
@@ -1141,13 +1166,13 @@ describe("Discord ClassicRank verification", () => {
         ctx
       );
       await Promise.all(bg.splice(0));
-      return (await res.json()) as { type: number };
+      return (await res.json()) as { type: number; data?: { flags?: number; components?: unknown } };
     };
     const slash = (name: string, options: unknown[] = []) =>
       send(2, { name: "map", options: [{ name, type: 1, options }] });
     const link = () => slash("ign", [{ name: "name", type: 3, value: "Alpha" }]);
     const press = (action: string) => send(3, { custom_id: `mq:verify:${action}:${code}` });
-    return { profiles, claims, sentCmds, calls, edits, upstream, slash, link, press };
+    return { profiles, claims, sentCmds, calls, edits, upstream, send, slash, link, press };
   }
 
   const originalFetch = globalThis.fetch;
@@ -1177,12 +1202,59 @@ describe("Discord ClassicRank verification", () => {
     expect(profiles.get("42")?.verified).toBe(false);
   });
 
+  it("offers the sync button only on ephemeral verified replies", async () => {
+    const { upstream, link, slash, send, edits, sentCmds } = await setup();
+    await link();
+    expect(edits.at(-1)?.components).toBeUndefined();
+
+    upstream.discord = () => Response.json({ data: [{ name: "Alpha", world: "windia" }] });
+    expect((await link()).data?.flags).toBe(64);
+    expectSyncButton(edits.at(-1)?.components);
+
+    const modal = await send(5, {
+      custom_id: "mq:launcher:ign_modal",
+      components: [
+        { type: 1, components: [{ type: 4, custom_id: "ign", value: "Alpha" }] },
+        { type: 1, components: [{ type: 4, custom_id: "world", value: "Windia" }] }
+      ]
+    });
+    expect(modal.data?.flags).toBe(64);
+    expectSyncButton(edits.at(-1)?.components);
+
+    const again = await slash("verify");
+    expect(again.data?.flags).toBe(64);
+    expectSyncButton(again.data?.components);
+
+    // Room commands feed the public boards
+    expect(JSON.stringify(sentCmds)).not.toContain("mlh1.");
+  });
+
+  it("adds a handoff pass to Open in Web for verified users only", async () => {
+    const { upstream, link, send } = await setup();
+    const openWeb = async () => {
+      const res = await send(3, { custom_id: buildCustomId("room1", "open_web") });
+      expect(res.data?.flags).toBe(64);
+      return (res.data!.components as Array<{ components: Array<{ url: string }> }>)[0]!.components[0]!.url;
+    };
+    await link();
+    const unverified = await openWeb();
+    expect(unverified).toContain("#queue/");
+    expect(unverified).not.toContain("&vp=");
+
+    upstream.discord = () => Response.json({ data: [{ name: "Alpha", world: "windia" }] });
+    await link();
+    const verified = await openWeb();
+    expect(verified).toMatch(/#queue\/[a-z0-9]+\?t=[^&]+&vp=mlh1\./);
+    expect(verified.length).toBeLessThanOrEqual(512);
+  });
+
   it("verifies instantly from /map verify", async () => {
     const { upstream, link, slash, edits, claims } = await setup();
     await link();
     upstream.start = () => Response.json({ data: { status: "verified", via: "classicrank", name: "Alpha" } });
     expect((await slash("verify")).type).toBe(5);
     expect(edits.at(-1)?.content).toBe("✓ **Alpha** (Windia) verified instantly via ClassicRank!");
+    expectSyncButton(edits.at(-1)?.components);
     expect(claims.get("alpha")?.ownerId).toBe("discord:42");
   });
 
@@ -1218,7 +1290,7 @@ describe("Discord ClassicRank verification", () => {
       Response.json({ data: { status: "verified", name: "Alpha", world: "windia", ref: "discord:42" } });
     await press("check");
     expect(edits.at(-1)?.content).toContain("Verified Alpha (Windia)");
-    expect(edits.at(-1)?.components).toEqual([]);
+    expectSyncButton(edits.at(-1)?.components);
     expect(claims.get("alpha")?.ownerId).toBe("discord:42");
     expect(profiles.get("42")?.verified).toBe(true);
   });

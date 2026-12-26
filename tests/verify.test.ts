@@ -8,10 +8,14 @@ import {
   parseBase64DataUrl,
   isVerifiedOwner,
   signVerifiedIgnToken,
+  signVerifyHandoffToken,
+  verifyVerifyHandoffToken,
+  HANDOFF_TOKEN_TTL_MS,
   verifyScreenshotWithGemini,
   verifyVerifiedIgnToken
 } from "../src/verify.ts";
 import worker from "../src/index.ts";
+import { signVerifyCheckToken, signWebToken, verifyVerifyCheckToken, verifyWebToken } from "../src/web-api.ts";
 import { createRoom } from "../src/state.ts";
 import type { Env, RoomState } from "../src/types.ts";
 
@@ -609,5 +613,43 @@ describe("verified IGN co-ownership across Web and Discord", () => {
     expect(isVerifiedOwner(rec, "discord:2")).toBe(false);
     expect(isVerifiedOwner({ ...rec, ownerIds: undefined as never }, "web:b")).toBe(true);
     expect(isVerifiedOwner(null, "web:b")).toBe(false);
+  });
+});
+
+describe("web handoff token", () => {
+  const secret = "test-token";
+  const now = 1_798_264_000_000;
+  const payload = { d: "123456789012345678", ign: "Alpha", w: "Windia" as const, exp: now + HANDOFF_TOKEN_TTL_MS };
+
+  it("round-trips, expires after 5 minutes and rejects tampering", async () => {
+    const token = await signVerifyHandoffToken(payload, secret);
+    expect(token.startsWith("mlh1.")).toBe(true);
+    expect(await verifyVerifyHandoffToken(token, secret, now)).toEqual(payload);
+    expect(await verifyVerifyHandoffToken(token, secret, payload.exp + 1)).toBeNull();
+    expect(await verifyVerifyHandoffToken(token, "other", now)).toBeNull();
+    const [prefix, body, sig] = token.split(".") as [string, string, string];
+    const forged = btoa(JSON.stringify({ ...payload, ign: "Beta" })).replace(/=+$/, "");
+    expect(await verifyVerifyHandoffToken(`${prefix}.${forged}.${sig}`, secret, now)).toBeNull();
+    expect(await verifyVerifyHandoffToken(`${body}.${sig}`, secret, now)).toBeNull();
+  });
+
+  it("never substitutes for, or accepts, another token type", async () => {
+    const { exp } = payload;
+    const pass = await signVerifiedIgnToken(
+      { ign: "Alpha", world: "Windia", ownerId: "web:abcd", verifiedAt: now, exp },
+      secret
+    );
+    const check = await signVerifyCheckToken({ ref: "r", ownerId: "web:abcd", ign: "Alpha", world: "Windia", exp }, secret);
+    const room = await signWebToken({ code: "c", doName: "d", r: "r", u: "u", name: "n", m: 0, exp }, secret);
+    for (const other of [pass, check, room]) {
+      expect(await verifyVerifyHandoffToken(other, secret, now)).toBeNull();
+      expect(await verifyVerifyHandoffToken(`mlh1.${other}`, secret, now)).toBeNull();
+    }
+    const handoff = await signVerifyHandoffToken(payload, secret);
+    for (const candidate of [handoff, handoff.slice("mlh1.".length)]) {
+      expect(await verifyVerifiedIgnToken(candidate, secret, now)).toBeNull();
+      expect(await verifyVerifyCheckToken(candidate, secret, now)).toBeNull();
+      expect(await verifyWebToken(candidate, secret, now)).toBeNull();
+    }
   });
 });
