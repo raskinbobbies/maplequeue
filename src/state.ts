@@ -667,6 +667,17 @@ export function offerSpot(
   };
 }
 
+/** A claim from a session without a fresh live check keeps the proof already held for that IGN. */
+function keepProof(state: RoomState, offered: UserRef, actor: UserRef): UserRef {
+  const ign = actor.ign?.toLowerCase();
+  const proofs = [offered, ...(state.leader?.id === offered.id ? [state.leader] : [])].filter(
+    (u) => u.verified && u.ign?.toLowerCase() === ign
+  );
+  if (!ign || proofs.length === 0) return actor;
+  const verifiedWorld = actor.verifiedWorld ?? proofs.find((u) => u.verifiedWorld)?.verifiedWorld;
+  return { ...actor, verified: true, ...(verifiedWorld ? { verifiedWorld } : {}) };
+}
+
 export function claimSpot(
   state: RoomState,
   spotIndex: number,
@@ -701,7 +712,7 @@ export function claimSpot(
 
   const next = cloneState(state);
   const nextSpot = next.spots[spotIndex]!;
-  const seatedUser = isOfferedUser ? actor : offer.user;
+  const seatedUser = isOfferedUser ? keepProof(state, offer.user, actor) : offer.user;
   nextSpot.pendingOffer = null;
   nextSpot.occupant = seatedUser;
   nextSpot.seatedAt = now;

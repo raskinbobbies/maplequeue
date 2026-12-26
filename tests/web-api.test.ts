@@ -1075,6 +1075,55 @@ describe("web Leader claims and verification", () => {
   });
 });
 
+describe("late Leader verification on GET", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("activates a second device on GET without clearing the Leader's avatar or portrait", async () => {
+    const env = { DISCORD_BOT_TOKEN: "secret" } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    const avatar = "0123456789abcdef0123456789abcdef";
+    const photo = "https://classicrank.com/photos/1.png";
+    const room = () => env.MAP_ROOMS.get("web:abcd1234" as never);
+    await room().fetch("https://room.internal/command", {
+      method: "POST",
+      body: JSON.stringify({
+        type: "open_web", interactionId: "o", roomId: "w_abcd1234", webCode: "abcd1234", mapSlug: "custom",
+        mapName: "Map", shortName: "Map", ch: 1, world: "Windia", spots: [{ label: "Top", x: 0.2, y: 0.2 }],
+        creator: { id: "42", name: "DiscordName", ign: "Alpha", avatar, maplePhotoUrl: photo }
+      })
+    });
+    const session = await signWebToken(
+      {
+        code: "abcd1234", doName: "web:abcd1234", r: "w_abcd1234", u: "42", name: "Alpha", ign: "Alpha",
+        photo: null, v: 0, m: 0, exp: Date.now() + 60_000
+      },
+      "secret"
+    );
+    for (const owner of ["web:one", "web:two"]) await claimVerifiedIgn(env, "Alpha", "Windia", owner);
+    const get = async (ownerId: string, auth: Record<string, string> = {}) => {
+      const token = await signVerifiedIgnToken(
+        { ign: "Alpha", world: "Windia", ownerId, verifiedAt: Date.now(), exp: Date.now() + 60_000 },
+        "secret"
+      );
+      const res = await worker.fetch(
+        new Request("https://queue.maplelounge.app/api/web/rooms/abcd1234", {
+          headers: { ...auth, "X-Verified-Token": token }
+        }),
+        env
+      );
+      return (await res.json()) as { canManage: boolean };
+    };
+
+    expect((await get("web:two")).canManage).toBe(false);
+    expect((await get("web:one", { Authorization: `Bearer ${session}` })).canManage).toBe(true);
+    expect((await get("web:two")).canManage).toBe(true);
+    const { state } = (await (await room().fetch("https://room.internal/state")).json()) as { state: RoomState };
+    expect(state.leader).toMatchObject({ name: "DiscordName", avatar, maplePhotoUrl: photo, verifiedWorld: "Windia" });
+    expect(state.spots[0]?.occupant).toMatchObject({ avatar, maplePhotoUrl: photo });
+  });
+});
+
 describe("verified-IGN Leadership across Discord and Web", () => {
   afterEach(() => vi.unstubAllGlobals());
 

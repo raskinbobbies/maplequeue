@@ -555,3 +555,17 @@ describe("claimLeader verification", () => {
     expect(canManageRoom(room, { id: "other", ...proven }, false)).toBe(true);
   });
 });
+
+describe("claimSpot verification", () => {
+  it("keeps an offered Leader's proof when they claim from an unverified session", () => {
+    const proven = { ign: "Alpha", verified: true, verifiedWorld: "Windia" as const };
+    let room = makeRoom(1000);
+    room = mustOk(joinQueue(room, { ...u("2", "A"), ...proven }, 1100));
+    room = mustOk(offerSpot(room, 1, "1", false, 1200, "2"));
+    room = mustOk(claimLeader(room, { ...u("2", "A"), ...proven }, true, 1300));
+    room = mustOk(claimSpot(room, 1, { ...u("2", "A"), ign: "Alpha" }, false, 1400));
+    expect(room.spots[1]?.occupant).toMatchObject(proven);
+    expect(room.leader).toMatchObject(proven);
+    expect(canManageRoom(room, { id: "other", ...proven }, false)).toBe(true);
+  });
+});

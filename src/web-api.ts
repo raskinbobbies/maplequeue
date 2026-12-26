@@ -428,6 +428,47 @@ async function resolveLiveVerifiedIgn(
   return rec && isVerifiedOwner(rec, tok.ownerId) && rec.world === world ? rec.ign : null;
 }
 
+/**
+ * A Leader who proves their IGN after creating the room becomes recognisable on other devices.
+ * Returns true when the upgrade was sent to the room.
+ */
+async function persistLateLeaderProof(
+  stub: DurableObjectStub,
+  state: RoomState,
+  actor: UserRef,
+  liveIgn: string | null
+): Promise<boolean> {
+  const leader = state.leader;
+  const ign = liveIgn?.toLowerCase();
+  if (
+    !ign ||
+    actor.id !== state.leaderId ||
+    leader?.verifiedWorld ||
+    actor.ign?.toLowerCase() !== ign ||
+    (leader?.ign ?? actor.ign).toLowerCase() !== ign
+  ) {
+    return false;
+  }
+  const res = await stub.fetch("https://room.internal/command", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      type: "refresh_user",
+      interactionId: `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}:verified`,
+      // A web session carries no Discord avatar or name, so keep the ones already on the board
+      actor: {
+        ...actor,
+        name: leader?.name ?? actor.name,
+        avatar: leader?.avatar ?? actor.avatar ?? null,
+        maplePhotoUrl: actor.maplePhotoUrl ?? leader?.maplePhotoUrl ?? null,
+        verified: true,
+        verifiedWorld: state.world
+      }
+    } satisfies RoomCommand)
+  });
+  return res.ok;
+}
+
 async function resolveWebIgnOwnership(
   env: Env,
   ign: string,
@@ -1272,7 +1313,7 @@ export async function handleWebApiRequest(
     if (!stateRes.ok) {
       return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
     }
-    const { state } = (await stateRes.json()) as { state: RoomState | null };
+    let { state } = (await stateRes.json()) as { state: RoomState | null };
     if (!state) {
       return jsonWithCors(request, { ok: false, error: "Room not found." }, 404);
     }
@@ -1283,6 +1324,19 @@ export async function handleWebApiRequest(
     const callerId = validGetTok ? validGetTok.u : null;
     const isMod = validGetTok ? validGetTok.m === 1 : false;
     const liveIgn = await resolveLiveVerifiedIgn(env, state.world, request.headers.get("X-Verified-Token"));
+    if (validGetTok) {
+      const sessionActor: UserRef = {
+        id: validGetTok.u,
+        name: validGetTok.name,
+        avatar: null,
+        ign: validGetTok.ign ?? validGetTok.name,
+        maplePhotoUrl: validGetTok.photo ?? null
+      };
+      if (await persistLateLeaderProof(stub, state, sessionActor, liveIgn)) {
+        const fresh = await stub.fetch("https://room.internal/state");
+        if (fresh.ok) state = ((await fresh.json()) as { state: RoomState | null }).state ?? state;
+      }
+    }
     const canManage = canManageRoom(
       state,
       {
@@ -1484,25 +1538,7 @@ export async function handleWebApiRequest(
     const interactionId = `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
     let cmd: RoomCommand | null = null;
 
-    // A Leader who proves their IGN after creating the room becomes recognisable on other devices
-    if (
-      validTok &&
-      liveClaim &&
-      actor.id === state.leaderId &&
-      !state.leader?.verifiedWorld &&
-      actor.ign?.toLowerCase() === liveClaim.ign.toLowerCase() &&
-      (state.leader?.ign ?? actor.ign).toLowerCase() === liveClaim.ign.toLowerCase()
-    ) {
-      await stub.fetch("https://room.internal/command", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "refresh_user",
-          interactionId: `${interactionId}:verified`,
-          actor
-        } satisfies RoomCommand)
-      });
-    }
+    if (validTok) await persistLateLeaderProof(stub, state, actor, liveIgn);
 
     switch (body.action) {
       case "adopt_guest":
