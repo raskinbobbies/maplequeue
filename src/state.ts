@@ -1,5 +1,17 @@
 import type { PresetSpot, QueueEntry, RoomState, UserRef, World } from "./types.ts";
-import { MAX_CHANNEL, MAX_ETA_MINUTES, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, MAX_VISUAL_SPOT_WAITERS, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
+import {
+  LEADER_CLAIM_COOLDOWN_MS,
+  LEADER_CLAIM_TTL_MS,
+  MAX_CHANNEL,
+  MAX_ETA_MINUTES,
+  MAX_QUEUE,
+  MAX_RECENT_PLAYERS,
+  MAX_SPOTS,
+  MAX_VISUAL_QUEUE,
+  MAX_VISUAL_SPOT_WAITERS,
+  OFFER_TTL_MS,
+  ROOM_TTL_MS
+} from "./types.ts";
 import { isGuestUserId, sanitizeLabel, sanitizeNote, validateAvatarHash } from "./discord-security.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
@@ -45,7 +57,8 @@ function normalizeUser(user: UserRef): UserRef {
     ...(ign ? { ign } : {}),
     ...(maplePhotoUrl ? { maplePhotoUrl } : {}),
     ...(user.verified ? { verified: true } : {}),
-    ...(user.verified && user.verifiedWorld ? { verifiedWorld: user.verifiedWorld } : {})
+    ...(user.verified && user.verifiedWorld ? { verifiedWorld: user.verifiedWorld } : {}),
+    ...(user.world ? { world: user.world } : {})
   };
 }
 
@@ -53,6 +66,15 @@ function cloneState(state: RoomState): RoomState {
   return {
     ...state,
     ...(state.leader ? { leader: { ...state.leader } } : {}),
+    ...(state.pendingLeaderClaim
+      ? {
+          pendingLeaderClaim: {
+            ...state.pendingLeaderClaim,
+            requester: { ...state.pendingLeaderClaim.requester }
+          }
+        }
+      : {}),
+    ...(state.recentPlayers ? { recentPlayers: state.recentPlayers.map((u) => ({ ...u })) } : {}),
     spots: state.spots.map((s) => ({
       ...s,
       occupant: s.occupant ? { ...s.occupant } : null,
@@ -137,10 +159,61 @@ function visibleQueueSignature(state: RoomState): string {
 }
 
 /** A bare user ID, or a server-resolved actor whose `verified` flag was live-checked. */
-export type LeaderActor = string | Pick<UserRef, "id" | "ign" | "verified" | "verifiedWorld">;
+export type LeaderActor = string | Pick<UserRef, "id" | "ign" | "verified" | "verifiedWorld" | "world">;
 
 export function actorUserId(actor: LeaderActor): string {
   return typeof actor === "string" ? actor : actor.id;
+}
+
+/** Placeholder ID for a Leader known only by IGN (typed, or an in-game guest). */
+export function ignLeaderId(ign: string): string {
+  return `ign_${ign.toLowerCase()}`;
+}
+
+export function isIgnUserId(userId?: string | null): boolean {
+  return typeof userId === "string" && userId.startsWith("ign_");
+}
+
+function playerKey(user: UserRef): string {
+  return (user.ign || user.name).toLowerCase();
+}
+
+/** Whether this listed player is the Leader, including a guest or newcomer matching an `ign_*` Leader. */
+export function isLeaderPlayer(state: RoomState, user: UserRef): boolean {
+  if (!state.leaderId) return false;
+  if (user.id === state.leaderId) return true;
+  return isIgnUserId(state.leaderId) && ignLeaderId(user.ign || user.name) === state.leaderId;
+}
+
+/** Real identities outrank IGN placeholders; verification breaks ties. */
+function identityRank(user: UserRef): number {
+  const real = !isGuestUserId(user.id) && !isIgnUserId(user.id);
+  return (real ? 2 : 0) + (user.verified ? 1 : 0);
+}
+
+/** Moves a player to the front of the map's recent IGNs, never downgrading what is known. */
+function recordRecentPlayer(state: RoomState, user: UserRef): void {
+  const list = state.recentPlayers ?? [];
+  const key = playerKey(user);
+  const matches = (u: UserRef): boolean => u.id === user.id || playerKey(u) === key;
+  let entry: UserRef = { ...user };
+  for (const old of list.filter((u) => playerKey(u) === key)) {
+    const photo = entry.maplePhotoUrl ?? old.maplePhotoUrl ?? null;
+    if (old.id === entry.id) {
+      if (old.verified && !entry.verified) {
+        entry = {
+          ...entry,
+          verified: true,
+          ...(old.verifiedWorld ? { verifiedWorld: old.verifiedWorld } : {})
+        };
+      }
+    } else if (identityRank(old) > identityRank(entry)) {
+      entry = { ...old };
+    }
+    if (photo) entry.maplePhotoUrl = photo;
+  }
+  // Dropping by ID too keeps select values unique after a player changes IGN
+  state.recentPlayers = [entry, ...list.filter((u) => !matches(u))].slice(0, MAX_RECENT_PLAYERS);
 }
 
 /**
@@ -152,6 +225,21 @@ export function isRoomLeader(state: RoomState, actorOrId: LeaderActor): boolean 
   if (state.leaderId === actorUserId(actorOrId)) return true;
   if (typeof actorOrId === "string") return false;
   const leader = state.leader;
+  // An unproven `ign_*` Leader is only recognised for a Discord member's guild-linked IGN
+  // (`world` is never set on Web actors); proven IGNs fall through to the check below
+  if (
+    isIgnUserId(state.leaderId) &&
+    !leader?.verified &&
+    leader?.ign &&
+    actorOrId.ign?.toLowerCase() === leader.ign.toLowerCase()
+  ) {
+    if (actorOrId.verified === true && actorOrId.verifiedWorld === state.world) return true;
+    return (
+      actorOrId.world === state.world &&
+      !actorOrId.id.startsWith("web_") &&
+      !isGuestUserId(actorOrId.id)
+    );
+  }
   return Boolean(
     leader?.verified === true &&
       leader.ign &&
@@ -174,6 +262,17 @@ function findRoomUser(state: RoomState, userId: string): UserRef | null {
     state.queue.find((q) => q.user.id === userId)?.user ??
     null
   );
+}
+
+/** Everyone this map knows about: the room, the Leader and recent IGNs. */
+export function listKnownPlayers(state: RoomState): UserRef[] {
+  return [
+    ...state.spots.flatMap((s) => (s.occupant ? [s.occupant] : [])),
+    ...state.spots.flatMap((s) => (s.pendingOffer ? [s.pendingOffer.user] : [])),
+    ...state.queue.map((q) => q.user),
+    ...(state.leaderId && state.leader ? [state.leader] : []),
+    ...(state.recentPlayers ?? [])
+  ];
 }
 
 /** Refreshes `state.leader` from the Leader's live entry, or keeps the last snapshot. */
@@ -249,6 +348,8 @@ export function ensureRoomAliases(state: RoomState): boolean {
   };
   ensureOne(state.leaderId);
   ensureOne(state.leader?.id);
+  ensureOne(state.pendingLeaderClaim?.requester.id);
+  for (const u of state.recentPlayers ?? []) ensureOne(u.id);
   for (const s of state.spots) {
     ensureOne(s.occupant?.id);
     ensureOne(s.pendingOffer?.user.id);
@@ -314,6 +415,15 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
     leaderId: state.leaderId ? opaqueRoomUserId(state, state.leaderId) : null,
     leaderName: state.leaderName ?? null,
     leader: state.leaderId && state.leader ? sanitizeWebUser(state, state.leader) : null,
+    pendingLeaderClaim: state.pendingLeaderClaim
+      ? {
+          requester: sanitizeWebUser(state, state.pendingLeaderClaim.requester),
+          requestedAt: state.pendingLeaderClaim.requestedAt,
+          expiresAt: state.pendingLeaderClaim.expiresAt
+        }
+      : null,
+    leaderClaimCooldownUntil: state.leaderClaimCooldownUntil ?? null,
+    recentPlayers: (state.recentPlayers ?? []).map((u) => sanitizeWebUser(state, u)),
     spots: state.spots.map((s) => ({
       index: s.index,
       label: s.label,
@@ -370,6 +480,9 @@ export function createRoom(input: CreateRoomInput): RoomState {
     leaderId: creator.id,
     leaderName: creator.ign || creator.name,
     leader: { ...creator },
+    pendingLeaderClaim: null,
+    leaderClaimCooldownUntil: null,
+    recentPlayers: [{ ...creator }],
     spots: spots.map((s, idx) => ({
       index: idx,
       label: sanitizeLabel(s.label, 24) || `Spot ${idx + 1}`,
@@ -464,6 +577,7 @@ export function joinQueue(
   ) {
     setLeader(next, user);
   }
+  recordRecentPlayer(next, user);
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {
@@ -500,6 +614,7 @@ export function adoptGuestSeat(
       maplePhotoUrl: actor.maplePhotoUrl ?? seated.occupant.maplePhotoUrl ?? null
     };
     if (!next.leaderId) setLeader(next, actor);
+    recordRecentPlayer(next, seated.occupant);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -515,6 +630,7 @@ export function adoptGuestSeat(
       ...actor,
       maplePhotoUrl: actor.maplePhotoUrl ?? offered.pendingOffer.user.maplePhotoUrl ?? null
     };
+    recordRecentPlayer(next, offered.pendingOffer.user);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -531,6 +647,7 @@ export function adoptGuestSeat(
       maplePhotoUrl: actor.maplePhotoUrl ?? qEntry.user.maplePhotoUrl ?? null
     };
     if (!next.leaderId && !next.spots.some((s) => s.occupant !== null)) setLeader(next, actor);
+    recordRecentPlayer(next, qEntry.user);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -640,6 +757,7 @@ export function offerSpot(
     nextSpot.occupant = entry.user;
     nextSpot.seatedAt = now;
     nextSpot.leavingAt = null;
+    recordRecentPlayer(next, entry.user);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -721,6 +839,7 @@ export function claimSpot(
   nextSpot.seatedAt = now;
   nextSpot.leavingAt = null;
   ensureLeaderWhenSeated(next, seatedUser);
+  recordRecentPlayer(next, seatedUser);
   bumpRevision(next, now, true);
   return {
     ok: true,
@@ -774,6 +893,8 @@ export function seatOrMoveUser(
     fromSpot.occupant = displaced;
     fromSpot.seatedAt = displacedSeatedAt;
     fromSpot.leavingAt = displacedLeavingAt;
+    if (displaced) recordRecentPlayer(next, displaced);
+    recordRecentPlayer(next, dest.occupant!);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -811,6 +932,8 @@ export function seatOrMoveUser(
   dest.seatedAt = now;
   dest.leavingAt = null;
   ensureLeaderWhenSeated(next, targetUser);
+  if (displaced) recordRecentPlayer(next, displaced);
+  recordRecentPlayer(next, targetUser);
   bumpRevision(next, now, true);
   const isGuest = isGuestUserId(targetUser.id);
   const where = `**${dest.index + 1} · ${dest.label}**`;
@@ -869,6 +992,7 @@ export function moveToQueue(
     }
     if (offered) offered.pendingOffer = null;
     next.queue.push({ user, joinedAt: now, ...(prefs.length > 0 ? { preferredSpots: prefs } : {}) });
+    recordRecentPlayer(next, user);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -883,6 +1007,7 @@ export function moveToQueue(
   if (!entry) return { ok: false, error: "That player is no longer in this room." };
   if (prefs.length > 0) entry.preferredSpots = prefs;
   else delete entry.preferredSpots;
+  recordRecentPlayer(next, entry.user);
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {
@@ -957,6 +1082,7 @@ export function addGuestPlayer(
     dest.occupant = guest;
     dest.seatedAt = now;
     dest.leavingAt = null;
+    recordRecentPlayer(next, guest);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -976,6 +1102,7 @@ export function addGuestPlayer(
     joinedAt: now,
     ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
   });
+  recordRecentPlayer(next, guest);
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {
@@ -997,6 +1124,7 @@ export function leaveRoom(state: RoomState, userId: string, now: number): StateO
     seated.occupant = null;
     seated.seatedAt = null;
     seated.leavingAt = null;
+    dropAbsentClaim(next);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -1009,6 +1137,7 @@ export function leaveRoom(state: RoomState, userId: string, now: number): StateO
   const offered = next.spots.find((s) => s.pendingOffer?.user.id === userId);
   if (offered) {
     offered.pendingOffer = null;
+    dropAbsentClaim(next);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -1022,6 +1151,7 @@ export function leaveRoom(state: RoomState, userId: string, now: number): StateO
   if (qIdx !== -1) {
     const beforeVis = visibleQueueSignature(next);
     next.queue.splice(qIdx, 1);
+    dropAbsentClaim(next);
     const visualChanged = beforeVis !== visibleQueueSignature(next);
     bumpRevision(next, now, visualChanged);
     return {
@@ -1086,14 +1216,34 @@ export function removeUser(
   }
 
   if (done.length === 0) return { ok: false, error: "That player is no longer in this room." };
+  dropAbsentClaim(next);
   const visualChanged = platformChanged || beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return { ok: true, state: next, visualChanged, reply: done.join(" ") };
 }
 
+/** A requester who leaves the room withdraws their Leadership request. */
+function dropAbsentClaim(state: RoomState): void {
+  const claim = state.pendingLeaderClaim;
+  if (claim && !findRoomUser(state, claim.requester.id)) state.pendingLeaderClaim = null;
+}
+
+/** bumpRevision re-reads the Leader from their room entry, so that entry must carry the proof. */
+function carryProof(entry: UserRef, proven: UserRef): void {
+  if (
+    proven.verified &&
+    proven.verifiedWorld &&
+    entry.ign?.toLowerCase() === proven.ign?.toLowerCase()
+  ) {
+    entry.verified = true;
+    entry.verifiedWorld = proven.verifiedWorld;
+  }
+}
+
+/** `target` is a room or recent player's ID, or a user the Worker resolved from a typed IGN. */
 export function passLeader(
   state: RoomState,
-  targetUserId: string,
+  target: string | UserRef,
   actorId: LeaderActor,
   isMod: boolean,
   now: number
@@ -1104,24 +1254,40 @@ export function passLeader(
   if (!canManageRoom(state, actorId, isMod)) {
     return { ok: false, error: "Only the Leader or a Mod can pass leadership." };
   }
-  if (state.leaderId === targetUserId) {
+  const next = cloneState(state);
+  let user: UserRef;
+  if (typeof target === "string") {
+    const known = findRoomUser(next, target) ?? next.recentPlayers?.find((u) => u.id === target);
+    if (!known) {
+      return { ok: false, error: "That player is no longer on this map — type their IGN instead." };
+    }
+    user = { ...known };
+  } else {
+    user = normalizeUser(target);
+    const entry = findRoomUser(next, user.id);
+    if (entry) {
+      carryProof(entry, user);
+      user = { ...entry };
+    }
+  }
+  // A guest ID can never act, so hold the role under the IGN instead
+  if (isGuestUserId(user.id)) {
+    const ign = user.ign || user.name;
+    user = { ...user, id: ignLeaderId(ign), ign };
+  }
+  const gainsProof = isIgnUserId(user.id) && user.verified && !state.leader?.verified;
+  if (state.leaderId === user.id && !gainsProof) {
     return { ok: false, error: "That player is already the Leader." };
   }
-  if (isGuestUserId(targetUserId)) {
-    return { ok: false, error: "Leadership can only be passed to a Discord server member." };
-  }
-  const next = cloneState(state);
-  const target = findRoomUser(next, targetUserId);
-  if (!target) {
-    return { ok: false, error: "Leadership can only be passed to a player in this room." };
-  }
-  setLeader(next, target);
+  setLeader(next, user);
+  next.pendingLeaderClaim = null;
   bumpRevision(next, now, true);
+  recordRecentPlayer(next, next.leader ?? user);
   return {
     ok: true,
     state: next,
     visualChanged: true,
-    reply: `Leadership passed to **${next.leaderName ?? targetUserId}**.`
+    reply: `Leadership passed to **${next.leaderName ?? user.id}**.`
   };
 }
 
@@ -1141,6 +1307,7 @@ export function stepDownLeader(
   const next = cloneState(state);
   next.leaderId = null;
   next.leaderName = null;
+  next.pendingLeaderClaim = null;
   bumpRevision(next, now, true);
   return {
     ok: true,
@@ -1160,37 +1327,130 @@ export function claimLeader(
     return { ok: false, error: "This map queue is already closed." };
   }
   const actor = normalizeUser(rawActor);
-  // A vacant Leader role is open to players in the room; taking it over needs a Mod
-  if (!isMod && state.leaderId) {
-    return { ok: false, error: "Only Discord Admins / Mods can claim Party Leader." };
-  }
+  // Taking over from an active Leader is a timed request they can decline
+  if (!isMod && state.leaderId) return requestLeader(state, actor, now);
   if (!isMod && !findRoomUser(state, actor.id)) {
-    return { ok: false, error: "Join this map queue first, then claim Party Leader." };
+    return { ok: false, error: LEADER_CLAIM_JOIN_ERROR };
   }
   const displayName = actor.ign || actor.name;
   if (state.leaderId === actor.id && state.leaderName === displayName) {
     return { ok: false, error: "You are already the Party Leader." };
   }
   const next = cloneState(state);
-  // bumpRevision re-reads the Leader from their room entry, so that entry must carry the proof
   const entry = findRoomUser(next, actor.id);
-  if (
-    entry &&
-    actor.verified &&
-    actor.verifiedWorld &&
-    entry.ign?.toLowerCase() === actor.ign?.toLowerCase()
-  ) {
-    entry.verified = true;
-    entry.verifiedWorld = actor.verifiedWorld;
-  }
+  if (entry) carryProof(entry, actor);
   setLeader(next, actor);
+  next.pendingLeaderClaim = null;
+  next.leaderClaimCooldownUntil = null;
   bumpRevision(next, now, true);
+  recordRecentPlayer(next, next.leader ?? actor);
   return {
     ok: true,
     state: next,
     visualChanged: true,
     reply: `You are now Party Leader (**${displayName}**).`
   };
+}
+
+export const LEADER_CLAIM_ALREADY_LEADER_ERROR = "You are already the Party Leader.";
+export const LEADER_CLAIM_SEATED_ERROR =
+  "Only a seated player can request Leadership from an active Leader.";
+export const LEADER_CLAIM_JOIN_ERROR = "Join this map queue first, then claim Party Leader.";
+export const LEADER_CLAIM_COOLDOWN_ERROR =
+  "Leader recently confirmed active — try again in a moment.";
+export const LEADER_CLAIM_OWN_PENDING_ERROR = "Your Leadership request is already active.";
+export const LEADER_CLAIM_PENDING_ERROR = "A Leadership request is already in progress.";
+export const LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR =
+  "Only the current Leader, Mod, or requester can cancel this request.";
+
+/** Why this player cannot request Leadership from the active Leader right now; null if they can. */
+export function leaderClaimBlocker(state: RoomState, actor: LeaderActor, now: number): string | null {
+  const id = actorUserId(actor);
+  if (isRoomLeader(state, actor)) return LEADER_CLAIM_ALREADY_LEADER_ERROR;
+  // Seated players decide while anyone is on a platform
+  if (state.spots.some((s) => s.occupant)) {
+    if (!state.spots.some((s) => s.occupant?.id === id)) return LEADER_CLAIM_SEATED_ERROR;
+  } else if (!findRoomUser(state, id)) {
+    return LEADER_CLAIM_JOIN_ERROR;
+  }
+  if (state.leaderClaimCooldownUntil && now < state.leaderClaimCooldownUntil) {
+    return LEADER_CLAIM_COOLDOWN_ERROR;
+  }
+  const claim = state.pendingLeaderClaim;
+  if (claim && claim.expiresAt > now) {
+    return claim.requester.id === id ? LEADER_CLAIM_OWN_PENDING_ERROR : LEADER_CLAIM_PENDING_ERROR;
+  }
+  return null;
+}
+
+function requestLeader(state: RoomState, actor: UserRef, now: number): StateOutcome {
+  const blocker = leaderClaimBlocker(state, actor, now);
+  if (blocker) return { ok: false, error: blocker };
+  const next = cloneState(state);
+  const entry = findRoomUser(next, actor.id);
+  if (entry) carryProof(entry, actor);
+  const expiresAt = now + LEADER_CLAIM_TTL_MS;
+  next.pendingLeaderClaim = { requester: { ...(entry ?? actor) }, requestedAt: now, expiresAt };
+  bumpRevision(next, now, false);
+  return {
+    ok: true,
+    state: next,
+    visualChanged: false,
+    reply: `Requested Party Leader — transfers <t:${Math.floor(expiresAt / 1000)}:R> unless the current Leader clicks Keep Leader.`
+  };
+}
+
+export function cancelLeaderClaim(
+  state: RoomState,
+  actor: LeaderActor,
+  isMod: boolean,
+  now: number
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue is already closed." };
+  }
+  const claim = state.pendingLeaderClaim;
+  if (!claim) return { ok: false, error: "There is no pending Leadership request." };
+  const keeps = canManageRoom(state, actor, isMod);
+  if (!keeps && claim.requester.id !== actorUserId(actor)) {
+    return { ok: false, error: LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR };
+  }
+  const next = cloneState(state);
+  next.pendingLeaderClaim = null;
+  // Only a refusal starts the cooldown; withdrawing does not
+  if (keeps) next.leaderClaimCooldownUntil = now + LEADER_CLAIM_COOLDOWN_MS;
+  bumpRevision(next, now, false);
+  return {
+    ok: true,
+    state: next,
+    visualChanged: false,
+    reply: keeps
+      ? "Leadership confirmed — takeover request cancelled."
+      : "Cancelled your Leadership request."
+  };
+}
+
+export function expirePendingLeaderClaim(
+  state: RoomState,
+  now: number
+): { state: RoomState; changed: boolean; visualChanged: boolean } {
+  const claim = state.pendingLeaderClaim;
+  if (state.status !== "active" || !claim || claim.expiresAt > now) {
+    return { state, changed: false, visualChanged: false };
+  }
+  const next = cloneState(state);
+  next.pendingLeaderClaim = null;
+  const entry = findRoomUser(next, claim.requester.id);
+  if (!entry) {
+    bumpRevision(next, now, false);
+    return { state: next, changed: true, visualChanged: false };
+  }
+  carryProof(entry, claim.requester);
+  setLeader(next, entry);
+  next.leaderClaimCooldownUntil = null;
+  bumpRevision(next, now, true);
+  recordRecentPlayer(next, next.leader ?? entry);
+  return { state: next, changed: true, visualChanged: true };
 }
 
 export function editChannel(
@@ -1313,6 +1573,7 @@ export function closeRoom(
   }
   const next = cloneState(state);
   next.status = "closed";
+  next.pendingLeaderClaim = null;
   for (const spot of next.spots) spot.leavingAt = null;
   bumpRevision(next, now, false);
   return { ok: true, state: next, visualChanged: false, reply: "Ended the map queue." };
@@ -1379,6 +1640,7 @@ export function setSpotEta(
 export function expireRoom(state: RoomState, now: number): RoomState {
   const next = cloneState(state);
   next.status = "closed";
+  next.pendingLeaderClaim = null;
   for (const spot of next.spots) spot.leavingAt = null;
   next.revision += 1;
   next.updatedAt = now;
@@ -1429,7 +1691,12 @@ export function refreshUserInRoom(
     changed = true;
   }
 
+  const recent = next.recentPlayers?.find((u) => u.id === actor.id);
+  if (recent && differs(recent)) changed = true;
+
   if (!changed) return null;
+  // An unlinked player has no IGN to remember
+  if (actor.ign) recordRecentPlayer(next, actor);
   visualChanged ||= visibleQueueSignature(state) !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {

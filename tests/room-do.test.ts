@@ -1,5 +1,5 @@
 import { createSqliteState } from "./shims/sqlite-state.ts";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MapRoomDO } from "../src/room-do.ts";
 import { resolvePreset } from "../src/presets.ts";
 import { createRoom, joinQueue } from "../src/state.ts";
@@ -1336,5 +1336,44 @@ describe("MapRoomDO verified IGN co-ownership", () => {
     expect(await owners(roomDo)).toEqual(["discord:1"]);
     await claim(roomDo, "web:forced", Date.now(), true);
     expect(await owners(roomDo)).toEqual(["web:forced"]);
+  });
+});
+
+describe("MapRoomDO Leader takeover alarm", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("transfers on the alarm after 60s and schedules it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1_000_000);
+    const { state } = createSqliteState();
+    const alarms: number[] = [];
+    state.storage.setAlarm = async (t: number | Date) => {
+      alarms.push(Number(t));
+    };
+    const room = new MapRoomDO(state, { DISCORD_BOT_TOKEN: "t" } as unknown as Env);
+    const command = async (body: unknown) =>
+      (await (await room.fetch(new Request("https://room.internal/command", { method: "POST", body: JSON.stringify(body) }))).json()) as {
+        ok: boolean;
+        state: RoomState;
+      };
+    await command({
+      type: "open_web", interactionId: "o", roomId: "w_abcd1234", webCode: "abcd1234", mapSlug: "custom",
+      mapName: "Map", shortName: "Map", ch: 1, world: "Windia", spots: [{ label: "Top", x: 0.2, y: 0.2 }],
+      creator: { id: "web_lead", name: "Lead", ign: "Lead", avatar: null }
+    });
+    await command({ type: "leave", interactionId: "l", roomId: "w_abcd1234", actorId: "web_lead" });
+    await command({ type: "join", interactionId: "j", roomId: "w_abcd1234", actor: { id: "web_two", name: "Two", ign: "Two", avatar: null } });
+    const asked = await command({
+      type: "claim_leader", interactionId: "c", roomId: "w_abcd1234", isMod: false,
+      actor: { id: "web_two", name: "Two", ign: "Two", avatar: null }
+    });
+    expect(asked.ok).toBe(true);
+    expect(alarms.at(-1)).toBe(1_060_000);
+
+    vi.setSystemTime(1_060_000);
+    await room.alarm();
+    const after = (await (await room.fetch(new Request("https://room.internal/state"))).json()) as { state: RoomState };
+    expect(after.state.leaderId).toBe("web_two");
+    expect(after.state.pendingLeaderClaim).toBeNull();
   });
 });

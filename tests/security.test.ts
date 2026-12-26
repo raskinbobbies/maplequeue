@@ -114,6 +114,11 @@ describe("discord-security", () => {
     expect(parseCustomId("mq:1234567890:join:extra")).toBeNull();
     expect(parseCustomId("mq:1234567890:unknown")).toBeNull();
 
+    for (const action of ["cancel_leader_claim", "pass_ign_modal"]) {
+      expect(parseCustomId(`mq:r1:${action}`)).toEqual({ roomId: "r1", action });
+      expect(parseCustomId(`mq:r1:${action}:x`)).toBeNull();
+    }
+
     const alias = "p_0123456789abcdef";
     for (const action of ["mp_seat", "mp_queue", "mp_off", "mp_lead", "mp_remove"]) {
       const id = buildCustomId("1".repeat(20), action, alias);

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   addGuestPlayer,
   adoptGuestSeat,
+  cancelLeaderClaim,
   canManageRoom,
   claimLeader,
   claimSpot,
@@ -9,6 +10,7 @@ import {
   createRoom,
   editChannel,
   editSpots,
+  expirePendingLeaderClaim,
   expirePendingOffers,
   expireRoom,
   isRoomLeader,
@@ -25,7 +27,15 @@ import {
   updateQueuePreference
 } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
-import { MAX_QUEUE, OFFER_TTL_MS, type PresetSpot, type RoomState, type UserRef } from "../src/types.ts";
+import {
+  LEADER_CLAIM_COOLDOWN_MS,
+  LEADER_CLAIM_TTL_MS,
+  MAX_QUEUE,
+  MAX_RECENT_PLAYERS,
+  OFFER_TTL_MS,
+  type PresetSpot,   type RoomState,
+  type UserRef
+} from "../src/types.ts";
 
 const u = (id: string, name: string): UserRef => ({ id, name, avatar: null });
 
@@ -291,8 +301,8 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
       room = offeredGuest.state;
     }
 
-    // Leadership can NEVER be passed to a non-Discord guest, nor auto-passed on Leader leave
-    expect(passLeader(room, "guest_asianeu", "1", false, 1500).ok).toBe(false);
+    // A guest's Leadership is held under their IGN, never the guest ID
+    expect(mustOk(passLeader(room, "guest_asianeu", "1", false, 1500)).leaderId).toBe("ign_asianeu");
     // Also add a guest to the front of the waitlist before Leader leaves
     room = mustOk(
       addGuestPlayer(
@@ -405,7 +415,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
       )
     );
     expect(room.spots[1]?.occupant?.id).toBe("guest_bobopotato");
-    expect(passLeader(room, "guest_bobopotato", "web_lead", false, 1150).ok).toBe(false);
+    expect(mustOk(passLeader(room, "guest_bobopotato", "web_lead", false, 1150)).leaderId).toBe("ign_bobopotato");
 
     // Unverified user CANNOT adopt the guest seat
     const unverifiedTry = adoptGuestSeat(
@@ -427,7 +437,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     expect(room.spots[1]?.occupant?.verified).toBe(true);
     expect(room.spots[1]?.seatedAt).toBe(1100);
 
-    // Now the leader CAN pass leadership to BoboPotato!
+    // Passing now targets BoboPotato's real ID
     const passed = passLeader(room, "web_bobo", "web_lead", false, 1400);
     expect(passed.ok).toBe(true);
     if (passed.ok) {
@@ -503,7 +513,8 @@ describe("independent Leader role", () => {
     expect(mustOk(joinQueue(room, u("1", "BabyMilo"), 1360)).leaderId).toBe("1");
 
     expect(stepDownLeader(room, "2", false, 1400).ok).toBe(false);
-    expect(claimLeader(room, u("2", "Aimie"), false, 1400).ok).toBe(false);
+    // No one is seated, so a queued player may only request it
+    expect(mustOk(claimLeader(room, u("2", "Aimie"), false, 1400)).leaderId).toBe("1");
     room = mustOk(stepDownLeader(room, "1", false, 1500));
     expect(room.leaderId).toBeNull();
     expect(room.leader).toBeNull();
@@ -636,5 +647,163 @@ describe("leaving ETA", () => {
     room.spots[2]!.leavingAt = T; // stale value on an empty spot
     const spots = room.spots.map((s) => ({ label: s.label, x: s.x, y: s.y }));
     expect(etas(mustOk(editSpots(room, spots, "1", false, T)))).toEqual([T + 900_000, T + 3_600_000, null]);
+  });
+});
+
+describe("AFK Leader takeover", () => {
+  const T = 1_000_000;
+  const player = (id: string, ign: string): UserRef => ({ id, name: ign, ign, avatar: null });
+  /** Leader "1" on spot 0, "2" on spot 1, "3" waitlisted. */
+  const trio = () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    room = mustOk(seatOrMoveUser(room, "2", 1, "1", false, T));
+    return mustOk(joinQueue(room, player("3", "Three"), T));
+  };
+  const requested = () => mustOk(claimLeader(trio(), player("2", "Two"), false, T));
+
+  it("lets a seated player request, and transfers after 60s", () => {
+    const start = claimLeader(trio(), player("2", "Two"), false, T);
+    expect(start.ok && start.visualChanged).toBe(false);
+    if (start.ok) expect(start.reply).toContain(`<t:${(T + LEADER_CLAIM_TTL_MS) / 1000}:R>`);
+    const room = mustOk(start);
+    expect(room.leaderId).toBe("1");
+    expect(room.pendingLeaderClaim).toMatchObject({ requester: { id: "2" }, expiresAt: T + LEADER_CLAIM_TTL_MS });
+
+    expect(expirePendingLeaderClaim(room, T + LEADER_CLAIM_TTL_MS - 1).changed).toBe(false);
+    const done = expirePendingLeaderClaim(room, T + LEADER_CLAIM_TTL_MS);
+    expect(done).toMatchObject({ changed: true, visualChanged: true });
+    expect(done.state.leaderId).toBe("2");
+    expect(done.state.pendingLeaderClaim).toBeNull();
+    expect(done.state.recentPlayers?.[0]?.id).toBe("2");
+  });
+
+  it("blocks waitlisters while platforms are occupied, but not on an empty map", () => {
+    expect(claimLeader(trio(), player("3", "Three"), false, T)).toEqual({
+      ok: false,
+      error: "Only a seated player can request Leadership from an active Leader."
+    });
+    let empty = mustOk(leaveRoom(mustOk(leaveRoom(trio(), "1", T)), "2", T));
+    expect(claimLeader(empty, player("9", "Outsider"), false, T).ok).toBe(false);
+    empty = mustOk(claimLeader(empty, player("3", "Three"), false, T));
+    expect(empty.pendingLeaderClaim?.requester.id).toBe("3");
+    expect(claimLeader(trio(), player("1", "BabyMilo"), false, T)).toEqual({
+      ok: false,
+      error: "You are already the Party Leader."
+    });
+  });
+
+  it("starts a 3 minute cooldown when the Leader keeps the role, not when the requester withdraws", () => {
+    let room = requested();
+    expect(claimLeader(room, player("2", "Two"), false, T)).toMatchObject({ error: "Your Leadership request is already active." });
+    room = mustOk(seatOrMoveUser(room, "3", 2, "1", false, T));
+    expect(claimLeader(room, player("3", "Three"), false, T)).toMatchObject({ error: "A Leadership request is already in progress." });
+    expect(cancelLeaderClaim(room, "3", false, T).ok).toBe(false);
+
+    const withdrawn = mustOk(cancelLeaderClaim(room, "2", false, T));
+    expect(withdrawn.leaderClaimCooldownUntil).toBeNull();
+    expect(claimLeader(withdrawn, player("2", "Two"), false, T).ok).toBe(true);
+
+    const kept = mustOk(cancelLeaderClaim(room, "1", false, T));
+    expect(kept.pendingLeaderClaim).toBeNull();
+    expect(kept.leaderClaimCooldownUntil).toBe(T + LEADER_CLAIM_COOLDOWN_MS);
+    expect(claimLeader(kept, player("2", "Two"), false, T + LEADER_CLAIM_COOLDOWN_MS - 1)).toMatchObject({
+      error: "Leader recently confirmed active — try again in a moment."
+    });
+    expect(claimLeader(kept, player("2", "Two"), false, T + LEADER_CLAIM_COOLDOWN_MS).ok).toBe(true);
+  });
+
+  it("clears the request when it no longer applies", () => {
+    const later = T + LEADER_CLAIM_TTL_MS;
+    for (const room of [
+      mustOk(passLeader(requested(), "3", "1", false, T)),
+      mustOk(stepDownLeader(requested(), "1", false, T)),
+      mustOk(closeRoom(requested(), "1", false, T)),
+      expireRoom(requested(), T),
+      mustOk(leaveRoom(requested(), "2", T)),
+      mustOk(removeUser(requested(), "2", "1", false, T)),
+      mustOk(claimLeader(requested(), player("9", "Admin"), true, T))
+    ]) {
+      expect(room.pendingLeaderClaim).toBeNull();
+    }
+    // Still in the room after moving to the waitlist
+    expect(mustOk(removeUser(mustOk(moveToQueue(requested(), "2", [], "1", false, T)), "3", "1", false, T)).pendingLeaderClaim).toBeTruthy();
+
+    const gone = requested();
+    gone.spots[1]!.occupant = null;
+    const done = expirePendingLeaderClaim(gone, later);
+    expect(done).toMatchObject({ changed: true, visualChanged: false });
+    expect(done.state.leaderId).toBe("1");
+    expect(done.state.pendingLeaderClaim).toBeNull();
+  });
+});
+
+describe("passing Leader by IGN", () => {
+  const typed = (ign: string, extra: Partial<UserRef> = {}): UserRef => ({
+    id: `ign_${ign.toLowerCase()}`,
+    name: ign,
+    ign,
+    avatar: null,
+    ...extra
+  });
+
+  it("never gives an unverified Web visitor control of an ign_* Leader", () => {
+    const room = mustOk(passLeader(makeRoom(), typed("Stranger"), "1", false, 2000));
+    expect(room.leaderId).toBe("ign_stranger");
+    expect(isRoomLeader(room, { id: "web_x", ign: "Stranger" })).toBe(false);
+    // A web session holding a Discord ID carries no guild-linked world
+    expect(isRoomLeader(room, { id: "42", ign: "Stranger" })).toBe(false);
+    expect(isRoomLeader(room, { id: "web_x", ign: "Stranger", world: "Windia" })).toBe(false);
+    expect(isRoomLeader(room, { id: "42", ign: "stranger", world: "Windia" })).toBe(true);
+    expect(isRoomLeader(room, { id: "42", ign: "Stranger", world: "Zenith" })).toBe(false);
+    expect(isRoomLeader(room, { id: "web_x", ign: "Stranger", verified: true, verifiedWorld: "Windia" })).toBe(true);
+    expect(isRoomLeader(room, { id: "web_x", ign: "Stranger", verified: true, verifiedWorld: "Zenith" })).toBe(false);
+  });
+
+  it("requires proof on Discord too once the ign_* Leader is verified", () => {
+    const proven = { verified: true, verifiedWorld: "Windia" as const };
+    const room = mustOk(passLeader(makeRoom(), typed("Proven", proven), "1", false, 2000));
+    expect(isRoomLeader(room, { id: "42", ign: "Proven", world: "Windia" })).toBe(false);
+    expect(isRoomLeader(room, { id: "web_x", ign: "proven", ...proven })).toBe(true);
+  });
+});
+
+describe("recent players of the map", () => {
+  const guest = (ign: string): UserRef => ({ id: `guest_${ign.toLowerCase()}`, name: ign, ign, avatar: null });
+
+  it("keeps the last 8 distinct IGNs, most recent first, after they leave", () => {
+    let room = makeRoom();
+    for (let i = 0; i < 10; i++) {
+      room = mustOk(addGuestPlayer(room, guest(`Guest${i}`), null, "1", false, 2000 + i));
+    }
+    room = mustOk(removeUser(room, "guest_guest9", "1", false, 3000));
+    expect(room.recentPlayers).toHaveLength(MAX_RECENT_PLAYERS);
+    expect(room.recentPlayers?.map((p) => p.ign)).toEqual(
+      ["Guest9", "Guest8", "Guest7", "Guest6", "Guest5", "Guest4", "Guest3", "Guest2"]
+    );
+    const web = serializeRoomForWeb(mustOk(joinQueue(room, { id: "555", name: "Raw", ign: "Raw", avatar: null }, 3100)));
+    expect(web.recentPlayers?.[0]?.id).toMatch(/^p_[0-9a-f]{16}$/);
+    expect(JSON.stringify(web)).not.toContain('"555"');
+  });
+
+  it("dedupes by IGN case-insensitively without downgrading a real identity", () => {
+    const real: UserRef = {
+      id: "555",
+      name: "Disc",
+      ign: "Alpha",
+      avatar: null,
+      verified: true,
+      verifiedWorld: "Windia",
+      maplePhotoUrl: "https://classicrank.com/photos/1.png"
+    };
+    let room = mustOk(joinQueue(makeRoom(), real, 2000));
+    room = mustOk(leaveRoom(room, "555", 2100));
+    room = mustOk(addGuestPlayer(room, guest("ALPHA"), null, "1", false, 2200));
+    const entries = room.recentPlayers!.filter((p) => p.ign?.toLowerCase() === "alpha");
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ id: "555", verified: true, maplePhotoUrl: real.maplePhotoUrl });
+    expect(room.recentPlayers?.[0]?.id).toBe("555");
+
+    // A recent player who left can still be handed the role
+    expect(mustOk(passLeader(room, "555", "1", false, 2300)).leader).toMatchObject({ id: "555", verified: true });
   });
 });

@@ -1302,3 +1302,131 @@ describe("web leaving ETA", () => {
     expect((await act({ spotIndex: 1, minutes: 0 }, leader)).body.state.spots[1].leavingAt).toBeNull();
   });
 });
+
+describe("web AFK Leader takeover and pass by IGN", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function setup() {
+    clearClassicRankCache();
+    const env = { DISCORD_BOT_TOKEN: "secret" } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/v1/characters/offplatform")) {
+          return Response.json({
+            data: { world: "windia", name: "OffPlatform", level: 10, job: "Magician", photo: "https://classicrank.com/api/avatar/windia/OffPlatform" }
+          });
+        }
+        if (url.includes("/api/avatar/windia/OffPlatform")) {
+          return new Response(null, { status: 302, headers: { Location: "https://classicrank.com/photos/77.png" } });
+        }
+        return Response.json({}, { status: 404 });
+      })
+    );
+    const pass = (ign: string, ownerId: string) =>
+      signVerifiedIgnToken({ ign, world: "Windia", ownerId, verifiedAt: Date.now(), exp: Date.now() + 60_000 }, "secret");
+    const api = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms${path}`, {
+          method: body ? "POST" : "GET",
+          headers,
+          ...(body ? { body: JSON.stringify(body) } : {})
+        }),
+        env
+      );
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const open = async (verifiedToken?: string) => {
+      const res = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha", verifiedToken } });
+      const code = res.body.code as string;
+      const session = { Authorization: `Bearer ${res.body.sessionToken}` };
+      const act = (body: unknown, headers: Record<string, string> = session) => api(`/${code}/action`, body, headers);
+      const join = async (ign: string) => {
+        const joined = await act({ action: "join", actor: { id: `web_${ign.toLowerCase()}`, ign } }, {});
+        return { id: joined.body.userId as string, headers: { Authorization: `Bearer ${joined.body.sessionToken}` } };
+      };
+      return { code, session, act, join };
+    };
+    return { env, pass, api, open };
+  }
+
+  it("runs the request, withdraw and Keep Leader flow with mapped statuses", async () => {
+    const { env, pass, open } = await setup();
+    await claimVerifiedIgn(env, "Alpha", "Windia", "web:one");
+    await claimVerifiedIgn(env, "Alpha", "Windia", "web:two");
+    const room = await open(await pass("Alpha", "web:one"));
+    const bravo = await room.join("Bravo");
+    const charlie = await room.join("Charlie");
+    expect((await room.act({ action: "claim_leader" }, bravo.headers)).status).toBe(403);
+    await room.act({ action: "seat_move", spotIndex: 1, targetUserId: bravo.id });
+
+    const asked = await room.act({ action: "claim_leader" }, bravo.headers);
+    expect(asked.status).toBe(200);
+    expect(asked.body.reply).toMatch(/transfers in ~(59|60)s unless/);
+    expect(asked.body.state.pendingLeaderClaim.requester.id).toBe(bravo.id);
+    expect((await room.act({ action: "claim_leader" }, bravo.headers)).status).toBe(409);
+    expect((await room.act({ action: "cancel_leader_claim" }, charlie.headers)).status).toBe(403);
+    expect((await room.act({ action: "cancel_leader_claim" }, bravo.headers)).body.ok).toBe(true);
+
+    await room.act({ action: "claim_leader" }, bravo.headers);
+    // A second verified device keeps the role without any room session
+    const kept = await room.act({ action: "cancel_leader_claim" }, { "X-Verified-Token": await pass("Alpha", "web:two") });
+    expect(kept.status).toBe(200);
+    expect(kept.body.state.pendingLeaderClaim).toBeNull();
+    expect(kept.body.state.leaderClaimCooldownUntil).toBeGreaterThan(Date.now());
+    expect((await room.act({ action: "claim_leader" }, bravo.headers)).status).toBe(409);
+  });
+
+  it("passes to typed IGNs: room player, off-platform, unverified and verified owners", async () => {
+    const { env, pass, api, open } = await setup();
+    await claimVerifiedIgn(env, "DiscordGuy", "Windia", "discord:555");
+    await claimVerifiedIgn(env, "WebGuy", "Windia", "web:guy");
+    const passTo = async (targetIgn: string) => {
+      const room = await open();
+      const res = await room.act({ action: "pass_leader", targetIgn });
+      expect(res.status).toBe(200);
+      return { room, res, raw: await (await env.MAP_ROOMS.get(`web:${room.code}` as never).fetch("https://room.internal/state")).json() as { state: RoomState } };
+    };
+
+    const player = await open();
+    const bravo = await player.join("Bravo");
+    expect((await player.act({ action: "pass_leader", targetIgn: "Zed" }, bravo.headers)).status).toBe(403);
+    expect((await player.act({ action: "pass_leader", targetIgn: "no spaces!" })).status).toBe(400);
+    expect((await player.act({ action: "pass_leader", targetIgn: "BRAVO" })).body.state.leaderId).toBe(bravo.id);
+
+    const off = await passTo("offplatform");
+    expect(off.raw.state.leader).toMatchObject({ id: "ign_offplatform", ign: "OffPlatform", maplePhotoUrl: "https://classicrank.com/photos/77.png" });
+    expect(off.raw.state.leader?.verified).toBeUndefined();
+
+    const stranger = await passTo("Stranger");
+    expect(stranger.raw.state.leaderId).toBe("ign_stranger");
+    // Anyone may type that IGN into a web session; it must not hand them the room
+    const impostor = await stranger.room.join("Stranger");
+    expect((await api(`/${stranger.room.code}`, undefined, impostor.headers)).body.canManage).toBe(false);
+    expect((await stranger.room.act({ action: "edit_ch", newCh: 3 }, impostor.headers)).body.ok).toBe(false);
+
+    const discord = await passTo("discordguy");
+    expect(discord.raw.state.leader).toMatchObject({ id: "555", verified: true, verifiedWorld: "Windia" });
+
+    const web = await passTo("WebGuy");
+    expect(web.raw.state.leader).toMatchObject({ id: "ign_webguy", verified: true, verifiedWorld: "Windia" });
+    const proof = { "X-Verified-Token": await pass("WebGuy", "web:guy") };
+    expect((await api(`/${web.room.code}`, undefined, proof)).body.canManage).toBe(true);
+    expect((await web.room.act({ action: "edit_ch", newCh: 3 }, proof)).body.ok).toBe(true);
+  });
+
+  it("resolves a picked guest, including one who has since left", async () => {
+    const { env, open } = await setup();
+    await claimVerifiedIgn(env, "Buddy", "Windia", "discord:777");
+    const room = await open();
+    await room.act({ action: "add_guest", guest: { ign: "Buddy" } });
+    await room.act({ action: "remove", targetUserId: "guest_buddy" });
+    const res = await room.act({ action: "pass_leader", targetUserId: "guest_buddy" });
+    expect(res.status).toBe(200);
+    expect(res.body.state.leader).toMatchObject({ ign: "Buddy", verified: true });
+    expect(res.body.state.leaderId).toMatch(/^p_/);
+    expect(res.body.state.recentPlayers[0].ign).toBe("Buddy");
+  });
+});

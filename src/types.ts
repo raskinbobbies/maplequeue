@@ -9,6 +9,14 @@ export interface UserRef {
   verified?: boolean;
   /** World the verification was proven in; cross-device Leader matching requires it. */
   verifiedWorld?: World;
+  /** World of a guild-linked IGN; only set on live Discord actors, for `ign_*` Leader matching. */
+  world?: World;
+}
+
+export interface LeaderClaim {
+  requester: UserRef;
+  requestedAt: number;
+  expiresAt: number;
 }
 
 export interface UserProfile {
@@ -67,6 +75,10 @@ export interface RoomState {
   leaderName?: string | null;
   /** Snapshot of the Leader, kept even while they hold no platform or queue entry. */
   leader?: UserRef | null;
+  pendingLeaderClaim?: LeaderClaim | null;
+  leaderClaimCooldownUntil?: number | null;
+  /** Last distinct IGNs seen in this map room, most recent first. */
+  recentPlayers?: UserRef[];
   spots: Spot[];
   queue: QueueEntry[];
   status: "opening" | "active" | "closed";
@@ -116,6 +128,9 @@ export const MAX_VISUAL_SPOT_WAITERS = 2;
 export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 export const CLOSED_ROOM_PURGE_MS = 24 * 60 * 60 * 1000;
 export const OFFER_TTL_MS = 3 * 60 * 1000;
+export const LEADER_CLAIM_TTL_MS = 60 * 1000;
+export const LEADER_CLAIM_COOLDOWN_MS = 3 * 60 * 1000;
+export const MAX_RECENT_PLAYERS = 8;
 export const OPENING_TIMEOUT_MS = 45 * 1000;
 export const MAX_ETA_MINUTES = 720;
 export const ETA_PRESET_MINUTES = [15, 30, 60, 120] as const;

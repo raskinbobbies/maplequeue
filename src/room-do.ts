@@ -10,6 +10,7 @@ import {
 import {
   addGuestPlayer,
   adoptGuestSeat,
+  cancelLeaderClaim,
   claimLeader,
   claimSpot,
   closeRoom,
@@ -17,6 +18,7 @@ import {
   editChannel,
   editSpots,
   ensureRoomAliases,
+  expirePendingLeaderClaim,
   expirePendingOffers,
   expireRoom,
   generatePublicSalt,
@@ -199,6 +201,15 @@ export type RoomCommand =
       isMod: boolean;
     }
   | {
+      type: "cancel_leader_claim";
+      interactionId: string;
+      roomId: string;
+      actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: LeaderActor;
+      isMod?: boolean;
+    }
+  | {
       type: "remove";
       interactionId: string;
       roomId: string;
@@ -213,7 +224,10 @@ export type RoomCommand =
       type: "pass_leader";
       interactionId: string;
       roomId: string;
-      targetUserId: string;
+      /** A room or recent player; omit when `targetUser` is given. */
+      targetUserId?: string;
+      /** Pre-resolved by the Worker for typed IGNs and guests. */
+      targetUser?: UserRef;
       actorId: string;
       /** Live-checked identity, for cross-device Leader matching. */
       actor?: UserRef;
@@ -843,6 +857,9 @@ export class MapRoomDO extends DurableObject<Env> {
           deadlines.push(spot.pendingOffer.expiresAt);
         }
       }
+      if (state.pendingLeaderClaim) {
+        deadlines.push(state.pendingLeaderClaim.expiresAt);
+      }
     } else if (state && state.status === "closed") {
       deadlines.push(state.updatedAt + CLOSED_ROOM_PURGE_MS);
     }
@@ -900,16 +917,17 @@ export class MapRoomDO extends DurableObject<Env> {
     }
 
     if (state.status === "active") {
-      const afterOffers = expirePendingOffers(state, now);
-      if (afterOffers) {
+      const afterOffers = expirePendingOffers(state, now) ?? state;
+      const next = expirePendingLeaderClaim(afterOffers, now).state;
+      if (next !== state) {
         this.ctx.storage.transactionSync(() => {
-          this.saveState(afterOffers);
-          this.enqueueBoardEdit(afterOffers, now);
+          this.saveState(next);
+          this.enqueueBoardEdit(next, now);
         });
         this.ctx.waitUntil(
-          this.armRecoveryAndSync(now).catch((err) => console.error("Offer expiry sync failed:", err))
+          this.armRecoveryAndSync(now).catch((err) => console.error("Offer/claim expiry sync failed:", err))
         );
-        return afterOffers;
+        return next;
       }
     }
 
@@ -2647,8 +2665,15 @@ export class MapRoomDO extends DurableObject<Env> {
       case "remove":
         outcome = removeUser(current, cmd.targetUserId, cmd.actor ?? cmd.actorId, cmd.isMod, now, cmd.scope);
         break;
-      case "pass_leader":
-        outcome = passLeader(current, cmd.targetUserId, cmd.actor ?? cmd.actorId, cmd.isMod, now);
+      case "pass_leader": {
+        const target = cmd.targetUser ?? cmd.targetUserId;
+        outcome = target
+          ? passLeader(current, target, cmd.actor ?? cmd.actorId, cmd.isMod, now)
+          : { ok: false, error: "No player selected." };
+        break;
+      }
+      case "cancel_leader_claim":
+        outcome = cancelLeaderClaim(current, cmd.actor ?? cmd.actorId, cmd.isMod ?? false, now);
         break;
       case "move_to_queue":
         outcome = moveToQueue(

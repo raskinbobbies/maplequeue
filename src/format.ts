@@ -1,7 +1,10 @@
 import {
   actorUserId,
   canManageRoom,
+  LEADER_CLAIM_COOLDOWN_ERROR,
+  leaderClaimBlocker,
   formatLeavingIn,
+  isLeaderPlayer,
   isRoomLeader,
   opaqueRoomUserId,
   type LeaderActor
@@ -244,13 +247,18 @@ function renderBoard(
         ? `${openCount} open`
         : "Full party";
   const leaderDisplay = formatLeaderHeader(state);
+  const claim = state.status === "active" ? state.pendingLeaderClaim : null;
+  const claimLine = claim
+    ? `\n⏳ **${claim.requester.ign || claim.requester.name}** requested Leadership — transfers <t:${Math.floor(claim.expiresAt / 1000)}:R> unless Leader clicks **Keep Leader**.`
+    : "";
 
   const containerChildren: DiscordComponent[] = [
     {
       type: 10, // TextDisplay
       content:
         `## ${state.mapName}\n` +
-        `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}** · Leader: ${leaderDisplay}`
+        `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}** · Leader: ${leaderDisplay}` +
+        claimLine
     }
   ];
 
@@ -326,7 +334,7 @@ function renderBoard(
     const hasWaiters = anyWaiters.length > 0 || queueLine !== null;
     const noteLine = formatSpotNote(spot.note);
     if (spot.occupant) {
-      const crown = spot.occupant.id === state.leaderId ? " 👑" : "";
+      const crown = isLeaderPlayer(state, spot.occupant) ? " 👑" : "";
       const since =
         spot.seatedAt !== null && state.status === "active"
           ? ` · <t:${Math.floor(spot.seatedAt / 1000)}:R>`
@@ -477,12 +485,26 @@ function renderBoard(
           label: "Map Settings",
           custom_id: buildCustomId(state.roomId, "manage")
         },
-        {
-          type: 2,
-          style: 2, // Secondary
-          label: state.leaderId ? "📌 Bump" : "👑 Claim Leader",
-          custom_id: buildCustomId(state.roomId, state.leaderId ? "bump" : "claim_leader")
-        }
+        !state.leaderId
+          ? {
+              type: 2,
+              style: 2, // Secondary
+              label: "👑 Claim Leader",
+              custom_id: buildCustomId(state.roomId, "claim_leader")
+            }
+          : state.pendingLeaderClaim
+            ? {
+                type: 2,
+                style: 3, // Success
+                label: "✋ Keep Leader",
+                custom_id: buildCustomId(state.roomId, "cancel_leader_claim")
+              }
+            : {
+                type: 2,
+                style: 2, // Secondary
+                label: "📌 Bump",
+                custom_id: buildCustomId(state.roomId, "bump")
+              }
       ]
     });
   } else {
@@ -712,9 +734,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
     type: 1,
     components: [
       ...(seated || offered ? [button("mp_off", "Vacate Spot", 2)] : []),
-      ...(!isGuestUserId(targetUserId) && state.leaderId !== targetUserId
-        ? [button("mp_lead", "👑 Pass Leader", 1)]
-        : []),
+      ...(isLeaderPlayer(state, target) ? [] : [button("mp_lead", "👑 Pass Leader", 1)]),
       button("mp_remove", "Remove from Room", 4),
       { type: 2, style: 2, label: "← Back", custom_id: buildCustomId(state.roomId, "mp_back") }
     ]
@@ -730,6 +750,75 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   return ephemeralPanel(`**Manage ${formatBoardUser(target)}** (${where})`, rows);
 }
 
+export const TYPE_IGN_VALUE = "__type_ign__";
+
+/** Shown to non-managers who open Map Settings: a way out when the Leader is AFK. */
+export function buildLeaderRequestPayload(
+  state: RoomState,
+  actor: LeaderActor,
+  now: number = Date.now()
+): EphemeralPanel {
+  const button = (action: string, label: string, style: number): DiscordComponent[] => [
+    {
+      type: 1,
+      components: [{ type: 2, style, label, custom_id: buildCustomId(state.roomId, action) }]
+    }
+  ];
+  const panel = (detail: string, rows: DiscordComponent[] = []) =>
+    ephemeralPanel(`Only the current Leader or a Mod can open Map Settings.\n${detail}`, rows);
+  const claim = state.pendingLeaderClaim;
+  if (claim && claim.requester.id === actorUserId(actor)) {
+    return panel(
+      `Your Leadership request is active — transfers <t:${Math.floor(claim.expiresAt / 1000)}:R>.`,
+      button("cancel_leader_claim", "✋ Cancel Request", 2)
+    );
+  }
+  if (!state.leaderId) {
+    return panel("There is no Party Leader right now.", button("claim_leader", "👑 Claim Leader", 1));
+  }
+  const blocker = leaderClaimBlocker(state, actor, now);
+  if (blocker === LEADER_CLAIM_COOLDOWN_ERROR) {
+    return panel(
+      `Leader recently confirmed active — you can request again <t:${Math.ceil(state.leaderClaimCooldownUntil! / 1000)}:R>.`
+    );
+  }
+  if (blocker) return panel(blocker);
+  return panel(
+    "Leader AFK? Request Leadership — it transfers in 60s unless they click **Keep Leader**.",
+    button("claim_leader", "👑 Request Leadership (60s)", 1)
+  );
+}
+
+export function buildPassIgnModal(roomId: string): {
+  type: number;
+  data: { custom_id: string; title: string; components: DiscordComponent[] };
+} {
+  return {
+    type: 9, // MODAL
+    data: {
+      custom_id: buildCustomId(roomId, "pass_ign_modal"),
+      title: "Pass Leader by IGN",
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "ign",
+              style: 1,
+              label: "In-Game Name",
+              placeholder: "e.g. Asianeu",
+              min_length: 2,
+              max_length: 13,
+              required: true
+            }
+          ]
+        }
+      ]
+    }
+  };
+}
+
 export function buildManagePanelPayload(
   state: RoomState,
   opts: { isMod?: boolean; actor?: LeaderActor; webUrl?: string } = {}
@@ -741,29 +830,34 @@ export function buildManagePanelPayload(
 } {
   const rows: DiscordComponent[] = [];
 
-  // Pass Leader (any other Discord member in the room — never non-Discord guests)
-  const leadOptions = listRoomPlayers(state)
-    .filter((p) => p.user.id !== state.leaderId && !isGuestUserId(p.user.id))
-    .slice(0, 25)
-    .map((p) => ({
-      label: truncateCodePoints(p.user.ign || p.user.name, 100),
-      value: opaqueRoomUserId(state, p.user.id),
-      description: truncateCodePoints(p.where, 100)
-    }));
+  // Pass Leader: the room, then recent IGNs of this map, then any typed IGN
+  const roomPlayers = listRoomPlayers(state);
+  const ignOf = (user: { ign?: string | null; name: string }) => (user.ign || user.name).toLowerCase();
+  const inRoomIds = new Set(roomPlayers.map((p) => p.user.id));
+  const inRoomIgns = new Set(roomPlayers.map((p) => ignOf(p.user)));
+  const recent = (state.recentPlayers ?? [])
+    .filter((u) => !inRoomIds.has(u.id) && !inRoomIgns.has(ignOf(u)) && !isLeaderPlayer(state, u))
+    .map((user) => ({ user, where: "Recent on this map" }));
+  // A select holds 25 options; a crowded room gives way to the recent and typed entries
+  const leadOptions = [
+    ...roomPlayers.filter((p) => !isLeaderPlayer(state, p.user)).slice(0, 24 - recent.length),
+    ...recent
+  ].map((p) => ({
+    label: truncateCodePoints(p.user.ign || p.user.name, 100),
+    value: opaqueRoomUserId(state, p.user.id),
+    description: truncateCodePoints(p.where, 100)
+  }));
 
-  if (leadOptions.length > 0) {
-    rows.push({
-      type: 1,
-      components: [
-        {
-          type: 3,
-          custom_id: buildCustomId(state.roomId, "leadsel"),
-          placeholder: "Pass Leader to...",
-          options: leadOptions
-        }
-      ]
-    });
-  }
+  rows.push(
+    selectRow(buildCustomId(state.roomId, "leadsel"), "Pass Leader to...", [
+      ...leadOptions,
+      {
+        label: "⌨️ Type an IGN...",
+        value: TYPE_IGN_VALUE,
+        description: "Pass leadership to any MapleStory Classic IGN"
+      }
+    ])
+  );
 
   const actionButtons: DiscordComponent[] = [];
   const isLeader = opts.actor !== undefined && isRoomLeader(state, opts.actor);
@@ -1067,6 +1161,7 @@ export function buildDiscordHelpText(): string {
     "• **Map Settings:** edit channel (1–40) or spots, pass leadership or step down, bump or end the map.",
     "• **⏰ Set ETA:** seated players can share when they're leaving (Leader/Mods can set it for anyone seated).",
     "• The Leader stays Leader even after leaving their spot or the queue.",
+    "• **Leader AFK?** A seated player uses **Map Settings → Request Leadership** (60s unless the Leader keeps it).",
     "• **🌐 Open in Web:** drag-and-drop buddies, move pins, add one-line spot notes (like `Rec. Lv 55+`).",
     "",
     "**Sync a web room**",

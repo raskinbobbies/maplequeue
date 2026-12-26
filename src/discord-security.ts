@@ -212,6 +212,8 @@ const ACTIONS_NO_ARG = new Set([
   "assign_user",
   "bump",
   "claim_leader",
+  "cancel_leader_claim",
+  "pass_ign_modal",
   "editch",
   "editch_modal",
   "editspots",

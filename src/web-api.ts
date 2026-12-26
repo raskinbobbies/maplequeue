@@ -15,13 +15,22 @@ import {
   type ClassicRankVerification,
   type ClassicRankVerifyFailure
 } from "./classicrank.ts";
-import { sanitizeLabel, sanitizeNote } from "./discord-security.ts";
+import { isGuestUserId, sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
   canManageRoom,
   ETA_FORBIDDEN_ERROR,
   ETA_STALE_ERROR,
   formatLeavingIn,
+  ignLeaderId,
+  isIgnUserId,
   isRoomLeader,
+  LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR,
+  LEADER_CLAIM_COOLDOWN_ERROR,
+  LEADER_CLAIM_JOIN_ERROR,
+  LEADER_CLAIM_OWN_PENDING_ERROR,
+  LEADER_CLAIM_PENDING_ERROR,
+  LEADER_CLAIM_SEATED_ERROR,
+  listKnownPlayers,
   opaqueRoomUserId,
   resolveRealRoomUserId,
   serializeRoomForWeb
@@ -419,6 +428,62 @@ export async function releaseAllVerifiedIgnsForOwner(
   }
 }
 
+export type LeaderTarget = { targetUserId: string } | { targetUser: UserRef };
+
+/**
+ * Turns a picked player or a typed IGN into a `pass_leader` target. Real players pass by ID;
+ * guests and unknown IGNs resolve to their verified Discord owner, else an `ign_*` placeholder.
+ */
+export async function resolveLeaderTarget(
+  env: Env,
+  state: RoomState,
+  input: { userId: string } | { ign: string }
+): Promise<LeaderTarget> {
+  const known = listKnownPlayers(state);
+  const isPlaceholder = (u: UserRef): boolean => isGuestUserId(u.id) || isIgnUserId(u.id);
+  let ign: string;
+  let match: UserRef | undefined;
+  if ("userId" in input) {
+    const userId = resolveRealRoomUserId(state, input.userId);
+    match = known.find((u) => u.id === userId);
+    if (!match || !isPlaceholder(match)) return { targetUserId: userId };
+    ign = match.ign || match.name;
+  } else {
+    ign = input.ign;
+    const sameIgn = known.filter((u) => u.ign?.toLowerCase() === ign.toLowerCase());
+    const real = sameIgn.find((u) => !isPlaceholder(u));
+    if (real) {
+      // Someone else may have proven this IGN since this player was seen
+      const rec = real.verified ? null : await lookupVerifiedIgn(env, ign, state.world);
+      if (!rec || isVerifiedOwner(rec, `discord:${real.id}`)) return { targetUserId: real.id };
+    }
+    match = sameIgn.find(isPlaceholder);
+  }
+
+  let canonical = match?.ign || ign;
+  let photo = match?.maplePhotoUrl ?? null;
+  // Players already on this map keep their casing and portrait
+  if (!match) {
+    const lookup = await lookupClassicRankCharacter(ign, state.world, fetch, env.CLASSICRANK_API_KEY);
+    if (lookup.ok) {
+      canonical = lookup.character.ign;
+      photo = lookup.character.photoUrl;
+    }
+  }
+  const rec = await lookupVerifiedIgn(env, canonical, state.world);
+  const discordOwner = rec?.ownerIds?.find((id) => id.startsWith("discord:"));
+  return {
+    targetUser: {
+      id: discordOwner ? discordOwner.slice("discord:".length) : ignLeaderId(canonical),
+      name: canonical,
+      avatar: null,
+      ign: canonical,
+      maplePhotoUrl: photo,
+      ...(rec ? { verified: true, verifiedWorld: state.world } : {})
+    }
+  };
+}
+
 /** The IGN this token still owns in this world, checked live; null when displaced or revoked. */
 async function resolveLiveVerifiedIgn(
   env: Env,
@@ -554,9 +619,13 @@ export function sanitizeRoomForWeb(state: RoomState): RoomState {
 
 export function sanitizeWebReply(reply: string, ...states: RoomState[]): string {
   // Browsers cannot render Discord timestamps
-  reply = reply?.replace(/leaving <t:(\d+):R>/g, (_m, sec: string) =>
-    formatLeavingIn(Number(sec) * 1000, Date.now())
-  );
+  reply = reply
+    ?.replace(/leaving <t:(\d+):R>/g, (_m, sec: string) =>
+      formatLeavingIn(Number(sec) * 1000, Date.now())
+    )
+    .replace(/transfers <t:(\d+):R>/g, (_m, sec: string) =>
+      `transfers in ~${Math.max(1, Math.round(Number(sec) - Date.now() / 1000))}s`
+    );
   if (!reply || !reply.includes("<@")) return reply;
   const namesById = new Map<string, string>();
   for (const state of states) {
@@ -579,6 +648,16 @@ export function sanitizeWebReply(reply: string, ...states: RoomState[]): string 
     return label ? `**${label}**` : "another player";
   });
 }
+
+const ERROR_STATUS = new Map<string, number>([
+  [ETA_FORBIDDEN_ERROR, 403],
+  [LEADER_CLAIM_SEATED_ERROR, 403],
+  [LEADER_CLAIM_JOIN_ERROR, 403],
+  [LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR, 403],
+  [LEADER_CLAIM_COOLDOWN_ERROR, 409],
+  [LEADER_CLAIM_OWN_PENDING_ERROR, 409],
+  [LEADER_CLAIM_PENDING_ERROR, 409]
+]);
 
 function extractBearerToken(request: Request, url: URL): string | null {
   const auth = request.headers.get("Authorization");
@@ -1376,6 +1455,7 @@ export async function handleWebApiRequest(
       preferredSpots?: number[];
       spotIndex?: number | null;
       targetUserId?: string;
+      targetIgn?: unknown;
       guest?: { ign?: string; world?: string; maplePhotoUrl?: string | null };
       newCh?: number;
       spots?: PresetSpot[];
@@ -1702,15 +1782,44 @@ export async function handleWebApiRequest(
           isMod
         };
         break;
-      case "pass_leader":
-        if (!body.targetUserId) {
+      case "pass_leader": {
+        const targetIgn =
+          body.targetIgn === undefined ? undefined : String(body.targetIgn).trim();
+        if (targetIgn !== undefined && !IGN_RE.test(targetIgn)) {
+          return jsonWithCors(request, { ok: false, error: "IGN must be 2–13 letters or numbers." }, 400);
+        }
+        if (targetIgn === undefined && !body.targetUserId) {
           return jsonWithCors(request, { ok: false, error: "Missing target leader." }, 400);
         }
+        // No outbound lookups for callers who cannot pass Leadership anyway
+        if (!canManageRoom(state, authActor, isMod)) {
+          return jsonWithCors(
+            request,
+            { ok: false, error: "Only the Leader or a Mod can pass leadership." },
+            403
+          );
+        }
+        const target = await resolveLeaderTarget(
+          env,
+          state,
+          targetIgn !== undefined ? { ign: targetIgn } : { userId: body.targetUserId! }
+        );
         cmd = {
           type: "pass_leader",
           interactionId,
           roomId: state.roomId,
-          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
+          ...target,
+          actorId: actor.id,
+          actor: authActor,
+          isMod
+        };
+        break;
+      }
+      case "cancel_leader_claim":
+        cmd = {
+          type: "cancel_leader_claim",
+          interactionId,
+          roomId: state.roomId,
           actorId: actor.id,
           actor: authActor,
           isMod
@@ -1887,7 +1996,7 @@ export async function handleWebApiRequest(
             : null,
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})
       },
-      result.ok ? 200 : stale ? 409 : result.reply === ETA_FORBIDDEN_ERROR ? 403 : 400
+      result.ok ? 200 : stale ? 409 : (ERROR_STATUS.get(result.reply) ?? 400)
     );
   }
 

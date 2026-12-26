@@ -1413,8 +1413,56 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
           { type: 1, components: [{ type: 4, custom_id: "spot", value: spot }] }
         ]
       });
-    return { press, add, state, command };
+    return { press, add, state, command, send, env };
   }
+
+  it("offers a non-manager Request Leadership from Map Settings, and Keep Leader declines it", async () => {
+    const { press, state } = await setup();
+    const alias = (await state()).publicAliases!["u2"]!;
+    expect(JSON.stringify((await press("manage", undefined, "u2")).data)).toContain("Only a seated player");
+    await press(`mp_seat:${alias}`, ["1"]);
+    const offer = await press("manage", undefined, "u2");
+    expect(JSON.stringify(offer.data.components)).toContain("👑 Request Leadership (60s)");
+    expect((await press("claim_leader", undefined, "u2")).data.content).toContain("Requested Party Leader");
+    expect((await state()).pendingLeaderClaim?.requester.id).toBe("u2");
+    expect(JSON.stringify((await press("manage", undefined, "u2")).data.components)).toContain("✋ Cancel Request");
+    expect((await press("cancel_leader_claim")).data.content).toContain("Leadership confirmed");
+    expect((await press("manage", undefined, "u2")).data.content).toContain("request again");
+  });
+
+  it("passes Leader from the dropdown or a typed IGN modal", async () => {
+    const { press, send, state, env } = await setup();
+    expect((await press("leadsel", ["__type_ign__"], "u2")).data.content).toContain("Only the current Leader");
+    const modal = await press("leadsel", ["__type_ign__"]);
+    expect(modal.type).toBe(9);
+    expect(JSON.stringify(modal.data)).toContain("mq:w_abcd1234:pass_ign_modal");
+    const submit = (ign: string, userId?: string) =>
+      send(
+        5,
+        {
+          custom_id: "mq:w_abcd1234:pass_ign_modal",
+          components: [{ type: 1, components: [{ type: 4, custom_id: "ign", value: ign }] }]
+        },
+        userId
+      );
+    expect((await submit("x y")).data.content).toContain("2–13");
+    expect((await submit("Zed", "u2")).data.content).toContain("Only the current Leader");
+    expect((await submit("Zed")).data.content).toContain("Leadership passed to **Zed**");
+    expect((await state()).leaderId).toBe("ign_zed");
+
+    // The member whose linked IGN matches is recognised as Leader on Discord
+    await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: "u3", ign: "Zed", world: "Windia", job: null, level: null, photoUrl: "https://classicrank.com/photos/1.png", updatedAt: 1 })
+    });
+    const settings = await press("manage", undefined, "u3");
+    expect(settings.data.content).toContain("Map Settings —");
+    expect((await press("leadsel", [(await state()).publicAliases!["u2"]!], "u3")).data.content).toContain(
+      "Leadership passed to **Aimie**"
+    );
+    expect((await state()).leaderId).toBe("u2");
+  });
 
   it("rejects stale ETA buttons and selectors without touching the new occupant", async () => {
     const { press, state, command } = await setup();
