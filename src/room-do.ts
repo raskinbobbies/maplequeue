@@ -291,6 +291,8 @@ export interface RoomCommandResponse {
   ok: boolean;
   reply: string;
   state?: RoomState;
+  /** Set by `adopt_guest`: false when there was no guest seat to link. */
+  adopted?: boolean;
 }
 
 type PendingEditRow = {
@@ -2273,6 +2275,14 @@ export class MapRoomDO extends DurableObject<Env> {
       now: Date.now(),
       status: "opening"
     });
+    // Sockets opened with the previous room's code must not follow this one; reconnecting re-checks the code
+    for (const ws of this.ctx.getWebSockets?.() ?? []) {
+      try {
+        ws.close(1012, "Room replaced");
+      } catch {
+        // Already closed
+      }
+    }
     this.saveState(reservation);
 
     const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -2632,7 +2642,8 @@ export class MapRoomDO extends DurableObject<Env> {
           const res: RoomCommandResponse = {
             ok: true,
             reply: "No matching guest slot to link.",
-            state: current
+            state: current,
+            adopted: false
           };
           this.recordSeen(cmd.interactionId, res, now);
           return res;
@@ -2744,7 +2755,12 @@ export class MapRoomDO extends DurableObject<Env> {
       return res;
     }
 
-    const res: RoomCommandResponse = { ok: true, reply: outcome.reply, state: outcome.state };
+    const res: RoomCommandResponse = {
+      ok: true,
+      reply: outcome.reply,
+      state: outcome.state,
+      ...(cmd.type === "adopt_guest" ? { adopted: true } : {})
+    };
     const hasDiscordBoard = Boolean(
       outcome.state.messageId && outcome.state.channelId && outcome.state.channelId !== "web"
     );

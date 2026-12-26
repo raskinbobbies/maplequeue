@@ -182,7 +182,8 @@ export async function signWebToken(
 export async function verifyWebToken(
   token: string | null | undefined,
   secret: string,
-  now = Date.now()
+  now = Date.now(),
+  { allowExpired = false } = {}
 ): Promise<WebRoomTokenPayload | null> {
   if (!token || !secret) return null;
   const parts = token.split(".");
@@ -211,7 +212,7 @@ export async function verifyWebToken(
       typeof parsed.u !== "string" ||
       typeof parsed.name !== "string" ||
       typeof parsed.exp !== "number" ||
-      now > parsed.exp
+      (!allowExpired && now > parsed.exp)
     ) {
       return null;
     }
@@ -393,14 +394,15 @@ export async function lookupVerifiedIgn(
   return read.ok ? read.record : null;
 }
 
-type IgnLookup = (ign: string, world: World) => Promise<VerifiedIgnRecord | null>;
+/** `undefined` means the read failed; `null` means the IGN is confirmed unclaimed. */
+type IgnLookup = (ign: string, world: World) => Promise<VerifiedIgnRecord | null | undefined>;
 
 /**
  * One successful ownership read per character per request; a failed one is retried by the next
  * caller. Never shared between requests, so it cannot go stale.
  */
 function createIgnLookup(env: Env): IgnLookup {
-  const reads = new Map<string, Promise<VerifiedIgnRecord | null>>();
+  const reads = new Map<string, Promise<VerifiedIgnRecord | null | undefined>>();
   return (ign, world) => {
     const key = `${world}:${ign.trim().toLowerCase()}`;
     let read = reads.get(key);
@@ -408,7 +410,7 @@ function createIgnLookup(env: Env): IgnLookup {
       read = readVerifiedIgn(env, ign, world).then((res) => {
         if (res.ok) return res.record;
         reads.delete(key);
-        return null;
+        return undefined;
       });
       reads.set(key, read);
     }
@@ -628,8 +630,12 @@ async function resolveWebIgnOwnership(
   world: World,
   verifiedToken?: string | null,
   lookupIgn: IgnLookup = createIgnLookup(env)
-): Promise<{ ok: true; verified: boolean } | { ok: false; error: string }> {
+): Promise<{ ok: true; verified: boolean } | { ok: false; status: 403 | 503; error: string }> {
   const rec = await lookupIgn(ign, world);
+  // A failed read must not let another browser take a verified name
+  if (rec === undefined) {
+    return { ok: false, status: 503, error: "Could not verify IGN ownership right now. Please try again." };
+  }
   if (!rec) return { ok: true, verified: false };
   const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
   if (
@@ -642,8 +648,15 @@ async function resolveWebIgnOwnership(
   }
   return {
     ok: false,
+    status: 403,
     error: `**${rec.ign}** (${rec.world}) is a ✓ Verified character owned by another player.`
   };
+}
+
+/** A Discord channel's object outlives its rooms, so a code only opens the room it was issued for. */
+function isStaleDiscordCode(state: RoomState, doName: string, code: string): boolean {
+  if (doName.startsWith("web:") || state.source === "web") return false;
+  return (state.webCode || buildDiscordWebRoomCode(state.guildId, state.channelId)) !== code;
 }
 
 export async function upsertDirectoryEntry(
@@ -1363,7 +1376,7 @@ export async function handleWebApiRequest(
       body.creator?.verifiedToken
     );
     if (!ownership.ok) {
-      return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
+      return jsonWithCors(request, { ok: false, error: ownership.error }, ownership.status);
     }
 
     const code = generateRoomCode();
@@ -1482,6 +1495,13 @@ export async function handleWebApiRequest(
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426, headers: corsHeaders(request) });
     }
+    if (!doName.startsWith("web:")) {
+      const stateRes = await stub.fetch("https://room.internal/state");
+      const { state } = (await stateRes.json()) as { state: RoomState | null };
+      if (!state || isStaleDiscordCode(state, doName, code)) {
+        return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
+      }
+    }
     return stub.fetch("https://room.internal/ws", {
       headers: request.headers
     });
@@ -1507,6 +1527,9 @@ export async function handleWebApiRequest(
     let { state } = (await stateRes.json()) as { state: RoomState | null };
     if (!state) {
       return jsonWithCors(request, { ok: false, error: "Room not found." }, 404);
+    }
+    if (isStaleDiscordCode(state, doName, code)) {
+      return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
     }
     const validGetTok =
       tokenPayload && tokenPayload.code === code && tokenPayload.r === state.roomId
@@ -1586,7 +1609,7 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
     }
     const { state } = (await stateRes.json()) as { state: RoomState | null };
-    if (!state || state.status !== "active") {
+    if (!state || state.status !== "active" || isStaleDiscordCode(state, doName, code)) {
       return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
     }
 
@@ -1610,7 +1633,17 @@ export async function handleWebApiRequest(
     let isMod = false;
     let reissueToken = false;
     const canEstablishSession = body.action === "join" || body.action === "adopt_guest";
-    const hasRoomSession = Boolean(validTok || canEstablishSession);
+    // Joining on an expired Discord link would seat the same person again, without their ID or Mod flag
+    if (canEstablishSession && !tokenPayload) {
+      const stale = await verifyWebToken(rawToken, env.DISCORD_BOT_TOKEN, Date.now(), { allowExpired: true });
+      if (stale && stale.code === code && stale.r === state.roomId && !stale.u.startsWith("web_")) {
+        return jsonWithCors(
+          request,
+          { ok: false, error: "Your Discord link has expired. Click Open in Web on the Discord board for a fresh link." },
+          401
+        );
+      }
+    }
     if (validTok) {
       isMod = validTok.m === 1;
       const submittedIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
@@ -1639,7 +1672,7 @@ export async function handleWebApiRequest(
           ? ({ ok: true, verified: true } as const)
           : await resolveWebIgnOwnership(env, submittedIgn, state.world, verifiedToken, lookupIgn);
         if (!ownership.ok) {
-          return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
+          return jsonWithCors(request, { ok: false, error: ownership.error }, ownership.status);
         }
         const nextIgn = sanitizeLabel(submittedIgn, 16) || "Player";
         const nextPhoto =
@@ -1711,7 +1744,7 @@ export async function handleWebApiRequest(
         lookupIgn
       );
       if (!ownership.ok) {
-        return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
+        return jsonWithCors(request, { ok: false, error: ownership.error }, ownership.status);
       }
       actor = {
         id: rawId,
@@ -1739,7 +1772,10 @@ export async function handleWebApiRequest(
         {
           ok: false,
           canManage: false,
-          error: "A signed room session is required for this action. Join the queue or reopen with your leader session."
+          error:
+            state.source === "discord"
+              ? "A signed room session is required for this action. Join the queue or click Open in Web on Discord."
+              : "A signed room session is required for this action. Join the queue or reopen with your leader session."
         },
         verifiedToken ? 403 : 401
       );
@@ -2083,7 +2119,10 @@ export async function handleWebApiRequest(
     }
     const result = (await cmdRes.json()) as RoomCommandResponse & { state?: RoomState };
     const latestState = result.state ?? state;
-    if (result.ok && result.state) {
+    // A no-op adopt_guest changes nothing, so it must not register the caller anywhere
+    const mutated = result.ok && (body.action !== "adopt_guest" || result.adopted === true);
+    const hasRoomSession = Boolean(validTok || (canEstablishSession && mutated));
+    if (mutated && result.state) {
       const updateDir = upsertDirectoryEntry(
         env,
         result.state,
@@ -2097,7 +2136,7 @@ export async function handleWebApiRequest(
 
     // Issue or refresh a signed session token when a web player joins or adopts a guest seat!
     let nextToken: string | undefined;
-    if (result.ok && ((canEstablishSession && !validTok) || reissueToken)) {
+    if (mutated && ((canEstablishSession && !validTok) || reissueToken)) {
       nextToken = await signWebToken(
         {
           code,
@@ -2126,7 +2165,7 @@ export async function handleWebApiRequest(
         canManage: canManageRoom(latestState, authActor, isMod),
         // A proof-only caller has no participant identity to hand back
         userId:
-          hasRoomSession && (result.ok || latestState.publicAliases?.[actor.id])
+          hasRoomSession && (mutated || latestState.publicAliases?.[actor.id])
             ? opaqueRoomUserId(latestState, actor.id)
             : null,
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})
