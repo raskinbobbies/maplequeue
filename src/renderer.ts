@@ -7,11 +7,16 @@ import { MAP_SCHEMATICS, renderSchematicSvg } from "./schematics.ts";
 import { selectVisibleWaiters, type RankedWaiter } from "./state.ts";
 import { MAP_PNG_ASSETS, type MapPngAsset } from "./map-assets.ts";
 
-const CANVAS_W = 640;
-const CANVAS_H = 440;
-const TALL_CANVAS_H = 500; // shafts (aspect < 0.7) get more vertical breathing room
-const PAD = 10;
+// Logical canvases are fitted to their content: Discord shrinks the whole card to fit its media box,
+// so every empty unit here makes avatars and IGNs smaller on screen
+const CANVAS_W = 540;
+const CANVAS_H = 450;
+const TALL_CANVAS_W = 480; // shafts (aspect < 0.7) are narrower and taller
+const TALL_CANVAS_H = 520;
+const TALL_MAP_INSET = 26; // shafts sit left, leaving the right side for pills and waiter chips
+const PAD = 7;
 const DOCK_H = 54;
+const EMPTY_DOCK_H = 38;
 const OUTPUT_W = 1280; // 2x HiDPI Retina crispness (1280px wide PNG)
 const SAFE_DATA_URI_RE = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/;
 
@@ -289,9 +294,6 @@ function drawVerifiedRing(user: UserRef, cx: number, cy: number, r: number): str
 const displayName = (user: UserRef, fallback: string): string =>
   toGlyphText(user.ign || user.name, 12, fallback);
 
-const CHIP_W = 26;
-const CHIP_R = 9;
-
 function drawSpots(
   state: RoomState,
   avatars: Map<string, string>,
@@ -303,7 +305,11 @@ function drawSpots(
   const pins: string[] = [];
   const labels: string[] = [];
   const { spotWaiters } = selectVisibleWaiters(state);
-  const r = state.spots.length > 5 ? 14 : 18;
+  const dense = state.spots.length > 5;
+  const r = dense ? 15 : 22;
+  const badgeR = dense ? 8 : 9;
+  const chipR = dense ? 9 : 10;
+  const chipW = dense ? 26 : 28;
   const images: ImageRefs = new Map();
 
   const anchors = state.spots.map((spot) => {
@@ -365,19 +371,19 @@ function drawSpots(
     const waiters = spotWaiters[i] ?? [];
     const chips = waiters.slice(0, MAX_VISUAL_SPOT_WAITERS);
     const extra = waiters.length - chips.length;
-    const chipsW = chips.length * CHIP_W + (extra > 0 ? 24 : 0) + (chips.length ? 4 : 0);
+    const chipsW = chips.length * chipW + (extra > 0 ? 24 : 0) + (chips.length ? 4 : 0);
     // Chips stack crown, avatar and rank pill around their centre line
-    const chipTop = chips.some((c) => c.entry.user.id === state.leaderId) ? CHIP_R + 10 : CHIP_R + 4;
+    const chipTop = chips.some((c) => c.entry.user.id === state.leaderId) ? chipR + 10 : chipR + 4;
     const chipsH = chips.length ? chipTop + 15 : 0;
 
     const ign = user ? displayName(user, `P${i + 1}`) : "";
     const main = !user ? `${tag} · OPEN` : isPending ? `OFFERED: ${ign}` : ign;
 
     const layout = (compact: boolean) => {
-      const mainScale = compact ? 0.72 : !user ? 0.8 : isPending ? 0.9 : 1.15;
+      const mainScale = compact ? 0.72 : !user ? 0.88 : isPending ? 0.96 : 1.32;
       const twoLines = Boolean(user) && !compact;
-      const pillH = twoLines ? 31 : compact ? 20 : 22;
-      const pillW = Math.ceil(Math.max(textWidth(main, mainScale), twoLines ? textWidth(tag, 0.68) : 0)) + 31;
+      const pillH = twoLines ? 35 : compact ? 22 : 24;
+      const pillW = Math.ceil(Math.max(textWidth(main, mainScale), twoLines ? textWidth(tag, 0.76) : 0)) + 31;
       const w = pillW + chipsW;
       const h = Math.max(pillH, chipsH);
       let candidates: Array<readonly [number, number]>;
@@ -426,7 +432,7 @@ function drawSpots(
           `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r + 4}" fill="none" stroke="#f0b232" stroke-width="2" stroke-dasharray="4 3"/>`
         );
       }
-      pins.push(`<g data-avatar-badge="${i}">${drawSpotBadge(cx + r * 0.72, cy + r * 0.72, 8, i)}</g>`);
+      pins.push(`<g data-avatar-badge="${i}">${drawSpotBadge(cx + r * 0.72, cy + r * 0.72, badgeR, i)}</g>`);
     } else if (px < at.x || px > at.x + at.w || py < at.y || py > at.y + at.h) {
       // The label was nudged off its pin, so mark where the spot actually is
       pins.push(
@@ -441,22 +447,22 @@ function drawSpots(
     labels.push(
       `<g data-spot="${i}" data-state="${kind}" data-label="${main}" data-tag="${tag}" data-box="${[at.x, at.y, at.w, at.h].map((v) => v.toFixed(1)).join(" ")}">
         <rect x="${at.x.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="${pillH}" rx="${twoLines ? 8 : 10}" fill="#0d0f16" fill-opacity="${user ? 0.92 : 0.78}" stroke="${stroke}" stroke-width="1.3"${user ? "" : ' stroke-dasharray="4 3"'}/>
-        ${drawSpotBadge(at.x + 13, pillY + pillH / 2, 9, i)}
-        ${drawVectorText(main, textX, pillY + (twoLines ? 11 : pillH / 2), mainScale, mainColor, 2.1, "left")}
-        ${twoLines ? drawVectorText(tag, textX, pillY + 24, 0.68, "#aab3c5", 1.9, "left") : ""}
+        ${drawSpotBadge(at.x + 13, pillY + pillH / 2, 9.5, i)}
+        ${drawVectorText(main, textX, pillY + (twoLines ? 12.5 : pillH / 2), mainScale, mainColor, 2.1, "left")}
+        ${twoLines ? drawVectorText(tag, textX, pillY + 26.5, 0.76, "#aab3c5", 1.9, "left") : ""}
       </g>`
     );
 
     let chipX = at.x + pillW + 4;
     for (const waiter of chips) {
-      const acx = chipX + CHIP_W / 2;
+      const acx = chipX + chipW / 2;
       const acy = at.y + (at.h - chipsH) / 2 + chipTop;
       const av = drawCircularAvatar(
         images,
         `swav-${i}-${waiter.rank}`,
         acx,
         acy,
-        CHIP_R,
+        chipR,
         waiter.entry.user,
         avatars.get(waiter.entry.user.id),
         "#aab3c5",
@@ -466,11 +472,11 @@ function drawSpots(
       const rankLabel = `#${waiter.rank}`;
       const rankW = textWidth(rankLabel, 0.6) + 4;
       labels.push(
-        `<g data-waiter-spot="${i}" data-rank="${waiter.rank}">${av.body}${drawVerifiedRing(waiter.entry.user, acx, acy, CHIP_R)}
+        `<g data-waiter-spot="${i}" data-rank="${waiter.rank}">${av.body}${drawVerifiedRing(waiter.entry.user, acx, acy, chipR)}
           <rect x="${(acx - rankW / 2).toFixed(1)}" y="${(acy + 5).toFixed(1)}" width="${rankW.toFixed(1)}" height="10" rx="4" fill="#0d0f16" stroke="#59627a" stroke-width="0.8"/>
           ${drawVectorText(rankLabel, acx, acy + 10, 0.6, "#ffffff", 2.1)}</g>`
       );
-      chipX += CHIP_W;
+      chipX += chipW;
     }
     if (extra > 0) {
       labels.push(
@@ -483,6 +489,9 @@ function drawSpots(
   return { defs: defs.join(""), body: pins.join("") + labels.join(""), images };
 }
 
+const DOCK_SLOTS_X = 49; // right of the "ANY" tag
+const DOCK_MIN_SCALE = 0.62; // smaller names are unreadable on a phone, so truncate instead
+
 function drawDock(
   state: RoomState,
   avatars: Map<string, string>,
@@ -494,16 +503,21 @@ function drawDock(
   const cy = box.y + box.h / 2;
   const parts: string[] = [
     `<rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" rx="9" fill="#171a23" stroke="#313746" stroke-width="1.2"/>`,
-    `<rect x="${box.x + 9}" y="${cy - 14}" width="44" height="28" rx="7" fill="#2c3140" stroke="#454d63"/>`,
-    drawVectorText("ANY", box.x + 31, cy, 0.9, "#ff8a55", 2.2)
+    `<rect x="${box.x + 7}" y="${cy - 14}" width="38" height="28" rx="7" fill="#2c3140" stroke="#454d63"/>`,
+    drawVectorText("ANY", box.x + 26, cy, 0.9, "#ff8a55", 2.2)
   ];
 
-  const startX = box.x + 60;
-  const slotW = 89; // five slots plus "+N" stay clear of the occupancy pill
+  const startX = box.x + DOCK_SLOTS_X;
+  const occupancyX = box.x + box.w - 63;
+  // Waiters share whatever "ANY", "+N" and the occupancy pill leave free
+  const slotsW = occupancyX - 4 - startX - (dockOverflow > 0 ? 36 : 0);
+  const slotW = Math.min(96, Math.floor(slotsW / Math.max(1, dock.length)));
+  const nameChars = Math.floor((slotW - 4) / (9.2 * DOCK_MIN_SCALE));
   dock.forEach((waiter: RankedWaiter, idx) => {
     const { user } = waiter.entry;
-    const ax = startX + idx * slotW + slotW / 2;
-    const avCy = box.y + 20;
+    const slotX = startX + idx * slotW;
+    const ax = slotX + slotW / 2;
+    const avCy = box.y + 19;
     const av = drawCircularAvatar(
       images,
       `qav-${idx}`,
@@ -516,30 +530,35 @@ function drawDock(
       user.id === state.leaderId
     );
     defs.push(av.defs);
-    const label = `#${waiter.rank} ${displayName(user, "PLAYER")}`;
+    const name = displayName(user, "PLAYER");
+    const shown = name.slice(0, nameChars).trim();
+    const rankLabel = `#${waiter.rank}`;
+    const rankW = textWidth(rankLabel, 0.6) + 4;
+    const color = idx === 0 ? "#ffd156" : "#d3d8e2";
     parts.push(
-      `<g data-dock-rank="${waiter.rank}" data-label="${label}">${av.body}${drawVerifiedRing(user, ax, avCy, 13)}
-        ${drawVectorText(label, ax, box.y + 44, fitTextScale(label, slotW - 8, 0.8, 0.5), idx === 0 ? "#ffd156" : "#d3d8e2", 2)}</g>`
+      `<g data-dock-rank="${waiter.rank}" data-label="${rankLabel} ${name}" data-slot="${slotX} ${box.y} ${slotW} ${box.h}">${av.body}${drawVerifiedRing(user, ax, avCy, 13)}
+        <rect x="${(ax - rankW / 2).toFixed(1)}" y="${avCy + 6}" width="${rankW.toFixed(1)}" height="10" rx="4" fill="#0d0f16" stroke="#59627a" stroke-width="0.8"/>
+        ${drawVectorText(rankLabel, ax, avCy + 11, 0.6, color, 2.1)}
+        <g data-dock-name="${shown}">${drawVectorText(shown, ax, box.y + 45, fitTextScale(shown, slotW - 4, 0.82, DOCK_MIN_SCALE), color, 2)}</g></g>`
     );
   });
 
   if (dockOverflow > 0) {
-    const ox = startX + dock.length * slotW + 4;
+    const ox = startX + dock.length * slotW + 2;
     parts.push(
-      `<g data-dock-overflow="${dockOverflow}"><rect x="${ox}" y="${cy - 12}" width="34" height="24" rx="12" fill="#2c3140" stroke="#4d566d"/>${drawVectorText(`+${dockOverflow}`, ox + 17, cy, 0.72, "#ffffff", 2)}</g>`
+      `<g data-dock-overflow="${dockOverflow}"><rect x="${ox}" y="${cy - 12}" width="32" height="24" rx="12" fill="#2c3140" stroke="#4d566d"/>${drawVectorText(`+${dockOverflow}`, ox + 16, cy, 0.72, "#ffffff", 2)}</g>`
     );
   }
   if (dock.length === 0) {
     const label = state.queue.length === 0 ? "NO WAITERS" : "SPOT WAITERS";
-    parts.push(`<g data-label="${label}">${drawVectorText(label, startX + 8, cy, 0.85, "#69728a", 1.9, "left")}</g>`);
+    parts.push(`<g data-label="${label}">${drawVectorText(label, startX + 8, cy, 0.9, "#69728a", 1.9, "left")}</g>`);
   }
 
   const active = state.spots.filter((s) => s.occupant !== null).length;
   const fill = state.status === "closed" ? "#585b63" : active < state.spots.length ? "#17825e" : "#3a4154";
   const label = `${active} / ${state.spots.length}`;
-  const rx = box.x + box.w - 67;
   parts.push(
-    `<g data-occupancy="${label}"><rect x="${rx}" y="${cy - 14}" width="58" height="28" rx="8" fill="${fill}"/>${drawVectorText(label, rx + 29, cy, 0.95, "#ffffff", 2.2)}</g>`
+    `<g data-occupancy="${label}"><rect x="${occupancyX}" y="${cy - 14}" width="56" height="28" rx="8" fill="${fill}"/>${drawVectorText(label, occupancyX + 28, cy, 0.95, "#ffffff", 2.2)}</g>`
   );
 
   return { defs: defs.join(""), body: parts.join("") };
@@ -557,11 +576,13 @@ export function buildTacticalCardSvg(
     ? pngAsset.width / Math.max(1, pngAsset.height)
     : preset?.aspect ?? 1.6;
   const isTall = aspect < 0.7;
+  const width = isTall ? TALL_CANVAS_W : CANVAS_W;
   const height = isTall ? TALL_CANVAS_H : CANVAS_H;
+  const dockH = selectVisibleWaiters(state).dock.length > 0 ? DOCK_H : EMPTY_DOCK_H;
 
-  const stage: Box = { x: PAD, y: PAD, w: CANVAS_W - PAD * 2, h: height - PAD * 2 - DOCK_H - 8 };
-  const maxW = stage.w - 16;
-  const maxH = stage.h - 24;
+  const stage: Box = { x: PAD, y: PAD, w: width - PAD * 2, h: height - PAD * 2 - dockH - 8 };
+  const maxW = stage.w - 12;
+  const maxH = stage.h - 14;
   let mapW = maxW;
   let mapH = maxH;
   if (pngAsset) {
@@ -574,7 +595,7 @@ export function buildTacticalCardSvg(
     mapW = Math.round(mapH * aspect);
   }
   const map: Box = {
-    x: stage.x + Math.round((stage.w - mapW) / 2),
+    x: stage.x + (isTall ? Math.max(0, Math.min(TALL_MAP_INSET, stage.w - mapW)) : Math.round((stage.w - mapW) / 2)),
     y: stage.y + Math.round((stage.h - mapH) / 2),
     w: mapW,
     h: mapH
@@ -603,12 +624,12 @@ export function buildTacticalCardSvg(
         }))
       );
   const spots = drawSpots(state, avatars, map, { x: stage.x + 4, y: stage.y + 4, w: stage.w - 8, h: stage.h - 8 }, isTall);
-  const dock = drawDock(state, avatars, { x: PAD, y: height - PAD - DOCK_H, w: stage.w, h: DOCK_H }, spots.images);
+  const dock = drawDock(state, avatars, { x: PAD, y: height - PAD - dockH, w: stage.w, h: dockH }, spots.images);
   defs.push(spots.defs, dock.defs);
 
   const layers = [
-    `<rect width="${CANVAS_W}" height="${height}" rx="12" fill="url(#cardBg)"/>`,
-    `<rect x="0.75" y="0.75" width="${CANVAS_W - 1.5}" height="${height - 1.5}" rx="11.5" fill="none" stroke="#394052" stroke-width="1.5"/>`,
+    `<rect width="${width}" height="${height}" rx="12" fill="url(#cardBg)"/>`,
+    `<rect x="0.75" y="0.75" width="${width - 1.5}" height="${height - 1.5}" rx="11.5" fill="none" stroke="#394052" stroke-width="1.5"/>`,
     `<rect x="${stage.x}" y="${stage.y}" width="${stage.w}" height="${stage.h}" rx="9" fill="url(#stageBg)"/>`,
     `<g id="map-architecture" clip-path="url(#stageClip)">${architecture}</g>`,
     `<rect x="${stage.x}" y="${stage.y}" width="${stage.w}" height="${stage.h}" rx="9" fill="none" stroke="#444c61" stroke-width="1.2"/>`,
@@ -616,7 +637,7 @@ export function buildTacticalCardSvg(
     `<g id="queue-dock">${dock.body}</g>`
   ];
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CANVAS_W}" height="${height}" viewBox="0 0 ${CANVAS_W} ${height}"><defs>${defs.join("")}</defs>${layers.join("")}</svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><defs>${defs.join("")}</defs>${layers.join("")}</svg>`;
 }
 
 export async function renderTacticalCardPng(
