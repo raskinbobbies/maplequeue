@@ -457,8 +457,11 @@ function ensureLeaderWhenSeated(state: RoomState, user: UserRef): void {
   if (!state.leaderId && !isGuestUserId(user.id)) setLeader(state, user);
 }
 
-/** Letters only, minus the look-alikes i, l and o, so codes are easy to type from in-game chat. */
-const ROOM_CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz";
+/**
+ * Consonants only, so the in-game chat filter never censors a shared code; no l, which looks like 1.
+ * Older codes hold vowels and digits, so validators must keep accepting them.
+ */
+const ROOM_CODE_ALPHABET = "bcdfghjkmnpqrstvwxyz";
 /** How many codes a new room tries before giving up. */
 export const ROOM_CODE_ATTEMPTS = 5;
 
