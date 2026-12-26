@@ -369,21 +369,25 @@ function drawSpots(
     const isPending = !spot.occupant && Boolean(spot.pendingOffer);
     const tag = toGlyphText(spot.label, 12, `SPOT ${i + 1}`);
     const waiters = spotWaiters[i] ?? [];
-    const chips = waiters.slice(0, MAX_VISUAL_SPOT_WAITERS);
-    const extra = waiters.length - chips.length;
-    const chipsW = chips.length * chipW + (extra > 0 ? 24 : 0) + (chips.length ? 4 : 0);
-    // Chips stack crown, avatar and rank pill around their centre line
-    const chipTop = chips.some((c) => c.entry.user.id === state.leaderId) ? chipR + 10 : chipR + 4;
-    const chipsH = chips.length ? chipTop + 15 : 0;
 
     const ign = user ? displayName(user, `P${i + 1}`) : "";
     const main = !user ? `${tag} · OPEN` : isPending ? `OFFERED: ${ign}` : ign;
 
-    const layout = (compact: boolean) => {
-      const mainScale = compact ? 0.72 : !user ? 0.88 : isPending ? 0.96 : 1.32;
+    // Tier 0 is full size, 1 a one-line pill, 2 also folds the waiter chips into "+N"
+    const layout = (tier: number) => {
+      const compact = tier > 0;
+      const chips = tier < 2 ? waiters.slice(0, MAX_VISUAL_SPOT_WAITERS) : [];
+      const extra = waiters.length - chips.length;
+      const chipsW = chips.length * chipW + (extra > 0 ? 24 : 0) + (waiters.length ? 4 : 0);
+      // Chips stack crown, avatar and rank pill around their centre line
+      const chipTop = chips.some((c) => c.entry.user.id === state.leaderId) ? chipR + 10 : chipR + 4;
+      const chipsH = chips.length ? chipTop + 15 : 0;
+      // Crowded boards get tighter pills, or their labels run out of room
+      const mainScale = compact ? 0.72 : !user ? (dense ? 0.8 : 0.88) : isPending ? (dense ? 0.86 : 0.96) : dense ? 1.15 : 1.32;
       const twoLines = Boolean(user) && !compact;
-      const pillH = twoLines ? 35 : compact ? 22 : 24;
-      const pillW = Math.ceil(Math.max(textWidth(main, mainScale), twoLines ? textWidth(tag, 0.76) : 0)) + 31;
+      const tagScale = dense ? 0.68 : 0.76;
+      const pillH = twoLines ? (dense ? 31 : 35) : compact ? 22 : 24;
+      const pillW = Math.ceil(Math.max(textWidth(main, mainScale), twoLines ? textWidth(tag, tagScale) : 0)) + 31;
       const w = pillW + chipsW;
       const h = Math.max(pillH, chipsH);
       let candidates: Array<readonly [number, number]>;
@@ -403,14 +407,12 @@ function drawSpots(
         ];
       }
       const placed = placeBox(w, h, candidates, user ? [cx, cy] : [px, py], taken, bounds);
-      return { ...placed, mainScale, twoLines, pillH, pillW };
+      return { ...placed, mainScale, tagScale, twoLines, pillH, pillW, chips, extra, chipTop, chipsH };
     };
-    let fit = layout(false);
-    if (!fit.free) {
-      const compact = layout(true);
-      if (compact.free) fit = compact;
-    }
-    const { box: at, mainScale, twoLines, pillH, pillW } = fit;
+    // The last tier is kept even without free room: it covers the least
+    let fit = layout(0);
+    for (let tier = 1; !fit.free && tier <= 2; tier++) fit = layout(tier);
+    const { box: at, mainScale, tagScale, twoLines, pillH, pillW, chips, extra, chipTop, chipsH } = fit;
     const pillY = at.y + (at.h - pillH) / 2;
     taken.push(at);
 
@@ -448,8 +450,8 @@ function drawSpots(
       `<g data-spot="${i}" data-state="${kind}" data-label="${main}" data-tag="${tag}" data-box="${[at.x, at.y, at.w, at.h].map((v) => v.toFixed(1)).join(" ")}">
         <rect x="${at.x.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="${pillH}" rx="${twoLines ? 8 : 10}" fill="#0d0f16" fill-opacity="${user ? 0.92 : 0.78}" stroke="${stroke}" stroke-width="1.3"${user ? "" : ' stroke-dasharray="4 3"'}/>
         ${drawSpotBadge(at.x + 13, pillY + pillH / 2, 9.5, i)}
-        ${drawVectorText(main, textX, pillY + (twoLines ? 12.5 : pillH / 2), mainScale, mainColor, 2.1, "left")}
-        ${twoLines ? drawVectorText(tag, textX, pillY + 26.5, 0.76, "#aab3c5", 1.9, "left") : ""}
+        ${drawVectorText(main, textX, pillY + (twoLines ? (dense ? 11 : 12.5) : pillH / 2), mainScale, mainColor, 2.1, "left")}
+        ${twoLines ? drawVectorText(tag, textX, pillY + (dense ? 24 : 26.5), tagScale, "#aab3c5", 1.9, "left") : ""}
       </g>`
     );
 
@@ -490,7 +492,7 @@ function drawSpots(
 }
 
 const DOCK_SLOTS_X = 49; // right of the "ANY" tag
-const DOCK_MIN_SCALE = 0.62; // smaller names are unreadable on a phone, so truncate instead
+const DOCK_MIN_SCALE = 0.5; // fits a full 12-character IGN in the narrowest slot, on the 480px card
 
 function drawDock(
   state: RoomState,
@@ -512,12 +514,11 @@ function drawDock(
   // Waiters share whatever "ANY", "+N" and the occupancy pill leave free
   const slotsW = occupancyX - 4 - startX - (dockOverflow > 0 ? 36 : 0);
   const slotW = Math.min(96, Math.floor(slotsW / Math.max(1, dock.length)));
-  const nameChars = Math.floor((slotW - 4) / (9.2 * DOCK_MIN_SCALE));
   dock.forEach((waiter: RankedWaiter, idx) => {
     const { user } = waiter.entry;
     const slotX = startX + idx * slotW;
     const ax = slotX + slotW / 2;
-    const avCy = box.y + 19;
+    const avCy = box.y + 20;
     const av = drawCircularAvatar(
       images,
       `qav-${idx}`,
@@ -531,7 +532,6 @@ function drawDock(
     );
     defs.push(av.defs);
     const name = displayName(user, "PLAYER");
-    const shown = name.slice(0, nameChars).trim();
     const rankLabel = `#${waiter.rank}`;
     const rankW = textWidth(rankLabel, 0.6) + 4;
     const color = idx === 0 ? "#ffd156" : "#d3d8e2";
@@ -539,7 +539,7 @@ function drawDock(
       `<g data-dock-rank="${waiter.rank}" data-label="${rankLabel} ${name}" data-slot="${slotX} ${box.y} ${slotW} ${box.h}">${av.body}${drawVerifiedRing(user, ax, avCy, 13)}
         <rect x="${(ax - rankW / 2).toFixed(1)}" y="${avCy + 6}" width="${rankW.toFixed(1)}" height="10" rx="4" fill="#0d0f16" stroke="#59627a" stroke-width="0.8"/>
         ${drawVectorText(rankLabel, ax, avCy + 11, 0.6, color, 2.1)}
-        <g data-dock-name="${shown}">${drawVectorText(shown, ax, box.y + 45, fitTextScale(shown, slotW - 4, 0.82, DOCK_MIN_SCALE), color, 2)}</g></g>`
+        <g data-dock-name="${name}">${drawVectorText(name, ax, box.y + 46, fitTextScale(name, slotW - 4, 0.82, DOCK_MIN_SCALE), color, 2)}</g></g>`
     );
   });
 

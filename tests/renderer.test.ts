@@ -722,9 +722,34 @@ describe("tight mobile-first canvas", () => {
     expectClearMap(buildTacticalCardSvg(room, new Map(), {}));
   });
 
+  // Bit i of "offers" turns spot i's occupant into a pending offer; each fixture once overlapped
+  it.each([
+    ["pd3", 48],
+    ["dv2", 64],
+    ["tomb", 64],
+    ["rotting2", 48]
+  ] as const)("keeps 8-spot %s clear with pending offers and spot waiters", (slug, offers) => {
+    const room = busyRoom(slug);
+    room.spots = parseCustomPlatforms("Top 1, Top 2, Top 3, Top 4, Top 5, Top 6, Mid, Bot", resolvePreset(slug)!).map((p, index) => {
+      const offered = Boolean((offers >> index) & 1);
+      return {
+        ...p,
+        index,
+        occupant: offered ? null : named(index),
+        seatedAt: offered ? null : 1000,
+        pendingOffer: offered ? { user: named(index), offeredAt: 1000, expiresAt: 9000 } : null
+      };
+    });
+    room.queue = Array.from({ length: 24 }, (_, i) => ({ user: named(20 + i), joinedAt: i, preferredSpots: [i % 8] }));
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+    expect(rects(svg, /data-box="([^"]+)"/g)).toHaveLength(8);
+    expectClearMap(svg);
+  });
+
   it("fits 5 dock waiters, a two-digit overflow and occupancy on the 480px canvas", () => {
     const room = busyRoom("rotting2");
     room.queue = Array.from({ length: 17 }, (_, i) => ({ user: named(20 + i), joinedAt: i }));
+    room.leaderId = room.queue[0]!.user.id;
     const svg = buildTacticalCardSvg(room, new Map(), {});
     const dock = svg.slice(svg.indexOf('id="queue-dock"'));
     const slots = rects(dock, /data-slot="([^"]+)"/g);
@@ -738,15 +763,20 @@ describe("tight mobile-first canvas", () => {
     all.forEach((a, i) => all.slice(i + 1).forEach((b) => expect(hit(a, b)).toBe(false)));
     expect(all.at(-1)![0] + all.at(-1)![2]).toBeLessThanOrEqual(473);
 
-    // Every drawn name stays inside its own slot
+    // The leader's crown (path top 1.5, stroke 1) stays inside the dock
+    const crownY = Number(/translate\([\d.]+ ([\d.]+)\) scale\(0\.75\)">\s*<path d="M1 10/.exec(dock)![1]);
+    expect(crownY + (1.5 - 0.5) * 0.75).toBeGreaterThanOrEqual(slots[0]![1]);
+
+    // Every full 12-character name stays inside its own slot
     const names = Array.from(dock.matchAll(/data-dock-name="[^"]*">(.*?)<\/g><\/g>/gs), (m) => m[1]!);
     expect(names).toHaveLength(5);
     names.forEach((glyphs, i) => {
       const [x, , w] = slots[i]!;
       const drawn = Array.from(glyphs.matchAll(/translate\(([\d.]+) [\d.]+\) scale\(([\d.]+)\)/g), (m) => [Number(m[1]), Number(m[2])]);
-      expect(drawn.length).toBeGreaterThan(5);
+      expect(drawn).toHaveLength(12);
+      expect(dock).toContain('data-dock-name="' + named(20 + i).name + '"');
       for (const [gx, scale] of drawn) {
-        expect(scale!).toBeGreaterThanOrEqual(0.62);
+        expect(scale!).toBeGreaterThanOrEqual(0.5);
         expect(gx!).toBeGreaterThanOrEqual(x);
         expect(gx! + 9.2 * scale!).toBeLessThanOrEqual(x + w);
       }
