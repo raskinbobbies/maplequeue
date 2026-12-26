@@ -28,6 +28,7 @@ describe("MapRoomDO spot offer expiry", () => {
   let deleteStatus: number;
   let unarchives: number;
   let archived: boolean;
+  let duringUnarchive: () => unknown;
 
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -39,6 +40,7 @@ describe("MapRoomDO spot offer expiry", () => {
     deleteStatus = 204;
     unarchives = 0;
     archived = false;
+    duringUnarchive = () => {};
     const archivedError = () => Response.json({ code: 50083 }, { status: 400 });
     const failure = (status: number) => Response.json({ retry_after: 30 }, { status });
     vi.stubGlobal(
@@ -55,6 +57,7 @@ describe("MapRoomDO spot offer expiry", () => {
           if (body.archived === false) {
             unarchives += 1;
             archived = false;
+            await duringUnarchive();
             return Response.json({});
           }
           if (typeof body.content === "string" && body.content.startsWith("⏰")) {
@@ -90,7 +93,8 @@ describe("MapRoomDO spot offer expiry", () => {
       while (background.length) await Promise.all(background.splice(0));
     };
     let seq = 0;
-    const command = async (cmd: Record<string, unknown>) => {
+    // Does not flush, so it can run while a sync is in flight
+    const post = async (cmd: Record<string, unknown>) => {
       const res = await room.fetch(
         new Request("https://room.internal/command", {
           method: "POST",
@@ -98,6 +102,9 @@ describe("MapRoomDO spot offer expiry", () => {
         })
       );
       expect(((await res.json()) as { ok: boolean }).ok).toBe(true);
+    };
+    const command = async (cmd: Record<string, unknown>) => {
+      await post(cmd);
       await flush();
     };
     const state = async () => {
@@ -121,7 +128,7 @@ describe("MapRoomDO spot offer expiry", () => {
     await command({ type: "fill", spotIndex: 1, targetUserId: OFFERED, actor: leader, isMod: false });
 
     const rows = (table: string) => db.sql.exec(`SELECT * FROM ${table}`).toArray();
-    return { db, room, alarms, flush, command, state, rows, leader };
+    return { db, room, alarms, flush, post, command, state, rows, leader };
   }
 
   it("keeps the spot open, pings a Discord Leader once on alarm, and deletes the ping later", async () => {
@@ -310,6 +317,33 @@ describe("MapRoomDO spot offer expiry", () => {
     await wake(room, EXPIRY + EXPIRY_PING_MAX_AGE_MS);
     expect(noticeAttempts).toBe(1);
     expect(room.rows("pending_expiry_pings")).toEqual([]);
+  });
+
+  it.each(["pass_leader", "step_down_leader"])(
+    "rechecks the Leader after unarchiving when %s lands meanwhile",
+    async (type) => {
+      const next = "323456789012345678";
+      const room = await setup();
+      await room.command({ type: "join", actor: { id: next, name: "Next", avatar: null } });
+      archived = true;
+      duringUnarchive = () => room.post({ type, targetUserId: next, actor: room.leader, isMod: false });
+      vi.setSystemTime(EXPIRY);
+      await room.state();
+      expect(notices.map((n) => n.allowed_mentions.users)).toEqual(type === "pass_leader" ? [[next]] : []);
+      expect(room.rows("pending_expiry_pings")).toEqual([]);
+    }
+  );
+
+  it("does not retry after an unarchive that outlasts the deadline", async () => {
+    const room = await setup();
+    archived = true;
+    duringUnarchive = () => vi.setSystemTime(EXPIRY + EXPIRY_PING_MAX_AGE_MS);
+    vi.setSystemTime(EXPIRY);
+    await room.state();
+    expect(unarchives).toBe(1);
+    expect(noticeAttempts).toBe(1);
+    expect(room.rows("pending_expiry_pings")).toEqual([]);
+    expect(room.rows("pending_deletes")).toEqual([]);
   });
 
   it("boots a deployed database that has neither new table", async () => {

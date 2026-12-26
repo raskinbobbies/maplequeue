@@ -892,30 +892,34 @@ export class MapRoomDO extends DurableObject<Env> {
 
     for (const ping of due) {
       if (Date.now() < this.getBlockedUntil()) return;
-      const latest = this.loadState();
-      const spot = latest?.spots[ping.spot_index];
-      // "The spot is open again" must still be true when it arrives, and someone must be leading
-      if (
-        Date.now() >= ping.expires_at ||
-        latest?.roomId !== ping.room_id ||
-        latest.status !== "active" ||
-        !latest.leaderId ||
-        !spot ||
-        spot.occupant ||
-        spot.pendingOffer
-      ) {
-        drop(ping.id);
-        continue;
-      }
-      // Built at send time, so a retry reaches whoever leads now
-      const mentionId = /^\d{15,22}$/.test(latest.leaderId) ? latest.leaderId : null;
-      const leaderName = latest.leader?.ign || latest.leader?.name || latest.leaderName || "";
-      const leader = mentionId ? `<@${mentionId}>` : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
-      const content = `⏰ ${leader} — **${ping.offered_name}** didn't claim **${spot.index + 1} · ${sanitizeLabel(spot.label, 24)}** in time. The spot is open again.`;
+      // Runs again for the retry after an unarchive, which can outlast the deadline or the Leader
+      const send = async (): Promise<string | null> => {
+        const latest = this.loadState();
+        const spot = latest?.spots[ping.spot_index];
+        // "The spot is open again" must still be true when it arrives, and someone must be leading
+        if (
+          Date.now() >= ping.expires_at ||
+          latest?.roomId !== ping.room_id ||
+          latest.status !== "active" ||
+          !latest.leaderId ||
+          !spot ||
+          spot.occupant ||
+          spot.pendingOffer
+        ) {
+          return null;
+        }
+        const mentionId = /^\d{15,22}$/.test(latest.leaderId) ? latest.leaderId : null;
+        const leaderName = latest.leader?.ign || latest.leader?.name || latest.leaderName || "";
+        const leader = mentionId ? `<@${mentionId}>` : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
+        const content = `⏰ ${leader} — **${ping.offered_name}** didn't claim **${spot.index + 1} · ${sanitizeLabel(spot.label, 24)}** in time. The spot is open again.`;
+        return this.discord.sendNotice(ping.channel_id, content, mentionId ? [mentionId] : [], ping.id);
+      };
       try {
-        const messageId = await this.withUnarchive(ping.channel_id, () =>
-          this.discord.sendNotice(ping.channel_id, content, mentionId ? [mentionId] : [], ping.id)
-        );
+        const messageId = await this.withUnarchive(ping.channel_id, send);
+        if (messageId === null) {
+          drop(ping.id);
+          continue;
+        }
         this.ctx.storage.transactionSync(() => {
           drop(ping.id);
           this.ctx.storage.sql.exec(
