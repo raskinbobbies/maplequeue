@@ -428,7 +428,7 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     // Verified BoboPotato adopts their guest seat in place, preserving seatedAt!
     const adopted = adoptGuestSeat(
       room,
-      { id: "web_bobo", name: "BoboPotato", ign: "BoboPotato", avatar: null, verified: true },
+      { id: "web_bobo", name: "BoboPotato", ign: "BoboPotato", avatar: null, verified: true, verifiedWorld: "Windia" },
       1300
     );
     expect(adopted?.ok).toBe(true);
@@ -805,5 +805,52 @@ describe("recent players of the map", () => {
 
     // A recent player who left can still be handed the role
     expect(mustOk(passLeader(room, "555", "1", false, 2300)).leader).toMatchObject({ id: "555", verified: true });
+  });
+});
+
+describe("cross-world and cross-device verified identity", () => {
+  const verified = (id: string, ign: string, world: "Windia" | "Zenith" = "Windia"): UserRef => ({
+    id,
+    name: ign,
+    ign,
+    avatar: null,
+    verified: true,
+    verifiedWorld: world
+  });
+
+  it("gives a Zenith proof no guest seat or badge in a Windia room", () => {
+    const guest = { id: "guest_bobo", name: "Bobo", ign: "Bobo", avatar: null };
+    const room = mustOk(addGuestPlayer(makeRoom(), guest, 1, "1", false, 2000));
+    const zenith = verified("555", "Bobo", "Zenith");
+    expect(adoptGuestSeat(room, zenith, 2100)).toBeNull();
+    const joined = mustOk(joinQueue(room, zenith, 2200));
+    expect(joined.spots[1]?.occupant?.id).toBe("guest_bobo");
+    expect(joined.queue[0]?.user.verified).toBeUndefined();
+    expect(joined.recentPlayers?.[0]?.verified).toBeUndefined();
+    expect(mustOk(claimLeader(room, zenith, true, 2300)).leader?.verified).toBeUndefined();
+  });
+
+  it("holds one place per verified character and lets either device leave it", () => {
+    const web = verified("web_alpha", "Alpha");
+    const discord = verified("555", "ALPHA");
+    const queued = mustOk(joinQueue(makeRoom(), web, 2000));
+    expect(joinQueue(queued, discord, 2100)).toEqual({
+      ok: false,
+      error: "You are already #1 in the waitlist from another device."
+    });
+    const offered = mustOk(offerSpot(queued, 1, "1", false, 2200, "web_alpha"));
+    const seated = mustOk(claimSpot(offered, 1, web, false, 2300));
+    for (const room of [offered, seated]) {
+      expect(joinQueue(room, discord, 2400)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/^You are already on \*\*2 · .+\*\* from another device\.$/)
+      });
+    }
+    // Only a proof for this room's world reaches the other device's entry
+    for (const actor of ["555", { id: "555", ign: "Alpha" }, verified("555", "Alpha", "Zenith")]) {
+      expect(leaveRoom(seated, actor, 2500).ok).toBe(false);
+    }
+    expect(mustOk(leaveRoom(seated, discord, 2500)).spots[1]?.occupant).toBeNull();
+    expect(mustOk(leaveRoom(queued, discord, 2500)).queue).toHaveLength(0);
   });
 });

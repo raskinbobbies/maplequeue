@@ -45,7 +45,9 @@ export interface CreateRoomInput {
   status?: "opening" | "active";
 }
 
-function normalizeUser(user: UserRef): UserRef {
+/** Cleans a user for one room; proof from the other world carries no badge or privilege there. */
+function normalizeUser(user: UserRef, world: World): UserRef {
+  const proofApplies = !user.verifiedWorld || user.verifiedWorld === world;
   const ign = user.ign ? sanitizeLabel(user.ign, 16) || null : null;
   const maplePhotoUrl = isAllowedClassicRankPhotoUrl(user.maplePhotoUrl)
     ? user.maplePhotoUrl
@@ -56,8 +58,8 @@ function normalizeUser(user: UserRef): UserRef {
     avatar: validateAvatarHash(user.avatar),
     ...(ign ? { ign } : {}),
     ...(maplePhotoUrl ? { maplePhotoUrl } : {}),
-    ...(user.verified ? { verified: true } : {}),
-    ...(user.verified && user.verifiedWorld ? { verifiedWorld: user.verifiedWorld } : {}),
+    ...(user.verified && proofApplies ? { verified: true } : {}),
+    ...(user.verified && proofApplies && user.verifiedWorld ? { verifiedWorld: user.verifiedWorld } : {}),
     ...(user.world ? { world: user.world } : {})
   };
 }
@@ -296,9 +298,31 @@ export function syncLeader(state: RoomState): void {
   state.leaderName = next.ign || next.name;
 }
 
+/** The entry this verified character already holds under another device's ID. */
+export function findVerifiedTwin(state: RoomState, actor: LeaderActor): UserRef | null {
+  if (typeof actor === "string" || !actor.ign) return null;
+  if (actor.verified !== true || actor.verifiedWorld !== state.world) return null;
+  const ign = actor.ign.toLowerCase();
+  const same = (u: UserRef | null | undefined): boolean =>
+    Boolean(
+      u &&
+        u.id !== actor.id &&
+        u.verified &&
+        u.verifiedWorld === state.world &&
+        u.ign?.toLowerCase() === ign
+    );
+  return (
+    state.spots.find((s) => same(s.occupant))?.occupant ??
+    state.spots.find((s) => same(s.pendingOffer?.user))?.pendingOffer?.user ??
+    state.queue.find((q) => same(q.user))?.user ??
+    null
+  );
+}
+
 function formatUserMention(user: { id: string; name?: string; ign?: string | null }): string {
-  if (isGuestUserId(user.id)) {
-    const label = user.ign || user.name || user.id.replace(/^guest_/, "");
+  // Only Discord IDs can be mentioned
+  if (isGuestUserId(user.id) || isIgnUserId(user.id) || user.id.startsWith("web_")) {
+    const label = user.ign || user.name || user.id.replace(/^(guest|ign|web)_/, "");
     return `**${label}**`;
   }
   return `<@${user.id}>`;
@@ -465,7 +489,7 @@ export function createRoom(input: CreateRoomInput): RoomState {
   if (spots.length === 0) {
     throw new Error("At least one platform is required");
   }
-  const creator = normalizeUser(input.creator);
+  const creator = normalizeUser(input.creator, input.world);
   return {
     roomId: input.roomId,
     guildId: input.guildId,
@@ -536,7 +560,7 @@ export function joinQueue(
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
   }
-  const user = normalizeUser(rawUser);
+  const user = normalizeUser(rawUser, state.world);
   const seated = state.spots.find((s) => s.occupant?.id === user.id);
   if (seated) {
     return { ok: false, error: `You are already on **${seated.index + 1} · ${seated.label}**.` };
@@ -551,6 +575,20 @@ export function joinQueue(
   const qIdx = state.queue.findIndex((q) => q.user.id === user.id);
   if (qIdx !== -1) {
     return { ok: false, error: `You are already **#${qIdx + 1}** in the waitlist.` };
+  }
+  // One verified character holds one place, whichever device it came from
+  const twin = findVerifiedTwin(state, user);
+  if (twin) {
+    const held = state.spots.find(
+      (s) => s.occupant?.id === twin.id || s.pendingOffer?.user.id === twin.id
+    );
+    const rank = state.queue.findIndex((q) => q.user.id === twin.id) + 1;
+    return {
+      ok: false,
+      error: held
+        ? `You are already on **${held.index + 1} · ${held.label}** from another device.`
+        : `You are already #${rank} in the waitlist from another device.`
+    };
   }
 
   const adopted = adoptGuestSeat(state, rawUser, now);
@@ -594,8 +632,11 @@ export function adoptGuestSeat(
   now: number
 ): MutationResult | null {
   if (state.status !== "active") return null;
-  const actor = normalizeUser(rawActor);
-  if (!actor.verified || !actor.ign || isGuestUserId(actor.id)) return null;
+  const actor = normalizeUser(rawActor, state.world);
+  if (!actor.verified || actor.verifiedWorld !== state.world || !actor.ign || isGuestUserId(actor.id)) {
+    return null;
+  }
+  if (findVerifiedTwin(state, actor)) return null;
   if (
     state.spots.some((s) => s.occupant?.id === actor.id || s.pendingOffer?.user.id === actor.id) ||
     state.queue.some((q) => q.user.id === actor.id)
@@ -724,7 +765,7 @@ export function offerSpot(
   if (spot.pendingOffer && now < spot.pendingOffer.expiresAt) {
     return {
       ok: false,
-      error: `**${spot.index + 1} · ${spot.label}** is already offered to <@${spot.pendingOffer.user.id}>.`
+      error: `**${spot.index + 1} · ${spot.label}** is already offered to ${formatUserMention(spot.pendingOffer.user)}.`
     };
   }
 
@@ -778,7 +819,7 @@ export function offerSpot(
     ok: true,
     state: next,
     visualChanged: true,
-    reply: `Offered **${nextSpot.index + 1} · ${nextSpot.label}** to <@${entry.user.id}> (3 min to claim).`,
+    reply: `Offered **${nextSpot.index + 1} · ${nextSpot.label}** to ${formatUserMention(entry.user)} (3 min to claim).`,
     promoted: {
       user: entry.user,
       spotIndex: nextSpot.index,
@@ -822,12 +863,12 @@ export function claimSpot(
     return { ok: false, error: "That spot offer has expired." };
   }
 
-  const actor = normalizeUser(rawActor);
+  const actor = normalizeUser(rawActor, state.world);
   const isOfferedUser = offer.user.id === actor.id;
   if (!isOfferedUser && !canManageRoom(state, actor, isMod)) {
     return {
       ok: false,
-      error: `This spot is reserved for <@${offer.user.id}> to claim.`
+      error: `This spot is reserved for ${formatUserMention(offer.user)} to claim.`
     };
   }
 
@@ -847,7 +888,7 @@ export function claimSpot(
     visualChanged: true,
     reply: isOfferedUser
       ? `Claimed **${nextSpot.index + 1} · ${nextSpot.label}**! Good luck grinding.`
-      : `Seated <@${seatedUser.id}> on **${nextSpot.index + 1} · ${nextSpot.label}**.`
+      : `Seated ${formatUserMention(seatedUser)} on **${nextSpot.index + 1} · ${nextSpot.label}**.`
   };
 }
 
@@ -880,7 +921,7 @@ export function seatOrMoveUser(
     if (dest.pendingOffer && now < dest.pendingOffer.expiresAt) {
       return {
         ok: false,
-        error: `**${dest.index + 1} · ${dest.label}** has a pending offer for <@${dest.pendingOffer.user.id}>. Remove it first.`
+        error: `**${dest.index + 1} · ${dest.label}** has a pending offer for ${formatUserMention(dest.pendingOffer.user)}. Remove it first.`
       };
     }
     const displaced = dest.occupant;
@@ -939,7 +980,7 @@ export function seatOrMoveUser(
   const where = `**${dest.index + 1} · ${dest.label}**`;
   const seatedText = isGuest
     ? `Seated ${formatUserMention(targetUser)} on ${where}.`
-    : `Seated <@${targetUser.id}> directly on ${where}.`;
+    : `Seated ${formatUserMention(targetUser)} directly on ${where}.`;
   return {
     ok: true,
     state: next,
@@ -1033,7 +1074,7 @@ export function addGuestPlayer(
   if (!canManageRoom(state, actorId, isMod)) {
     return { ok: false, error: "Only the Party Leader or a Mod can add in-game players." };
   }
-  const guest = normalizeUser(rawGuest);
+  const guest = normalizeUser(rawGuest, state.world);
   const ignLower = (guest.ign || guest.name).toLowerCase();
   const matchesUser = (u: UserRef | null | undefined): boolean =>
     Boolean(u && (u.id === guest.id || (u.ign && u.ign.toLowerCase() === ignLower)));
@@ -1113,11 +1154,14 @@ export function addGuestPlayer(
   };
 }
 
-export function leaveRoom(state: RoomState, userId: string, now: number): StateOutcome {
+/** A verified caller with no entry of their own leaves the one their other device made. */
+export function leaveRoom(state: RoomState, actor: LeaderActor, now: number): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
   }
   const next = cloneState(state);
+  const ownId = actorUserId(actor);
+  const userId = findRoomUser(next, ownId) ? ownId : (findVerifiedTwin(next, actor)?.id ?? ownId);
   const kept = next.leaderId === userId ? " You're still Party Leader." : "";
   const seated = next.spots.find((s) => s.occupant?.id === userId);
   if (seated) {
@@ -1196,7 +1240,7 @@ export function removeUser(
     }
     const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
     if (offered) {
-      done.push(`Cancelled <@${targetUserId}>'s offer on **${offered.index + 1} · ${offered.label}**.`);
+      done.push(`Cancelled ${formatUserMention(offered.pendingOffer!.user)}'s offer on **${offered.index + 1} · ${offered.label}**.`);
       offered.pendingOffer = null;
       platformChanged = true;
     }
@@ -1263,7 +1307,7 @@ export function passLeader(
     }
     user = { ...known };
   } else {
-    user = normalizeUser(target);
+    user = normalizeUser(target, state.world);
     const entry = findRoomUser(next, user.id);
     if (entry) {
       carryProof(entry, user);
@@ -1326,7 +1370,7 @@ export function claimLeader(
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
   }
-  const actor = normalizeUser(rawActor);
+  const actor = normalizeUser(rawActor, state.world);
   // Taking over from an active Leader is a timed request they can decline
   if (!isMod && state.leaderId) return requestLeader(state, actor, now);
   if (!isMod && !findRoomUser(state, actor.id)) {
@@ -1508,13 +1552,13 @@ export function editSpots(
     if (removed.occupant) {
       return {
         ok: false,
-        error: `Move or remove <@${removed.occupant.id}> off **Spot ${removed.index + 1}** before reducing the map to ${bounded.length} spots.`
+        error: `Move or remove ${formatUserMention(removed.occupant)} off **Spot ${removed.index + 1}** before reducing the map to ${bounded.length} spots.`
       };
     }
     if (removed.pendingOffer) {
       return {
         ok: false,
-        error: `Cancel <@${removed.pendingOffer.user.id}>'s offer on **Spot ${removed.index + 1}** before reducing the map to ${bounded.length} spots.`
+        error: `Cancel ${formatUserMention(removed.pendingOffer.user)}'s offer on **Spot ${removed.index + 1}** before reducing the map to ${bounded.length} spots.`
       };
     }
   }
@@ -1653,7 +1697,7 @@ export function refreshUserInRoom(
   now: number
 ): MutationResult | null {
   if (state.status !== "active") return null;
-  const actor = normalizeUser(rawActor);
+  const actor = normalizeUser(rawActor, state.world);
   const next = cloneState(state);
   let changed = false;
   let visualChanged = false;

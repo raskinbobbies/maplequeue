@@ -123,6 +123,8 @@ export type RoomCommand =
       roomId: string;
       sourceMessageId?: string;
       actorId: string;
+      /** Live-checked identity, to leave an entry made on another device. */
+      actor?: LeaderActor;
     }
   | {
       type: "fill";
@@ -2633,7 +2635,7 @@ export class MapRoomDO extends DurableObject<Env> {
         outcome = updateQueuePreference(current, cmd.actorId, cmd.preferredSpots, now);
         break;
       case "leave":
-        outcome = leaveRoom(current, cmd.actorId, now);
+        outcome = leaveRoom(current, cmd.actor ?? cmd.actorId, now);
         break;
       case "fill":
         outcome = offerSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now, cmd.targetUserId);

@@ -20,6 +20,7 @@ import {
   canManageRoom,
   ETA_FORBIDDEN_ERROR,
   ETA_STALE_ERROR,
+  findVerifiedTwin,
   formatLeavingIn,
   ignLeaderId,
   isIgnUserId,
@@ -659,6 +660,13 @@ const ERROR_STATUS = new Map<string, number>([
   [LEADER_CLAIM_PENDING_ERROR, 409]
 ]);
 
+/** `Number(null)` and `Number("")` are 0, so blanks are rejected explicitly. */
+function hasInvalidCoords(spots: ReadonlyArray<{ x?: unknown; y?: unknown } | null>): boolean {
+  return spots.some((s) =>
+    [s?.x, s?.y].some((v) => v === null || v === "" || !Number.isFinite(Number(v)))
+  );
+}
+
 function extractBearerToken(request: Request, url: URL): string | null {
   const auth = request.headers.get("Authorization");
   if (auth && auth.startsWith("Bearer ")) {
@@ -1251,6 +1259,9 @@ export async function handleWebApiRequest(
         : providedSpots.length > 0
           ? providedSpots
           : preset?.spots ?? [];
+    if (hasInvalidCoords(spots)) {
+      return jsonWithCors(request, { ok: false, error: "Invalid spot coordinates." }, 400);
+    }
     if (spots.length === 0) {
       return jsonWithCors(
         request,
@@ -1536,7 +1547,7 @@ export async function handleWebApiRequest(
           avatar: null,
           ign: nextIgn,
           maplePhotoUrl: nextPhoto,
-          ...(ownership.verified ? { verified: true } : {})
+          ...(ownership.verified ? { verified: true, verifiedWorld: state.world } : {})
         };
         reissueToken = true;
       } else {
@@ -1591,12 +1602,13 @@ export async function handleWebApiRequest(
         avatar: null,
         ign: sanitizeLabel(rawIgn, 16) || null,
         maplePhotoUrl: body.actor?.maplePhotoUrl ?? null,
-        ...(ownership.verified ? { verified: true } : {})
+        ...(ownership.verified ? { verified: true, verifiedWorld: state.world } : {})
       };
     } else if (
       liveClaim &&
-      !SESSION_ONLY.includes(body.action ?? "") &&
-      isRoomLeader(state, { id: "", ...liveClaim })
+      ((!SESSION_ONLY.includes(body.action ?? "") && isRoomLeader(state, { id: "", ...liveClaim })) ||
+        // A device refused a second join still has to be able to leave the first
+        (body.action === "leave" && findVerifiedTwin(state, { id: "", ...liveClaim })))
     ) {
       actor = {
         id: `web_${crypto.randomUUID().slice(0, 12)}`,
@@ -1621,6 +1633,16 @@ export async function handleWebApiRequest(
     // Stored entries only gain a verified world from a live check of their own IGN
     if (liveClaim && actor.ign?.toLowerCase() === liveClaim.ign.toLowerCase()) {
       actor = { ...actor, verified: true, verifiedWorld: state.world };
+    }
+    // A Discord-issued session carries no world, so re-check its proof before it takes a place
+    if (
+      (body.action === "join" || body.action === "adopt_guest") &&
+      actor.verified &&
+      !actor.verifiedWorld &&
+      actor.ign &&
+      isVerifiedOwner(await lookupVerifiedIgn(env, actor.ign, state.world), `discord:${actor.id}`)
+    ) {
+      actor = { ...actor, verifiedWorld: state.world };
     }
     const authActor: UserRef = liveClaim ? { ...actor, ...liveClaim } : actor;
 
@@ -1668,7 +1690,8 @@ export async function handleWebApiRequest(
           type: "leave",
           interactionId,
           roomId: state.roomId,
-          actorId: actor.id
+          actorId: actor.id,
+          actor: authActor
         };
         break;
       case "fill":
@@ -1873,6 +1896,9 @@ export async function handleWebApiRequest(
       case "edit_spots":
         if (!Array.isArray(body.spots) || body.spots.length === 0) {
           return jsonWithCors(request, { ok: false, error: "Provide 1–8 spots." }, 400);
+        }
+        if (hasInvalidCoords(body.spots)) {
+          return jsonWithCors(request, { ok: false, error: "Invalid spot coordinates." }, 400);
         }
         cmd = {
           type: "edit_spots",

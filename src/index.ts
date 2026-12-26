@@ -1188,7 +1188,7 @@ async function buildSignedDiscordWebLink(
       name: actor.ign || actor.name,
       ign: actor.ign ?? null,
       photo: actor.maplePhotoUrl ?? null,
-      v: actor.verified ? 1 : 0,
+      v: actor.verified && actor.verifiedWorld === state.world ? 1 : 0,
       m: isMod ? 1 : 0,
       exp: Date.now() + WEB_TOKEN_TTL_MS
     },
@@ -1248,7 +1248,9 @@ async function handleComponent(
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
-      actorId: actor.id
+      actorId: actor.id,
+      // A verified IGN may also leave the entry it made on the Web
+      actor: (await requireLinkedActor(actor, env, interaction.guild_id)) ?? undefined
     });
     return ephemeralReply(res.reply);
   }
