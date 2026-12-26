@@ -1096,7 +1096,7 @@ describe("late Leader verification on GET", () => {
     const session = await signWebToken(
       {
         code: "abcd1234", doName: "web:abcd1234", r: "w_abcd1234", u: "42", name: "Alpha", ign: "Alpha",
-        photo: null, v: 0, m: 0, exp: Date.now() + 60_000
+        photo: "https://classicrank.com/photos/2.png", v: 0, m: 0, exp: Date.now() + 60_000
       },
       "secret"
     );
@@ -1119,6 +1119,7 @@ describe("late Leader verification on GET", () => {
     expect((await get("web:one", { Authorization: `Bearer ${session}` })).canManage).toBe(true);
     expect((await get("web:two")).canManage).toBe(true);
     const { state } = (await (await room().fetch("https://room.internal/state")).json()) as { state: RoomState };
+    // The session token carries an older portrait, which must not replace the board's
     expect(state.leader).toMatchObject({ name: "DiscordName", avatar, maplePhotoUrl: photo, verifiedWorld: "Windia" });
     expect(state.spots[0]?.occupant).toMatchObject({ avatar, maplePhotoUrl: photo });
   });

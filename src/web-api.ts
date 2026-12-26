@@ -460,7 +460,7 @@ async function persistLateLeaderProof(
         ...actor,
         name: leader?.name ?? actor.name,
         avatar: leader?.avatar ?? actor.avatar ?? null,
-        maplePhotoUrl: actor.maplePhotoUrl ?? leader?.maplePhotoUrl ?? null,
+        maplePhotoUrl: leader?.maplePhotoUrl ?? actor.maplePhotoUrl ?? null,
         verified: true,
         verifiedWorld: state.world
       }
