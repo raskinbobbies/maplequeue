@@ -380,11 +380,15 @@ function normalizeRoomState(raw: RoomState): RoomState {
 }
 
 const MAX_WEB_OWNERS_PER_IGN = 5;
+/** Within this long of posting or editing the board, assume it is still the newest message. */
+const STICKY_CHECK_THROTTLE_MS = 12_000;
 
 export class MapRoomDO extends DurableObject<Env> {
   private syncInFlight = false;
   private syncDirty = false;
   private stickyBumpRequested = false;
+  /** In memory only: an evicted DO starts at 0 and simply checks again. */
+  private lastBoardActivityAt = 0;
   private syncPromise: Promise<void> | null = null;
   private openingInteractionId: string | null = null;
   private openingPromise: Promise<RoomCommandResponse> | null = null;
@@ -1087,6 +1091,8 @@ export class MapRoomDO extends DurableObject<Env> {
               );
               this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
               stickyRepostRooms.add(ping.room_id);
+              // The ping now sits below the board, even if this loop ends before reposting it
+              this.lastBoardActivityAt = 0;
             } catch (err) {
               if (
                 err instanceof DiscordApiError &&
@@ -1218,30 +1224,29 @@ export class MapRoomDO extends DurableObject<Env> {
               liveBefore.roomId === entry.room_id &&
               liveBefore.messageId === entry.message_id;
 
-            let shouldStickyRepost = false;
-            if (isCurrentActiveBoard) {
-              if (this.stickyBumpRequested || stickyRepostRooms.has(entry.room_id)) {
-                shouldStickyRepost = true;
-              } else {
-                const latestMsgId = await this.discord.getLatestChannelMessageId(entry.channel_id);
-                if (latestMsgId !== null && latestMsgId !== entry.message_id) {
-                  shouldStickyRepost = true;
-                }
-              }
-            }
+            const forceRepost =
+              isCurrentActiveBoard &&
+              (this.stickyBumpRequested || stickyRepostRooms.has(entry.room_id));
+            const recentlyActive = Date.now() - this.lastBoardActivityAt < STICKY_CHECK_THROTTLE_MS;
+            const checkLatest = isCurrentActiveBoard && !forceRepost && !recentlyActive;
 
             // Render when reposting fresh board, or when visual state advanced (or missing attachment)
-            const needsRender =
-              snapshot.status === "active" &&
-              !imageOnCooldown &&
-              (shouldStickyRepost ||
-                snapshot.visualRevision > lastRenderedRev ||
-                !keepId ||
-                !keepFilename);
+            const canRender = snapshot.status === "active" && !imageOnCooldown;
+            const visualStale =
+              snapshot.visualRevision > lastRenderedRev || !keepId || !keepFilename;
+            const renderNow = canRender && (forceRepost || visualStale);
+            const [latestMsgId, earlyFile] = await Promise.all([
+              checkLatest ? this.discord.getLatestChannelMessageId(entry.channel_id) : null,
+              renderNow ? this.tryRenderBoardImage(snapshot) : undefined
+            ]);
+            const shouldStickyRepost =
+              forceRepost || (latestMsgId !== null && latestMsgId !== entry.message_id);
+            const needsRender = canRender && (shouldStickyRepost || visualStale);
 
-            let file: FileUpload | undefined;
+            let file = earlyFile;
             if (needsRender) {
-              file = await this.tryRenderBoardImage(snapshot);
+              // Only a board that just turned out to be scrolled up still needs its image
+              if (!renderNow) file = await this.tryRenderBoardImage(snapshot);
               const currentPendingRev = this.getPendingEditRevision(entry.message_id);
               if (currentPendingRev === null) {
                 continue;
@@ -1318,11 +1323,14 @@ export class MapRoomDO extends DurableObject<Env> {
                   }
                 });
 
+                this.lastBoardActivityAt = finishedAt;
                 this.stickyBumpRequested = false;
                 stickyRepostRooms.delete(entry.room_id);
                 skippedOnce.delete(oldMessageId);
                 if (posted.id !== oldMessageId) {
-                  await this.discord.deleteChannelMessage(entry.channel_id, oldMessageId);
+                  this.ctx.waitUntil(
+                    this.discord.deleteChannelMessage(entry.channel_id, oldMessageId).catch(() => {})
+                  );
                 }
                 continue;
               } catch (err) {
@@ -1424,9 +1432,17 @@ export class MapRoomDO extends DurableObject<Env> {
                   this.saveState(current);
                 }
               });
+              // A failed repost leaves the board scrolled up, so the next edit must check again
+              if (isCurrentActiveBoard && !shouldStickyRepost) this.lastBoardActivityAt = Date.now();
               skippedOnce.delete(entry.message_id);
             } catch (err) {
               if (err instanceof DiscordApiError && err.status === 404) {
+                // Deleted inside the throttle window: redo with the check, which can repost it
+                if (isCurrentActiveBoard && !forceRepost && recentlyActive) {
+                  this.lastBoardActivityAt = 0;
+                  this.syncDirty = true;
+                  continue;
+                }
                 this.ctx.storage.transactionSync(() => {
                   this.ctx.storage.sql.exec(
                     "DELETE FROM pending_edits WHERE message_id = ?",
@@ -2310,6 +2326,7 @@ export class MapRoomDO extends DurableObject<Env> {
     activeView.lastRenderedVisualRevision =
       postedWithImage && posted.attachmentId ? activeView.visualRevision : 0;
 
+    this.lastBoardActivityAt = finishedAt;
     const res: RoomCommandResponse = {
       ok: true,
       reply: `Opened **${activeView.mapName}** (Ch. ${activeView.ch} · ${activeView.world}).`
@@ -2411,6 +2428,7 @@ export class MapRoomDO extends DurableObject<Env> {
       cmd.canAttachFiles === false || (file && !postedWithImage)
         ? finishedAt + IMAGE_RETRY_COOLDOWN_MS
         : 0;
+    this.lastBoardActivityAt = finishedAt;
     const mutatedDuringPost = latest.revision !== existing.revision;
     const attached: RoomState = {
       ...latest,
