@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { clearClassicRankCache } from "../src/classicrank.ts";
 import worker from "../src/index.ts";
 import { createRoom, editSpots } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
@@ -388,5 +389,70 @@ describe("MapleLounge Web Queue API", () => {
     expect(parseCustomId("mq:launcher:attach")).toEqual({ roomId: "launcher", action: "attach" });
     expect(parseCustomId("mq:launcher:attach_modal")).toEqual({ roomId: "launcher", action: "attach_modal" });
     expect(parseCustomId("mq:w_ab12cd34:join")).toEqual({ roomId: "w_ab12cd34", action: "join" });
+  });
+});
+
+describe("MapleLounge ClassicRank endpoints", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearClassicRankCache();
+  });
+
+  const get = (path: string, env: Partial<Env>) =>
+    worker.fetch(
+      new Request(`https://queue.maplelounge.app/api/web/classicrank${path}`),
+      {
+        MAP_ROOMS: {
+          idFromName: (name: string) => name,
+          get: () => ({ fetch: async () => Response.json({}) })
+        },
+        ...env
+      } as unknown as Env,
+      { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
+    );
+
+  it("serves guild on single lookup, batch and roster with cache headers", async () => {
+    const keys: (string | null)[] = [];
+    const guild = { name: "Delulu", id: 7, emblem: null };
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      keys.push(new Headers(init?.headers).get("X-API-Key"));
+      const url = new URL(String(input));
+      if (url.pathname.includes("/guilds/")) {
+        if (url.pathname.endsWith("/Missing")) return new Response("no", { status: 404 });
+        if (url.pathname.endsWith("/Busy")) return new Response("no", { status: 429 });
+        return Response.json({ data: { id: 7, name: "Delulu", roster: [] } });
+      }
+      const character = { name: "Alpha", photo: "https://classicrank.com/photos/1.png", guild };
+      return Response.json({ data: url.searchParams.has("names") ? [character] : character });
+    });
+    const env = { CLASSICRANK_API_KEY: "secret" };
+
+    const single = await get("?ign=Alpha&world=Windia", env);
+    expect(await single.json()).toMatchObject({ ok: true, guild, character: { ign: "Alpha" } });
+
+    const batch = await get("/batch?world=Windia&names=Alpha,alpha", env);
+    expect(batch.headers.get("Cache-Control")).toBe("public, max-age=1800");
+    expect(await batch.json()).toMatchObject({ ok: true, world: "Windia", characters: [{ ign: "Alpha", guild }] });
+
+    const roster = await get("/guild?world=Windia&name=Delulu", env);
+    expect(roster.headers.get("Cache-Control")).toBe("public, max-age=900");
+    expect(await roster.json()).toMatchObject({ ok: true, guild: { name: "Delulu", roster: [] } });
+    expect(keys).toEqual(["secret", "secret", "secret"]);
+
+    expect((await get("/guild?world=Windia&name=Missing", env)).status).toBe(404);
+    expect((await get("/guild?world=Windia&name=Busy", env)).status).toBe(429);
+    expect((await get("/guild?world=Windia&name=Delulu", {})).status).toBe(503);
+    expect((await get("/guild?world=Nope&name=Delulu", env)).status).toBe(400);
+    expect((await get("/batch?world=Windia&names=!!", env)).status).toBe(400);
+    const tooMany = Array.from({ length: 41 }, (_, i) => `Name${i}`).join(",");
+    expect((await get(`/batch?world=Windia&names=${tooMany}`, env)).status).toBe(400);
+  });
+
+  it("degrades gracefully for batch without an API key", async () => {
+    vi.stubGlobal("fetch", async () => new Response("unauthorized", { status: 401 }));
+    const res = await get("/batch?world=Zenith&names=Alpha", {});
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(await res.json()).toEqual({ ok: true, world: "Zenith", characters: [] });
   });
 });

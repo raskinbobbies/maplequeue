@@ -2,7 +2,13 @@ import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
 import { MAX_CHANNEL } from "./types.ts";
 import { MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import { MAP_PNG_ASSETS } from "./map-assets.ts";
-import { lookupClassicRankCharacter, IGN_RE } from "./classicrank.ts";
+import {
+  lookupClassicRankCharacter,
+  lookupClassicRankCharactersBatch,
+  lookupClassicRankGuild,
+  IGN_RE,
+  MAX_BATCH_NAMES
+} from "./classicrank.ts";
 import { sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
   canManageRoom,
@@ -446,13 +452,14 @@ function extractBearerToken(request: Request, url: URL): string | null {
 function jsonWithCors(
   request: Request,
   data: unknown,
-  status = 200
+  status = 200,
+  cacheControl = "no-store"
 ): Response {
   return Response.json(data, {
     status,
     headers: {
       ...corsHeaders(request),
-      "Cache-Control": "no-store"
+      "Cache-Control": cacheControl
     }
   });
 }
@@ -506,7 +513,7 @@ export async function handleWebApiRequest(
     const rawIgn = (url.searchParams.get("ign") ?? "").trim();
     const rawWorld = (url.searchParams.get("world") ?? "Windia").trim();
     const world: World = rawWorld.toLowerCase() === "zenith" ? "Zenith" : "Windia";
-    const result = await lookupClassicRankCharacter(rawIgn, world);
+    const result = await lookupClassicRankCharacter(rawIgn, world, fetch, env.CLASSICRANK_API_KEY);
     if (!result.ok) {
       return jsonWithCors(request, { ok: false, reason: result.reason }, 200);
     }
@@ -514,8 +521,48 @@ export async function handleWebApiRequest(
     return jsonWithCors(request, {
       ok: true,
       character: result.character,
+      guild: result.character.guild ?? null,
       isVerifiedBySomeone: Boolean(ver)
     });
+  }
+
+  if (
+    request.method === "GET" &&
+    (url.pathname === "/api/web/classicrank/batch" || url.pathname === "/api/web/classicrank/guild")
+  ) {
+    const rawWorld = (url.searchParams.get("world") ?? "Windia").trim().toLowerCase();
+    if (rawWorld !== "windia" && rawWorld !== "zenith") {
+      return jsonWithCors(request, { ok: false, error: "Invalid world." }, 400);
+    }
+    const world: World = rawWorld === "zenith" ? "Zenith" : "Windia";
+    const apiKey = env.CLASSICRANK_API_KEY;
+
+    if (url.pathname === "/api/web/classicrank/batch") {
+      const names = (url.searchParams.get("names") ?? "")
+        .split(",")
+        .map((n) => n.trim())
+        .filter((n) => IGN_RE.test(n));
+      if (names.length === 0 || new Set(names.map((n) => n.toLowerCase())).size > MAX_BATCH_NAMES) {
+        return jsonWithCors(request, { ok: false, error: `Provide 1-${MAX_BATCH_NAMES} valid IGNs.` }, 400);
+      }
+      const result = await lookupClassicRankCharactersBatch(names, world, apiKey);
+      const body = { ok: true, world, characters: result.characters };
+      if (result.ok) return jsonWithCors(request, body, 200, "public, max-age=1800");
+      // Without a key, degrade to what is cached; failures are never publicly cacheable
+      if (!apiKey && result.reason !== "rate_limited") return jsonWithCors(request, body);
+      return jsonWithCors(
+        request,
+        { ok: false, reason: result.reason, characters: result.characters },
+        result.reason === "rate_limited" ? 429 : 503
+      );
+    }
+
+    const result = await lookupClassicRankGuild(url.searchParams.get("name") ?? "", world, apiKey);
+    if (!result.ok) {
+      const status = { invalid_name: 400, not_found: 404, rate_limited: 429, unavailable: 503, no_api_key: 503 };
+      return jsonWithCors(request, { ok: false, reason: result.reason }, status[result.reason]);
+    }
+    return jsonWithCors(request, { ok: true, guild: result.guild }, 200, "public, max-age=900");
   }
 
   // 3b. Speech-bubble IGN verification endpoints (Web)
@@ -573,7 +620,7 @@ export async function handleWebApiRequest(
     if (!ownerId || !/^[a-z0-9_:-]{4,56}$/i.test(ownerId)) {
       return jsonWithCors(request, { ok: false, error: "Missing session ID." }, 400);
     }
-    const lookup = await lookupClassicRankCharacter(rawIgn, world);
+    const lookup = await lookupClassicRankCharacter(rawIgn, world, fetch, env.CLASSICRANK_API_KEY);
     if (!lookup.ok) {
       return jsonWithCors(
         request,
@@ -1235,7 +1282,7 @@ export async function handleWebApiRequest(
         let photoUrl = body.guest?.maplePhotoUrl ?? null;
         let resolvedIgn = rawIgn;
         if (!photoUrl) {
-          const lookup = await lookupClassicRankCharacter(rawIgn, state.world);
+          const lookup = await lookupClassicRankCharacter(rawIgn, state.world, fetch, env.CLASSICRANK_API_KEY);
           if (lookup.ok) {
             resolvedIgn = lookup.character.ign;
             photoUrl = lookup.character.photoUrl;
