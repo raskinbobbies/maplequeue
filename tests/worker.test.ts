@@ -4,6 +4,8 @@ import worker from "../src/index.ts";
 import { buildDiscordHelpText } from "../src/format.ts";
 import { createDiscordClient, DiscordApiError } from "../src/discord-api.ts";
 import { createRoom } from "../src/state.ts";
+import { claimVerifiedIgn, signWebToken, verifyWebToken } from "../src/web-api.ts";
+import { signVerifiedIgnToken } from "../src/verify.ts";
 import { resolvePreset } from "../src/presets.ts";
 import { buildCustomId } from "../src/discord-security.ts";
 import type { Env, RoomState } from "../src/types.ts";
@@ -1372,7 +1374,9 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
       DISCORD_APPLICATION_ID: "app1"
     } as unknown as Env;
     env.MAP_ROOMS = createRoomNamespace(env);
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    // ClassicRank is down, except that it knows nobody called "Nobody"
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      Response.json({}, { status: String(input).includes("/characters/Nobody") ? 404 : 503 })));
     for (const [userId, ign] of [["u1", "BabyMilo"], ["u2", "Aimie"]]) {
       await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
         method: "PUT",
@@ -1413,8 +1417,156 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
           { type: 1, components: [{ type: 4, custom_id: "spot", value: spot }] }
         ]
       });
-    return { press, add, state, command };
+    return { press, add, state, command, send, env };
   }
+
+  it("offers a non-manager Request Leadership from Map Settings, and Keep Leader declines it", async () => {
+    const { press, state } = await setup();
+    const alias = (await state()).publicAliases!["u2"]!;
+    expect(JSON.stringify((await press("manage", undefined, "u2")).data)).toContain("Only a seated player");
+    await press(`mp_seat:${alias}`, ["1"]);
+    const offer = await press("manage", undefined, "u2");
+    expect(JSON.stringify(offer.data.components)).toContain("👑 Request Leadership (60s)");
+    expect((await press("claim_leader", undefined, "u2")).data.content).toContain("Requested Party Leader");
+    expect((await state()).pendingLeaderClaim?.requester.id).toBe("u2");
+    expect(JSON.stringify((await press("manage", undefined, "u2")).data.components)).toContain("✋ Cancel Request");
+    expect((await press("cancel_leader_claim")).data.content).toContain("Leadership confirmed");
+    expect((await press("manage", undefined, "u2")).data.content).toContain("request again");
+  });
+
+  async function verifiedProfile(env: Env, userId: string, ign: string, world: "Windia" | "Zenith") {
+    await claimVerifiedIgn(env, ign, world, `discord:${userId}`);
+    await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId, ign, world, job: null, level: null, photoUrl: "https://classicrank.com/photos/1.png", verified: true, updatedAt: 1 })
+    });
+  }
+
+  async function webAction(env: Env, body: unknown, headers: Record<string, string> = {}) {
+    const res = await worker.fetch(
+      new Request("https://queue.maplelounge.app/api/web/rooms/abcd1234/action", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body)
+      }),
+      env
+    );
+    return { status: res.status, body: (await res.json()) as any };
+  }
+
+  const proofFor = async (ign: string, ownerId: string) => ({
+    "X-Verified-Token": await signVerifiedIgnToken(
+      { ign, world: "Windia", ownerId, verifiedAt: Date.now(), exp: Date.now() + 60_000 },
+      "test-token"
+    )
+  });
+
+  it("gives a Zenith-verified member no seat, badge or verified web token in a Windia room", async () => {
+    const { press, state, env } = await setup();
+    await verifiedProfile(env, "u3", "Zed", "Zenith");
+    await env.MAP_ROOMS.get("web:abcd1234" as never).fetch("https://room.internal/command", {
+      method: "POST",
+      body: JSON.stringify({ type: "add_guest", interactionId: "g", roomId: "w_abcd1234", guest: { id: "guest_zed", name: "Zed", ign: "Zed", avatar: null }, spotIndex: 1, actorId: "u1", isMod: false })
+    });
+    await press("join", undefined, "u3");
+    const after = await state();
+    expect(after.spots[1]?.occupant?.id).toBe("guest_zed");
+    expect(after.queue.find((q) => q.user.id === "u3")?.user.verified).toBeUndefined();
+
+    const open = JSON.stringify((await press("open_web", undefined, "u3")).data.components);
+    const token = decodeURIComponent(open.match(/[?&]t=([^&"]+)/)![1]!);
+    expect((await verifyWebToken(token, "test-token"))?.v).toBe(0);
+  });
+
+  it("refuses a second place across Web and Discord, and either side can leave", async () => {
+    const { press, state, env, command } = await setup();
+    await verifiedProfile(env, "u3", "Zed", "Windia");
+    await claimVerifiedIgn(env, "Zed", "Windia", "web:zed");
+    const proof = await proofFor("Zed", "web:zed");
+    await command({ type: "join", interactionId: "w1", roomId: "w_abcd1234", actor: { id: "web_zed", name: "Zed", ign: "Zed", avatar: null, verified: true, verifiedWorld: "Windia" } });
+
+    expect((await press("join", undefined, "u3")).data.content).toContain("from another device");
+    // A Discord-issued web session without a proof header is checked live
+    const session = await signWebToken(
+      { code: "abcd1234", doName: "web:abcd1234", r: "w_abcd1234", u: "u3", name: "Zed", ign: "Zed", v: 1, m: 0, exp: Date.now() + 60_000 },
+      "test-token"
+    );
+    const second = await webAction(env, { action: "join" }, { Authorization: `Bearer ${session}` });
+    expect(second.body.reply).toContain("from another device");
+    expect((await press("leave", undefined, "u3")).data.content).toContain("Removed you");
+    expect((await state()).queue.some((q) => q.user.id === "web_zed")).toBe(false);
+
+    // And the other way round: seated from Discord, refused and then left from Web
+    await press("join", undefined, "u3");
+    const web = await webAction(env, { action: "join", actor: { id: "web_zed2", ign: "Zed" } }, proof);
+    expect(web.status).toBe(400);
+    expect(web.body.reply).toContain("from another device");
+    const left = await webAction(env, { action: "leave" }, proof);
+    expect(left.body.ok).toBe(true);
+    expect((await state()).queue.some((q) => q.user.id === "u3")).toBe(false);
+  });
+
+  it("names web players instead of mentioning them when offering or removing", async () => {
+    const { press, state, command } = await setup();
+    await command({ type: "remove", interactionId: "r0", roomId: "w_abcd1234", targetUserId: "u2", actorId: "u1", isMod: false });
+    await command({ type: "join", interactionId: "w1", roomId: "w_abcd1234", actor: { id: "web_amy", name: "Amy", ign: "Amy", avatar: null } });
+    const offered = (await press("fill:1")).data.content;
+    expect(offered).toContain("to **Amy**");
+    const alias = (await state()).publicAliases!["web_amy"]!;
+    const removed = (await press(`mp_remove:${alias}`)).data.content;
+    expect(removed).toContain("Cancelled **Amy**'s offer");
+    expect(offered + removed).not.toContain("<@web_");
+  });
+
+  it("rejects non-finite spot coordinates from the Web", async () => {
+    const { env, state } = await setup();
+    const session = await signWebToken(
+      { code: "abcd1234", doName: "web:abcd1234", r: "w_abcd1234", u: "u1", name: "BabyMilo", ign: "BabyMilo", m: 0, exp: Date.now() + 60_000 },
+      "test-token"
+    );
+    for (const bad of [{ x: "abc", y: 0.5 }, { x: 0.5, y: null }, { x: Number.NaN, y: 0.5 }, { y: 0.5 }]) {
+      const res = await webAction(env, { action: "edit_spots", spots: [{ label: "Top", ...bad }] }, { Authorization: `Bearer ${session}` });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("Invalid spot coordinates.");
+    }
+    expect((await state()).spots).toHaveLength(2);
+  });
+
+  it("passes Leader from the dropdown or a typed IGN modal", async () => {
+    const { press, send, state, env } = await setup();
+    expect((await press("leadsel", ["__type_ign__"], "u2")).data.content).toContain("Only the current Leader");
+    const modal = await press("leadsel", ["__type_ign__"]);
+    expect(modal.type).toBe(9);
+    expect(JSON.stringify(modal.data)).toContain("mq:w_abcd1234:pass_ign_modal");
+    const submit = (ign: string, userId?: string) =>
+      send(
+        5,
+        {
+          custom_id: "mq:w_abcd1234:pass_ign_modal",
+          components: [{ type: 1, components: [{ type: 4, custom_id: "ign", value: ign }] }]
+        },
+        userId
+      );
+    expect((await submit("x y")).data.content).toContain("2–13");
+    expect((await submit("Zed", "u2")).data.content).toContain("Only the current Leader");
+    expect((await submit("Nobody")).data.content).toContain('"Nobody" was not found in Windia');
+    expect((await submit("Zed")).data.content).toContain("Leadership passed to **Zed**");
+    expect((await state()).leaderId).toBe("ign_zed");
+
+    // The member whose linked IGN matches is recognised as Leader on Discord
+    await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: "u3", ign: "Zed", world: "Windia", job: null, level: null, photoUrl: "https://classicrank.com/photos/1.png", updatedAt: 1 })
+    });
+    const settings = await press("manage", undefined, "u3");
+    expect(settings.data.content).toContain("Map Settings —");
+    expect((await press("leadsel", [(await state()).publicAliases!["u2"]!], "u3")).data.content).toContain(
+      "Leadership passed to **Aimie**"
+    );
+    expect((await state()).leaderId).toBe("u2");
+  });
 
   it("rejects stale ETA buttons and selectors without touching the new occupant", async () => {
     const { press, state, command } = await setup();

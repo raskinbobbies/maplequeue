@@ -37,7 +37,10 @@ import {
   buildPlayerPanelPayload,
   buildManagePanelPayload,
   buildQueuePreferencePayload,
-  buildEtaPanelPayload
+  buildEtaPanelPayload,
+  buildLeaderRequestPayload,
+  buildPassIgnModal,
+  TYPE_IGN_VALUE
 } from "./format.ts";
 import { canManageRoom, resolveRealRoomUserId } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
@@ -71,6 +74,7 @@ import {
   lookupVerifiedIgn,
   releaseAllVerifiedIgnsForOwner,
   releaseVerifiedIgn,
+  resolveLeaderTarget,
   upsertDirectoryEntry,
   WEB_TOKEN_TTL_MS
 } from "./web-api.ts";
@@ -304,13 +308,15 @@ async function requireLinkedActor(
   const profile = await fetchUserProfile(env, guildId, actor.id);
   if (!profile || !profile.ign) return null;
   // The saved flag can be stale: another account may have proven the character since
-  const verified =
-    profile.verified &&
-    isVerifiedOwner(await lookupVerifiedIgn(env, profile.ign, profile.world), `discord:${actor.id}`);
+  const rec = await lookupVerifiedIgn(env, profile.ign, profile.world);
+  const owns = isVerifiedOwner(rec, `discord:${actor.id}`);
+  const verified = profile.verified && owns;
   return {
     ...actor,
     ign: profile.ign,
     maplePhotoUrl: profile.photoUrl,
+    // Never recognised by an IGN someone else has proven
+    ...(!rec || owns ? { world: profile.world } : {}),
     ...(verified ? { verified: true, verifiedWorld: profile.world } : {})
   };
 }
@@ -1182,7 +1188,7 @@ async function buildSignedDiscordWebLink(
       name: actor.ign || actor.name,
       ign: actor.ign ?? null,
       photo: actor.maplePhotoUrl ?? null,
-      v: actor.verified ? 1 : 0,
+      v: actor.verified && actor.verifiedWorld === state.world ? 1 : 0,
       m: isMod ? 1 : 0,
       exp: Date.now() + WEB_TOKEN_TTL_MS
     },
@@ -1242,7 +1248,9 @@ async function handleComponent(
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
-      actorId: actor.id
+      actorId: actor.id,
+      // A verified IGN may also leave the entry it made on the Web
+      actor: (await requireLinkedActor(actor, env, interaction.guild_id)) ?? undefined
     });
     return ephemeralReply(res.reply);
   }
@@ -1341,7 +1349,7 @@ async function handleComponent(
       return ephemeralReply("That map queue is no longer active.");
     }
     if (!canManageRoom(state, linkedActor, isMod)) {
-      return ephemeralReply("Only the current Leader or a Mod can open Map Settings.");
+      return Response.json({ type: 4, data: buildLeaderRequestPayload(state, linkedActor) });
     }
     const verifyPass = await handoffForVerifiedActor(env, interaction.guild_id, linkedActor);
     const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod, verifyPass).catch(
@@ -1416,6 +1424,29 @@ async function handleComponent(
     return ephemeralReply(res.reply);
   }
 
+  if (parsed.action === "cancel_leader_claim") {
+    const res = await sendRoomCommand(stub, {
+      type: "cancel_leader_claim",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      actorId: linkedActor.id,
+      actor: linkedActor,
+      isMod
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  /** Guests and placeholders need resolving to whoever really holds that IGN. */
+  const leaderTarget = async (userId: string) => {
+    const state = await fetchRoomState(stub);
+    const target =
+      state && canManageRoom(state, linkedActor, isMod)
+        ? await resolveLeaderTarget(env, state, { userId })
+        : null;
+    // Picking by ID never fails to resolve; only a typed IGN can be refused
+    return target && !("error" in target) ? target : { targetUserId: userId };
+  };
+
   if (parsed.action === "mp_pick" || parsed.action === "mp_more" || parsed.action === "assign_user") {
     const state = await fetchRoomState(stub);
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
@@ -1458,7 +1489,8 @@ async function handleComponent(
     } else if (parsed.action === "mp_off") {
       cmd = { type: "remove", scope: "seat", ...base };
     } else if (parsed.action === "mp_lead") {
-      cmd = { type: "pass_leader", ...base };
+      const { targetUserId: _picked, ...rest } = base;
+      cmd = { type: "pass_leader", ...rest, ...(await leaderTarget(targetUserId)) };
     } else {
       cmd = { type: "remove", ...base };
     }
@@ -1698,11 +1730,22 @@ async function handleComponent(
   if (parsed.action === "leadsel") {
     const targetUserId = interaction.data?.values?.[0];
     if (!targetUserId) return ephemeralReply("No player selected.");
+    if (targetUserId === TYPE_IGN_VALUE) {
+      const state = await fetchRoomState(stub);
+      if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
+        return ephemeralReply("That map queue is no longer active.");
+      }
+      if (!canManageRoom(state, linkedActor, isMod)) {
+        return ephemeralReply("Only the current Leader or a Mod can pass leadership.");
+      }
+      // Modals MUST be the immediate response (no defer)
+      return Response.json(buildPassIgnModal(state.roomId));
+    }
     const res = await sendRoomCommand(stub, {
       type: "pass_leader",
       interactionId: interaction.id,
       roomId: parsed.roomId,
-      targetUserId,
+      ...(await leaderTarget(targetUserId)),
       actorId: actor.id,
       actor: linkedActor,
       isMod
@@ -2150,6 +2193,61 @@ async function handleModalSubmit(
     }
 
     return ephemeralReply(await resolveGuestAndAdd());
+  }
+
+  if (parsed.action === "pass_ign_modal" && parsed.roomId !== "launcher") {
+    const ign = extractModalField(interaction, "ign").trim();
+    if (!IGN_RE.test(ign)) {
+      return ephemeralReply("IGN must be 2–13 letters or numbers (no spaces or symbols).");
+    }
+    const isMod = hasModPermission(interaction.member?.permissions);
+    const roomId = parsed.roomId;
+    const stub = getRoomStubForId(env, interaction.guild_id, interaction.channel_id, roomId);
+
+    const resolveAndPass = async (): Promise<string> => {
+      const current = await fetchRoomState(stub);
+      if (!current || current.status !== "active" || current.roomId !== roomId) {
+        return "That map queue is no longer active.";
+      }
+      if (!canManageRoom(current, linkedActor, isMod)) {
+        return "Only the current Leader or a Mod can pass leadership.";
+      }
+      const target = await resolveLeaderTarget(env, current, { ign });
+      if ("error" in target) return target.error;
+      const res = await sendRoomCommand(stub, {
+        type: "pass_leader",
+        interactionId: interaction.id,
+        roomId,
+        ...target,
+        actorId: actor.id,
+        actor: linkedActor,
+        isMod
+      });
+      return res.reply;
+    };
+
+    const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
+    if (ctx && appId && interaction.token) {
+      const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
+      ctx.waitUntil(
+        (async () => {
+          let replyText = "Something went wrong passing leadership. Please try again.";
+          try {
+            replyText = await resolveAndPass();
+          } catch (err) {
+            console.error("Deferred pass_ign_modal failed:", err);
+          }
+          try {
+            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+          } catch (err) {
+            console.error("Failed to edit deferred pass_ign_modal reply:", err);
+          }
+        })()
+      );
+      return deferredEphemeralReply();
+    }
+
+    return ephemeralReply(await resolveAndPass());
   }
 
   if (parsed.action === "editspots_modal" && parsed.roomId !== "launcher") {

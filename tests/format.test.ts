@@ -1,4 +1,4 @@
-import { stepDownLeader } from "../src/state.ts";
+import { passLeader, removeUser, stepDownLeader } from "../src/state.ts";
 import { buildQueuePreferencePayload } from "../src/format.ts";
 import { describe, expect, it } from "vitest";
 import {
@@ -525,7 +525,15 @@ describe("leaving ETA on Discord", () => {
             pendingOffer: kind === 2 ? { user: lead, offeredAt: NOW, expiresAt: NOW + 1000 } : null
           };
         });
-        const payload = buildBoardPayload({ ...base, spots, queue }, { attachmentFilename: "m.png" });
+        const pendingLeaderClaim = {
+          requester: { ...lead, ign: "Abcdefghijklm" },
+          requestedAt: NOW,
+          expiresAt: NOW + 60_000
+        };
+        const payload = buildBoardPayload(
+          { ...base, spots, queue, pendingLeaderClaim },
+          { attachmentFilename: "m.png" }
+        );
         expect(countComponents(payload.components)).toBeLessThanOrEqual(40);
         expect(countTextChars(payload.components.flatMap(textOnly))).toBeLessThanOrEqual(4000);
       }
@@ -538,3 +546,48 @@ function textOnly(c: DiscordComponent): DiscordComponent[] {
   if (c.type === 10) return [c];
   return ((c.components as DiscordComponent[] | undefined) ?? []).flatMap(textOnly);
 }
+
+describe("Leader takeover and pass-by-IGN panels", () => {
+  const guest = (ign: string) => ({ id: `guest_${ign.toLowerCase()}`, name: ign, ign, avatar: null });
+  const make = () =>
+    createRoom({
+      roomId: "r1",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "Map",
+      shortName: "Map",
+      ch: 1,
+      world: "Windia",
+      spots: parseCustomPlatforms("S1, S2"),
+      creator: u("1", "Lead"),
+      now: 1000
+    });
+
+  it("shows the pending request and a Keep Leader button on the board", () => {
+    const room = make();
+    room.pendingLeaderClaim = { requester: { id: "2", name: "Aimie", avatar: null }, requestedAt: 1000, expiresAt: 61_000 };
+    const board = JSON.stringify(buildBoardPayload(room).components);
+    expect(board).toContain("**Aimie** requested Leadership — transfers <t:61:R>");
+    expect(board).toContain("✋ Keep Leader");
+    expect(board).toContain("mq:r1:cancel_leader_claim");
+    expect(board).not.toContain("📌 Bump");
+  });
+
+  it("offers room guests, recent IGNs and a typed IGN in Pass Leader", () => {
+    let room = mustOk(addGuestPlayer(make(), guest("Gone"), null, "1", false, 2000));
+    room = mustOk(removeUser(room, "guest_gone", "1", false, 2100));
+    room = mustOk(addGuestPlayer(room, guest("Here"), 1, "1", false, 2200));
+    const row = buildManagePanelPayload(room, { actor: "1" }).components[0]!;
+    const options = (row.components as Array<{ options: Array<{ label: string; value: string; description: string }> }>)[0]!.options;
+    expect(options.map((o) => [o.label, o.value, o.description])).toEqual([
+      ["Here", "guest_here", "Seated: Spot 2 · S2"],
+      ["Gone", "guest_gone", "Recent on this map"],
+      ["⌨️ Type an IGN...", "__type_ign__", "Pass leadership to any MapleStory Classic IGN"]
+    ]);
+    expect(JSON.stringify(buildPlayerPanelPayload(room, "guest_here")!.components)).toContain("mp_lead");
+    const passed = mustOk(passLeader(room, "guest_here", "1", false, 2300));
+    expect(JSON.stringify(buildPlayerPanelPayload(passed, "guest_here")!.components)).not.toContain("mp_lead");
+    expect(buildDiscordHelpText()).toContain("Request Leadership");
+  });
+});

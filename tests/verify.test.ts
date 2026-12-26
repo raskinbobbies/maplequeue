@@ -529,7 +529,7 @@ describe("verified IGN co-ownership across Web and Discord", () => {
               mapSlug: "rotting2",
               ch: 1,
               world: "Windia",
-              creator: { id: "web_x", ign: "Alpha", verifiedToken }
+              creator: { id: "web_xx", ign: "Alpha", verifiedToken }
             })
           }),
           env
