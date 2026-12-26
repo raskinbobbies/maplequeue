@@ -12,7 +12,8 @@ import {
   startClassicRankVerify,
   swapClassicRankVerify,
   VERIFY_CODE_RE,
-  type ClassicRankVerification
+  type ClassicRankVerification,
+  type ClassicRankVerifyFailure
 } from "./classicrank.ts";
 import { sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
@@ -181,6 +182,65 @@ export async function verifyWebToken(
   } catch {
     return null;
   }
+}
+
+const CHECK_TOKEN_TTL_MS = 60 * 60 * 1000;
+
+/** Binds one whisper check to the caller that started it; the ClassicRank ref never leaves the server unsigned. */
+export interface VerifyCheckTokenPayload {
+  ref: string;
+  ownerId: string;
+  ign: string;
+  world: World;
+  exp: number;
+}
+
+// The prefix keeps check tokens and room tokens from ever validating as each other
+function checkTokenData(payloadB64: string): Uint8Array {
+  return new TextEncoder().encode(`verify-check:${payloadB64}`);
+}
+
+export async function signVerifyCheckToken(payload: VerifyCheckTokenPayload, secret: string): Promise<string> {
+  const payloadB64 = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const key = await importWebHmacKey(secret);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, checkTokenData(payloadB64)));
+  return `${payloadB64}.${bytesToBase64Url(sig)}`;
+}
+
+export async function verifyVerifyCheckToken(
+  token: string,
+  secret: string,
+  now = Date.now()
+): Promise<VerifyCheckTokenPayload | null> {
+  const parts = token.split(".");
+  if (!secret || parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts as [string, string];
+  const sig = base64UrlToBytes(sigB64);
+  const payloadBytes = base64UrlToBytes(payloadB64);
+  if (!payloadBytes || !sig || sig.length !== 32) return null;
+  const key = await importWebHmacKey(secret);
+  if (!(await crypto.subtle.verify("HMAC", key, sig, checkTokenData(payloadB64)))) return null;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as Partial<VerifyCheckTokenPayload>;
+    if (
+      typeof parsed?.ref !== "string" ||
+      typeof parsed.ownerId !== "string" ||
+      typeof parsed.ign !== "string" ||
+      (parsed.world !== "Windia" && parsed.world !== "Zenith") ||
+      typeof parsed.exp !== "number" ||
+      now > parsed.exp
+    ) {
+      return null;
+    }
+    return parsed as VerifyCheckTokenPayload;
+  } catch {
+    return null;
+  }
+}
+
+function newVerifyRef(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return `mlchk_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
 export function generateRoomCode(prefix = ""): string {
@@ -406,27 +466,31 @@ const PARTNER_LIMIT = 20;
 const PARTNER_WINDOW_MS = 60 * 1000;
 const MAX_PARTNER_IPS = 5000;
 const partnerHits = new Map<string, number[]>();
+// Comfortably above one poll every 2.5s (24/min)
+const VERIFY_LIMIT = 60;
+const verifyHits = new Map<string, number[]>();
 
 export function clearPartnerRateLimits(): void {
   partnerHits.clear();
+  verifyHits.clear();
 }
 
 // Per-isolate sliding window. Returns the seconds to wait, or 0 when the request is allowed
-function partnerRetryAfter(ip: string): number {
+function slidingRetryAfter(hitsByIp: Map<string, number[]>, limit: number, ip: string): number {
   const now = Date.now();
-  const recent = (partnerHits.get(ip) ?? []).filter((t) => now - t < PARTNER_WINDOW_MS);
-  if (recent.length >= PARTNER_LIMIT) {
+  const recent = (hitsByIp.get(ip) ?? []).filter((t) => now - t < PARTNER_WINDOW_MS);
+  if (recent.length >= limit) {
     return Math.ceil((recent[0]! + PARTNER_WINDOW_MS - now) / 1000);
   }
-  if (!partnerHits.has(ip) && partnerHits.size >= MAX_PARTNER_IPS) {
-    for (const [key, hits] of partnerHits) {
-      if (now - hits[hits.length - 1]! >= PARTNER_WINDOW_MS) partnerHits.delete(key);
+  if (!hitsByIp.has(ip) && hitsByIp.size >= MAX_PARTNER_IPS) {
+    for (const [key, hits] of hitsByIp) {
+      if (now - hits[hits.length - 1]! >= PARTNER_WINDOW_MS) hitsByIp.delete(key);
     }
-    const oldest = partnerHits.keys().next().value;
-    if (partnerHits.size >= MAX_PARTNER_IPS && oldest !== undefined) partnerHits.delete(oldest);
+    const oldest = hitsByIp.keys().next().value;
+    if (hitsByIp.size >= MAX_PARTNER_IPS && oldest !== undefined) hitsByIp.delete(oldest);
   }
   recent.push(now);
-  partnerHits.set(ip, recent);
+  hitsByIp.set(ip, recent);
   return 0;
 }
 
@@ -453,11 +517,12 @@ interface WebVerifyInput {
   ign: string;
   world: World;
   code: string;
+  checkToken: string;
 }
 
 async function readVerifyInput(request: Request, needsCode: boolean): Promise<WebVerifyInput | Response> {
   const fail = (error: string) => jsonWithCors(request, { ok: false, error }, 400);
-  let body: { ownerId?: string; ign?: string; world?: string; code?: string };
+  let body: { ownerId?: string; ign?: string; world?: string; code?: string; checkToken?: string };
   try {
     body = ((await request.json()) ?? {}) as typeof body;
   } catch {
@@ -471,11 +536,28 @@ async function readVerifyInput(request: Request, needsCode: boolean): Promise<We
   // "discord:" owners are proven by signed interactions only; Discord IDs are public, so the web may not claim one
   if (!/^[a-z0-9_:-]{4,56}$/i.test(ownerId) || /^discord:/i.test(ownerId)) return fail("Missing session ID.");
   if (needsCode && !VERIFY_CODE_RE.test(code)) return fail("Invalid verification code.");
-  return { ownerId, ign, world, code };
+  return { ownerId, ign, world, code, checkToken: String(body.checkToken ?? "") };
 }
 
-function verifyFailure(request: Request, reason: "no_scanner" | "not_found" | "unavailable", world: World): Response {
-  if (reason === "no_scanner") {
+function rateLimitedResponse(request: Request, retryAfter: number): Response {
+  const res = jsonWithCors(
+    request,
+    {
+      ok: false,
+      code: "RATE_LIMITED",
+      reason: "rate_limited",
+      error: "Too many verification requests. Please wait a moment and try again."
+    },
+    429
+  );
+  res.headers.set("Retry-After", String(retryAfter));
+  res.headers.set("Access-Control-Expose-Headers", "Retry-After");
+  return res;
+}
+
+function verifyFailure(request: Request, failure: ClassicRankVerifyFailure, world: World): Response {
+  if (failure.reason === "rate_limited") return rateLimitedResponse(request, failure.retryAfter ?? 30);
+  if (failure.reason === "no_scanner") {
     return jsonWithCors(
       request,
       {
@@ -486,7 +568,7 @@ function verifyFailure(request: Request, reason: "no_scanner" | "not_found" | "u
       503
     );
   }
-  if (reason === "not_found") {
+  if (failure.reason === "not_found") {
     return jsonWithCors(request, { ok: false, error: VERIFY_EXPIRED_ERROR }, 404);
   }
   return jsonWithCors(request, { ok: false, code: "VERIFY_UNAVAILABLE", error: VERIFY_UNAVAILABLE_ERROR }, 503);
@@ -502,25 +584,6 @@ function pendingBody(data: ClassicRankVerification, code: string) {
     expiresAt: data.expiresAt,
     expiresIn: data.expiresIn
   };
-}
-
-/** Fetch a check and make sure it was started by this caller for this character. */
-async function pollOwnedVerification(
-  request: Request,
-  env: Env,
-  input: WebVerifyInput
-): Promise<ClassicRankVerification | Response> {
-  const polled = await pollClassicRankVerify(input.code, env.CLASSICRANK_API_KEY);
-  if (!polled.ok) return verifyFailure(request, polled.reason, input.world);
-  const data = polled.data;
-  if (
-    data.ref !== input.ownerId ||
-    data.name?.toLowerCase() !== input.ign.toLowerCase() ||
-    data.world !== input.world.toLowerCase()
-  ) {
-    return jsonWithCors(request, { ok: false, error: "This verification code belongs to a different check." }, 403);
-  }
-  return data;
 }
 
 async function completeWebVerification(
@@ -629,7 +692,7 @@ export async function handleWebApiRequest(
     }
     const world: World = rawWorld === "zenith" ? "Zenith" : "Windia";
     const apiKey = env.CLASSICRANK_API_KEY?.trim() || "";
-    const retryAfter = partnerRetryAfter(request.headers.get("CF-Connecting-IP") ?? "unknown");
+    const retryAfter = slidingRetryAfter(partnerHits, PARTNER_LIMIT, request.headers.get("CF-Connecting-IP") ?? "unknown");
     if (retryAfter > 0) {
       const limited = jsonWithCors(request, { ok: false, reason: "rate_limited" }, 429);
       limited.headers.set("Retry-After", String(retryAfter));
@@ -694,44 +757,56 @@ export async function handleWebApiRequest(
     });
   }
 
+  if (request.method === "POST" && /^\/api\/web\/verify\/(start|poll|swap)$/.test(url.pathname)) {
+    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    const retryAfter = slidingRetryAfter(verifyHits, VERIFY_LIMIT, ip);
+    if (retryAfter > 0) return rateLimitedResponse(request, retryAfter);
+  }
+
   if (request.method === "POST" && url.pathname === "/api/web/verify/start") {
     if (!env.CLASSICRANK_API_KEY?.trim()) {
-      return verifyFailure(request, "unavailable", "Windia");
+      return verifyFailure(request, { ok: false, reason: "unavailable" }, "Windia");
     }
     const input = await readVerifyInput(request, false);
     if (input instanceof Response) return input;
     const { ownerId, ign, world } = input;
+    const notFound = () =>
+      jsonWithCors(request, { ok: false, error: `Could not find ${ign} on ${world} in ClassicRank.` }, 404);
     const lookup = await lookupClassicRankCharacter(ign, world, fetch, env.CLASSICRANK_API_KEY);
-    // A character without a portrait still exists and can whisper
-    if (!lookup.ok && lookup.reason !== "no_photo") {
-      if (lookup.reason !== "not_found") return verifyFailure(request, "unavailable", world);
-      return jsonWithCors(request, { ok: false, error: `Could not find ${ign} on ${world} in ClassicRank.` }, 404);
+    // A character without a portrait still exists and can whisper, and verification
+    // is not subject to the lookup rate limit: the verify call names the character
+    if (!lookup.ok && lookup.reason !== "no_photo" && lookup.reason !== "rate_limited") {
+      if (lookup.reason === "not_found") return notFound();
+      return verifyFailure(request, { ok: false, reason: "unavailable" }, world);
     }
-    const canonicalIgn = lookup.ok ? lookup.character.ign : ign;
-    const existing = await lookupVerifiedIgn(env, canonicalIgn, world);
+    const lookedUp = lookup.ok ? lookup.character.ign : ign;
+    const existing = await lookupVerifiedIgn(env, lookedUp, world);
     if (existing && existing.ownerId !== ownerId) {
       return jsonWithCors(
         request,
-        { ok: false, error: `${canonicalIgn} (${world}) is already ✓ Verified by another player.` },
+        { ok: false, error: `${lookedUp} (${world}) is already ✓ Verified by another player.` },
         409
       );
     }
-    const started = await startClassicRankVerify(
-      { world, name: canonicalIgn, ref: ownerId },
-      env.CLASSICRANK_API_KEY
-    );
+    const ref = newVerifyRef();
+    const started = await startClassicRankVerify({ world, name: lookedUp, ref }, env.CLASSICRANK_API_KEY);
     if (!started.ok) {
-      return verifyFailure(request, started.reason === "no_scanner" ? "no_scanner" : "unavailable", world);
+      return started.reason === "not_found" ? notFound() : verifyFailure(request, started, world);
     }
     const data = started.data;
+    const canonicalIgn = lookup.ok ? lookedUp : (data.name ?? lookedUp);
     if (data.status === "verified") {
       return completeWebVerification(request, env, canonicalIgn, world, ownerId, {
         via: data.via ?? "classicrank",
         message: data.message ?? "You verified on ClassicRank! Welcome in"
       });
     }
-    if (data.status !== "pending") return verifyFailure(request, "unavailable", world);
-    return jsonWithCors(request, { ...pendingBody(data, data.code!), ign: canonicalIgn, world });
+    if (data.status !== "pending") return verifyFailure(request, { ok: false, reason: "unavailable" }, world);
+    const checkToken = await signVerifyCheckToken(
+      { ref, ownerId, ign: canonicalIgn, world, exp: Date.now() + CHECK_TOKEN_TTL_MS },
+      env.DISCORD_BOT_TOKEN
+    );
+    return jsonWithCors(request, { ...pendingBody(data, data.code!), ign: canonicalIgn, world, checkToken });
   }
 
   if (
@@ -740,26 +815,43 @@ export async function handleWebApiRequest(
   ) {
     const input = await readVerifyInput(request, true);
     if (input instanceof Response) return input;
-    const data = await pollOwnedVerification(request, env, input);
-    if (data instanceof Response) return data;
-
-    if (url.pathname === "/api/web/verify/swap") {
-      if (data.status !== "pending") {
-        return jsonWithCors(request, { ok: false, error: "This check is no longer waiting for a whisper." }, 409);
-      }
-      const swapped = await swapClassicRankVerify(input.code, env.CLASSICRANK_API_KEY);
-      if (!swapped.ok) return verifyFailure(request, swapped.reason, input.world);
-      return jsonWithCors(request, pendingBody(swapped.data, input.code));
+    const { ownerId, ign, world, code } = input;
+    const wrongCheck = () =>
+      jsonWithCors(request, { ok: false, error: "This verification code belongs to a different check." }, 403);
+    const tok = await verifyVerifyCheckToken(input.checkToken, env.DISCORD_BOT_TOKEN);
+    if (!tok || tok.ownerId !== ownerId || tok.ign.toLowerCase() !== ign.toLowerCase() || tok.world !== world) {
+      return wrongCheck();
+    }
+    const polled = await pollClassicRankVerify(code, env.CLASSICRANK_API_KEY);
+    if (!polled.ok) return verifyFailure(request, polled, world);
+    const { data } = polled;
+    if (
+      data.ref !== tok.ref ||
+      data.name?.toLowerCase() !== ign.toLowerCase() ||
+      data.world !== world.toLowerCase()
+    ) {
+      return wrongCheck();
     }
 
-    if (data.status === "expired") {
+    // A swap can find that the check finished or expired meanwhile
+    let current = data;
+    if (url.pathname === "/api/web/verify/swap" && data.status === "pending") {
+      const swapped = await swapClassicRankVerify(code, env.CLASSICRANK_API_KEY);
+      if (!swapped.ok) return verifyFailure(request, swapped, world);
+      current = swapped.data;
+    }
+
+    if (current.status === "expired") {
       return jsonWithCors(request, { ok: true, status: "expired", error: VERIFY_EXPIRED_ERROR });
     }
-    if (data.status === "pending") {
-      return jsonWithCors(request, { ...pendingBody(data, input.code), heard: data.heard, note: data.note });
+    if (current.status === "pending") {
+      return jsonWithCors(request, {
+        ...pendingBody(current, current === data ? code : current.code!),
+        ...(current === data ? { heard: data.heard, note: data.note } : {})
+      });
     }
-    return completeWebVerification(request, env, data.name!, input.world, input.ownerId, {
-      via: data.via ?? "whisper"
+    return completeWebVerification(request, env, data.name!, world, ownerId, {
+      via: current.via ?? data.via ?? "whisper"
     });
   }
 

@@ -35,10 +35,14 @@ function isCoolingDown(): boolean {
   return Date.now() < rateLimitedUntil;
 }
 
-function startCooldown(res: Response): void {
+function retryAfterSeconds(res: Response): number {
   const header = res.headers.get("Retry-After")?.trim() ?? "";
   const seconds = /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
-  const clamped = Number.isFinite(seconds) ? Math.min(120, Math.max(5, seconds)) : 30;
+  return Number.isFinite(seconds) ? Math.ceil(Math.min(120, Math.max(5, seconds))) : 30;
+}
+
+function startCooldown(res: Response): void {
+  const clamped = retryAfterSeconds(res);
   rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + clamped * 1000);
 }
 
@@ -473,8 +477,9 @@ export interface ClassicRankVerification {
   via: string | null;
   scanner: string | null;
   steps: string[];
-  expiresAt: string | number | null;
-  expiresIn: number | null;
+  /** Epoch milliseconds */
+  expiresAt: number;
+  expiresIn: number;
   heard: { message?: unknown; [key: string]: unknown } | null;
   note: string | null;
   message: string | null;
@@ -482,11 +487,28 @@ export interface ClassicRankVerification {
 
 export type ClassicRankVerifyResult =
   | { ok: true; data: ClassicRankVerification }
-  | { ok: false; reason: "no_scanner" | "not_found" | "unavailable" };
+  | ClassicRankVerifyFailure;
+
+export interface ClassicRankVerifyFailure {
+  ok: false;
+  reason: "no_scanner" | "not_found" | "rate_limited" | "unavailable";
+  retryAfter?: number;
+}
 
 export interface ClassicRankDiscordCharacter {
   name: string;
   world: World;
+}
+
+const DEFAULT_VERIFY_EXPIRY_SEC = 900;
+
+// ClassicRank sends ISO-8601; accept epoch seconds or milliseconds too
+function toExpiresAt(raw: unknown, expiresIn: number | null): number {
+  const numeric =
+    typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw) : null;
+  const ms =
+    numeric !== null ? (numeric < 1e12 ? numeric * 1000 : numeric) : typeof raw === "string" ? Date.parse(raw) : NaN;
+  return Number.isFinite(ms) && ms > 0 ? ms : Date.now() + (expiresIn ?? DEFAULT_VERIFY_EXPIRY_SEC) * 1000;
 }
 
 // Verification responses are per-player and live: never cached, never shared between requests
@@ -517,6 +539,8 @@ async function verifyRequest(
       const errorCode = parsed?.code ?? (typeof error === "string" ? error : error?.code);
       if (res.status === 503 && errorCode === "no_scanner") return { ok: false, reason: "no_scanner" };
       if (res.status === 404) return { ok: false, reason: "not_found" };
+      // Verification does not start the lookup cooldown: the two are limited separately
+      if (res.status === 429) return { ok: false, reason: "rate_limited", retryAfter: retryAfterSeconds(res) };
       return { ok: false, reason: "unavailable" };
     }
     const data = parsed?.data;
@@ -526,6 +550,8 @@ async function verifyRequest(
     }
     const code = toText(data.code);
     const scanner = toText(data.scanner);
+    const expiresIn = toNumber(data.expires_in);
+    const expiresAt = toExpiresAt(data.expires_at, expiresIn);
     return {
       ok: true,
       data: {
@@ -538,9 +564,8 @@ async function verifyRequest(
         // Shown to players as a whisper target, so it must look like a character name
         scanner: scanner && IGN_RE.test(scanner) ? scanner : null,
         steps: Array.isArray(data.steps) ? data.steps.filter((s): s is string => typeof s === "string") : [],
-        expiresAt:
-          typeof data.expires_at === "string" || typeof data.expires_at === "number" ? data.expires_at : null,
-        expiresIn: toNumber(data.expires_in),
+        expiresAt,
+        expiresIn: expiresIn ?? Math.max(0, Math.round((expiresAt - Date.now()) / 1000)),
         heard: data.heard && typeof data.heard === "object" ? (data.heard as ClassicRankVerification["heard"]) : null,
         note: toText(data.note),
         message: toText(data.message) ?? toText(parsed?.message)
@@ -598,9 +623,10 @@ export async function swapClassicRankVerify(
   fetchImpl: typeof fetch = fetch
 ): Promise<ClassicRankVerifyResult> {
   if (!VERIFY_CODE_RE.test(code)) return { ok: false, reason: "not_found" };
-  return requireWhisperTarget(
-    await verifyRequest(`/${encodeURIComponent(code)}/swap`, apiKey, fetchImpl, undefined, "POST")
-  );
+  const result = await verifyRequest(`/${encodeURIComponent(code)}/swap`, apiKey, fetchImpl, undefined, "POST");
+  // ClassicRank may rotate the code; otherwise the current one still applies
+  if (result.ok && result.data.status === "pending") result.data.code ??= code;
+  return requireWhisperTarget(result);
 }
 
 /** Characters this Discord account verified on ClassicRank; empty on any failure. */

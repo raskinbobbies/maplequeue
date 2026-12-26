@@ -1037,6 +1037,7 @@ describe("Discord ClassicRank verification", () => {
     const sentCmds: Array<{ type: string; actor?: { verified?: boolean } }> = [];
     const calls: string[] = [];
     const edits: Array<{ content: string; components?: unknown[] }> = [];
+    let shown = "";
     const upstream = {
       discord: () => Response.json({ data: [] as unknown[] }),
       start: () => Response.json({ data: { status: "pending", code, scanner: "Scanner" } }, { status: 201 }),
@@ -1060,6 +1061,10 @@ describe("Discord ClassicRank verification", () => {
         if (parsed.pathname === "/verified-ign") {
           if (init?.method === "PUT") {
             const b = JSON.parse(String(init.body)) as { ign: string; ownerId: string };
+            const cur = claims.get(b.ign.toLowerCase());
+            if (cur && cur.ownerId !== b.ownerId) {
+              return Response.json({ ok: false, error: "IGN is already verified by another player." }, { status: 409 });
+            }
             claims.set(b.ign.toLowerCase(), b);
             return Response.json({ ok: true, record: b });
           }
@@ -1079,7 +1084,9 @@ describe("Discord ClassicRank verification", () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/webhooks/")) {
-        edits.push(JSON.parse(String(init?.body)));
+        const edit = JSON.parse(String(init?.body)) as { content: string };
+        edits.push(edit);
+        shown = edit.content;
         return Response.json({ id: "m1" });
       }
       if (url.includes("/api/v1/characters/")) {
@@ -1103,6 +1110,7 @@ describe("Discord ClassicRank verification", () => {
           guild_id: "g1",
           channel_id: "c1",
           member: { user: { id: "42", username: "Tester" }, permissions: "0" },
+          ...(type === 3 ? { message: { id: "m1", content: shown } } : {}),
           data
         }),
         env,
@@ -1201,5 +1209,61 @@ describe("Discord ClassicRank verification", () => {
     expect(edits.at(-1)?.content).toContain("doesn't match your linked character");
     expect(claims.size).toBe(0);
     expect(calls.some((c) => c.endsWith("/swap"))).toBe(false);
+  });
+
+  it("keeps the code and Scanner on screen when a button hits a passing failure", async () => {
+    const { upstream, link, slash, press, edits } = await setup();
+    await link();
+    await slash("verify");
+    const fail = (body: unknown, status: number) => () => Response.json(body, { status });
+    const waiting = upstream.poll;
+
+    for (const [action, broken] of [
+      ["swap", () => (upstream.swap = fail({ code: "no_scanner" }, 503))],
+      ["swap", () => (upstream.swap = fail({}, 500))],
+      ["check", () => (upstream.poll = fail({ code: "no_scanner" }, 503))],
+      ["check", () => (upstream.poll = fail({}, 500))]
+    ] as const) {
+      upstream.poll = waiting;
+      broken();
+      await press(action);
+      const last = edits.at(-1)!;
+      expect(last.content).toContain("`/w Scanner`");
+      expect(last.content).toContain(code);
+      expect(last.content.split("⚠️")).toHaveLength(2);
+      expect(last.components).toBeUndefined();
+    }
+  });
+
+  it("removes the buttons on an expired or already-claimed check", async () => {
+    const { upstream, link, slash, press, edits, claims } = await setup();
+    await link();
+    await slash("verify");
+
+    upstream.swap = () => Response.json({ data: { status: "expired" } });
+    await press("swap");
+    expect(edits.at(-1)).toMatchObject({ components: [] });
+    expect(edits.at(-1)?.content).toContain("expired");
+
+    upstream.poll = () => new Response("gone", { status: 404 });
+    await press("check");
+    expect(edits.at(-1)?.content).toContain("expired");
+
+    upstream.poll = () =>
+      Response.json({ data: { status: "verified", name: "Alpha", world: "windia", ref: "discord:42" } });
+    claims.set("alpha", { ownerId: "web:faster" });
+    await press("check");
+    expect(edits.at(-1)?.content).toContain("already verified by another player");
+    expect(edits.at(-1)?.components).toEqual([]);
+  });
+
+  it("completes verification when a swap finds the whisper already arrived", async () => {
+    const { upstream, link, slash, press, edits, claims } = await setup();
+    await link();
+    await slash("verify");
+    upstream.swap = () => Response.json({ data: { status: "verified", code, scanner: "Scanner" } });
+    await press("swap");
+    expect(edits.at(-1)?.content).toContain("Verified Alpha (Windia)");
+    expect(claims.get("alpha")?.ownerId).toBe("discord:42");
   });
 });

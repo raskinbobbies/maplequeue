@@ -38,7 +38,7 @@ import {
   buildQueuePreferencePayload,
   buildRemovePanelPayload
 } from "./format.ts";
-import { canManageRoom } from "./state.ts";
+import { canManageRoom, resolveRealRoomUserId } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
 import {
   IGN_RE,
@@ -47,7 +47,8 @@ import {
   pollClassicRankVerify,
   startClassicRankVerify,
   swapClassicRankVerify,
-  type ClassicRankVerification
+  type ClassicRankVerification,
+  type ClassicRankVerifyFailure
 } from "./classicrank.ts";
 import {
   EDITOR_TOKEN_TTL_MS,
@@ -428,7 +429,7 @@ function verifyPendingReply(
   code: string,
   notice?: string | null
 ): VerifyReply {
-  const expiry = data.expiresIn !== null ? `\n_(Code expires <t:${Math.floor(Date.now() / 1000 + data.expiresIn)}:R>.)_` : "";
+  const expiry = `\n_(Code expires <t:${Math.floor(data.expiresAt / 1000)}:R>.)_`;
   return {
     content:
       `**Verify ${ign} (${world}) — in-game whisper**\n` +
@@ -519,9 +520,10 @@ async function handleVerifyButton(
   interactionId: string,
   actor: UserRef,
   action: string,
-  code: string
+  code: string,
+  shown: string | undefined
 ): Promise<VerifyReply> {
-  const retry = `Could not reach ClassicRank right now. Press the button again shortly — your code is \`${code}\`.`;
+  const retry = "Could not reach ClassicRank right now. Press the button again shortly.";
   const expired: VerifyReply = {
     content: "Verification code expired. Run `/map verify` to get a fresh code.",
     components: []
@@ -530,9 +532,14 @@ async function handleVerifyButton(
   if (!profile?.ign) {
     return { content: "Link your IGN with `/map ign`, then run `/map verify`.", components: [] };
   }
+  const failed = (failure: ClassicRankVerifyFailure): VerifyReply => {
+    if (failure.reason === "not_found") return expired;
+    const notice = failure.reason === "no_scanner" ? noScannerText(profile.world) : retry;
+    return keepInstructions(shown, notice, code);
+  };
   const polled = await pollClassicRankVerify(code, env.CLASSICRANK_API_KEY);
-  if (!polled.ok) return polled.reason === "not_found" ? expired : { content: retry };
-  const data = polled.data;
+  if (!polled.ok) return failed(polled);
+  const { data } = polled;
   if (
     data.ref !== `discord:${actor.id}` ||
     data.name?.toLowerCase() !== profile.ign.toLowerCase() ||
@@ -543,8 +550,17 @@ async function handleVerifyButton(
       components: []
     };
   }
-  if (data.status === "expired") return expired;
-  if (data.status === "verified") {
+
+  // A swap can find that the check finished or expired meanwhile
+  let current = data;
+  if (action === "swap" && data.status === "pending") {
+    const swapped = await swapClassicRankVerify(code, env.CLASSICRANK_API_KEY);
+    if (!swapped.ok) return failed(swapped);
+    current = swapped.data;
+  }
+
+  if (current.status === "expired") return expired;
+  if (current.status === "verified") {
     const done = await completeDiscordVerification(env, guildId, channelId, interactionId, actor, profile);
     return {
       content: done.ok
@@ -554,18 +570,21 @@ async function handleVerifyButton(
     };
   }
   if (action === "swap") {
-    const swapped = await swapClassicRankVerify(code, env.CLASSICRANK_API_KEY);
-    if (!swapped.ok) {
-      if (swapped.reason === "not_found") return expired;
-      return { content: swapped.reason === "no_scanner" ? noScannerText(profile.world) : retry };
-    }
-    return verifyPendingReply(profile.ign, profile.world, swapped.data, code);
+    return verifyPendingReply(profile.ign, profile.world, current, current.code ?? code);
   }
   const notice = sanitizeNote(data.heard?.message ?? data.note, 300) ?? "No whisper received yet.";
-  // Without a scanner name the instructions cannot be rebuilt, so leave the message's buttons alone
+  // Without a scanner name the instructions cannot be rebuilt
   return data.scanner
     ? verifyPendingReply(profile.ign, profile.world, data, code, notice)
-    : { content: `${notice}\nYour code is \`${code}\`.` };
+    : keepInstructions(shown, notice, code);
+}
+
+/** Add a warning under the instructions already on screen; omitted components keep the buttons. */
+function keepInstructions(shown: string | undefined, notice: string, code: string): VerifyReply {
+  const instructions = shown?.split("\n⚠️")[0];
+  return {
+    content: instructions ? `${instructions}\n⚠️ ${notice}` : `${notice}\nYour code is \`${code}\`.`
+  };
 }
 
 /** Reply now, or defer and edit the reply when ClassicRank may outlast Discord's 3 second window. */
@@ -574,14 +593,15 @@ async function respondVerify(
   env: Env,
   ctx: ExecutionContext | undefined,
   run: () => Promise<VerifyReply>,
-  onButton: boolean
+  onButton: boolean,
+  onError: VerifyReply = { content: "Verification failed unexpectedly. Please try again." }
 ): Promise<Response> {
   const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
   if (ctx && appId && interaction.token) {
     const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
     ctx.waitUntil(
       (async () => {
-        let reply: VerifyReply = { content: "Verification failed unexpectedly. Please try again." };
+        let reply = onError;
         try {
           reply = await run();
         } catch (err) {
@@ -1050,12 +1070,15 @@ async function handleComponent(
   if (parsed.roomId === "verify") {
     const guildId = interaction.guild_id;
     const channelId = interaction.channel_id;
+    const code = parsed.arg!;
+    const shown = interaction.message?.content;
     return respondVerify(
       interaction,
       env,
       ctx,
-      () => handleVerifyButton(env, guildId, channelId, interaction.id, actor, parsed.action, parsed.arg!),
-      true
+      () => handleVerifyButton(env, guildId, channelId, interaction.id, actor, parsed.action, code, shown),
+      true,
+      keepInstructions(shown, "Verification failed unexpectedly. Please try again.", code)
     );
   }
 
@@ -1221,9 +1244,9 @@ async function handleComponent(
     if (!canManageRoom(state, actor.id, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can move or assign players.");
     }
-    const targetUserId = interaction.data?.values?.[0];
-    if (!targetUserId) return ephemeralReply("No player selected.");
-    const subPanel = buildManageAssignTargetPayload(state, targetUserId);
+    const selected = interaction.data?.values?.[0];
+    if (!selected) return ephemeralReply("No player selected.");
+    const subPanel = buildManageAssignTargetPayload(state, resolveRealRoomUserId(state, selected));
     if (!subPanel) return ephemeralReply("That player is no longer in this room.");
     return Response.json({
       type: 7, // UPDATE_MESSAGE on the ephemeral Manage panel

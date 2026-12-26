@@ -24,6 +24,7 @@ import {
   leaveRoom,
   offerSpot,
   opaqueRoomUserId,
+  resolveRealRoomUserId,
   passLeader,
   refreshUserInRoom,
   removeUser,
@@ -2450,6 +2451,11 @@ export class MapRoomDO extends DurableObject<Env> {
         })
       );
       return res;
+    }
+
+    // Discord select menus carry public aliases rather than real user IDs
+    if ("targetUserId" in cmd && cmd.targetUserId) {
+      cmd.targetUserId = resolveRealRoomUserId(current, cmd.targetUserId);
     }
 
     let outcome: StateOutcome;

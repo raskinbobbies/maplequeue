@@ -224,7 +224,8 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
     } as unknown as Env;
 
     const origFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    let checkRef = "";
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("classicrank.com/api/v1/characters/RaskinRobbi")) {
         return Response.json({
@@ -244,6 +245,7 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
         });
       }
       if (url.endsWith("/api/v1/verify")) {
+        checkRef = (JSON.parse(String(init?.body)) as { ref: string }).ref;
         return Response.json(
           { data: { status: "pending", code: "LOUNGE-ABC123", scanner: "Scanner", expires_in: 600 } },
           { status: 201 }
@@ -256,7 +258,7 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
             code: "LOUNGE-ABC123",
             name: "RaskinRobbi",
             world: "windia",
-            ref: "web:realowner"
+            ref: checkRef
           }
         });
       }
@@ -278,14 +280,15 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
       // 1. Start a whisper check
       const startRes = await post("start", who);
       expect(startRes.status).toBe(200);
-      expect(((await startRes.json()) as { code: string }).code).toBe("LOUNGE-ABC123");
+      const started = (await startRes.json()) as { code: string; checkToken: string };
+      expect(started.code).toBe("LOUNGE-ABC123");
 
       // 2. The retired screenshot endpoint answers with a clear upgrade message
       const oldRes = await post("submit", { ...who, imageDataUrl: TINY_PNG_URI });
       expect(oldRes.status).toBe(410);
 
       // Polling after the whisper returns a signed verifiedToken
-      const subRes = await post("poll", { ...who, code: "LOUNGE-ABC123" });
+      const subRes = await post("poll", { ...who, code: "LOUNGE-ABC123", checkToken: started.checkToken });
       expect(subRes.status).toBe(200);
       const subData = (await subRes.json()) as { status: string; verifiedToken: string };
       expect(subData.status).toBe("verified");

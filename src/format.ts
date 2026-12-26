@@ -1,3 +1,4 @@
+import { opaqueRoomUserId } from "./state.ts";
 import type { MapPreset, RoomState } from "./types.ts";
 import {
   DISCORD_EPHEMERAL,
@@ -448,13 +449,13 @@ export function buildMovePanelPayload(state: RoomState): {
     if (s.occupant) {
       assignOptions.push({
         label: truncateCodePoints(s.occupant.ign || s.occupant.name, 100),
-        value: s.occupant.id,
+        value: opaqueRoomUserId(state, s.occupant.id),
         description: truncateCodePoints(`Seated: Spot ${s.index + 1} · ${s.label}`, 100)
       });
     } else if (s.pendingOffer) {
       assignOptions.push({
         label: truncateCodePoints(s.pendingOffer.user.ign || s.pendingOffer.user.name, 100),
-        value: s.pendingOffer.user.id,
+        value: opaqueRoomUserId(state, s.pendingOffer.user.id),
         description: truncateCodePoints(`Claiming: Spot ${s.index + 1} · ${s.label}`, 100)
       });
     }
@@ -464,7 +465,7 @@ export function buildMovePanelPayload(state: RoomState): {
     const pref = formatPreferredSpots(q.preferredSpots, state.spots);
     assignOptions.push({
       label: truncateCodePoints(q.user.ign || q.user.name, 100),
-      value: q.user.id,
+      value: opaqueRoomUserId(state, q.user.id),
       description: truncateCodePoints(`Waitlist #${i + 1} · Wants: ${pref}`, 100)
     });
   }
@@ -503,13 +504,13 @@ export function buildRemovePanelPayload(state: RoomState): {
     if (s.occupant) {
       seatedOrOfferedOptions.push({
         label: truncateCodePoints(s.occupant.ign || s.occupant.name, 100),
-        value: s.occupant.id,
+        value: opaqueRoomUserId(state, s.occupant.id),
         description: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100)
       });
     } else if (s.pendingOffer) {
       seatedOrOfferedOptions.push({
         label: truncateCodePoints(s.pendingOffer.user.ign || s.pendingOffer.user.name, 100),
-        value: s.pendingOffer.user.id,
+        value: opaqueRoomUserId(state, s.pendingOffer.user.id),
         description: truncateCodePoints(`Cancel offer · Spot ${s.index + 1} · ${s.label}`, 100)
       });
     }
@@ -530,7 +531,7 @@ export function buildRemovePanelPayload(state: RoomState): {
 
   const queueOptions = state.queue.slice(0, 25).map((q, i) => ({
     label: truncateCodePoints(q.user.ign || q.user.name, 100),
-    value: q.user.id,
+    value: opaqueRoomUserId(state, q.user.id),
     description: `Waitlist #${i + 1}`
   }));
   if (queueOptions.length > 0) {
@@ -576,7 +577,7 @@ export function buildManagePanelPayload(
     .slice(0, 25)
     .map((s) => ({
       label: truncateCodePoints(s.occupant!.ign || s.occupant!.name, 100),
-      value: s.occupant!.id,
+      value: opaqueRoomUserId(state, s.occupant!.id),
       description: truncateCodePoints(`Spot ${s.index + 1} · ${s.label}`, 100)
     }));
 
@@ -697,7 +698,7 @@ export function buildManageAssignTargetPayload(
         components: [
           {
             type: 3,
-            custom_id: buildCustomId(state.roomId, "seat_to", targetUserId),
+            custom_id: buildCustomId(state.roomId, "seat_to", opaqueRoomUserId(state, targetUserId)),
             placeholder: `Move or swap ${truncateCodePoints(displayName, 40)} to...`,
             options: moveOptions
           }
@@ -718,7 +719,7 @@ export function buildManageAssignTargetPayload(
         components: [
           {
             type: 3,
-            custom_id: buildCustomId(state.roomId, "seat_to", targetUserId),
+            custom_id: buildCustomId(state.roomId, "seat_to", opaqueRoomUserId(state, targetUserId)),
             placeholder: `Force-seat ${truncateCodePoints(displayName, 40)} (skip claim)...`,
             options: openOptions
           }
@@ -740,7 +741,7 @@ export function buildManageAssignTargetPayload(
           components: [
             {
               type: 3,
-              custom_id: buildCustomId(state.roomId, "offer_to", targetUserId),
+              custom_id: buildCustomId(state.roomId, "offer_to", opaqueRoomUserId(state, targetUserId)),
               placeholder: `⏳ Offer spot (3m claim) to ${truncateCodePoints(displayName, 30)}...`,
               options: openOptions
             }
@@ -752,7 +753,7 @@ export function buildManageAssignTargetPayload(
         components: [
           {
             type: 3,
-            custom_id: buildCustomId(state.roomId, "seat_to", targetUserId),
+            custom_id: buildCustomId(state.roomId, "seat_to", opaqueRoomUserId(state, targetUserId)),
             placeholder: `⚡ Seat ${truncateCodePoints(displayName, 30)} immediately...`,
             options: openOptions
           }
