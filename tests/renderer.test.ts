@@ -761,6 +761,19 @@ describe("tight mobile-first canvas", () => {
     }
   });
 
+  // The 8-spot custom layout on tomb is covered by the pending-offer fixtures below
+  it("seats Dilapidated Tomb's 4 preset spots without overlaps", () => {
+    const room = busyRoom("tomb");
+    expect(room.spots.map((s) => s.label)).toEqual(["Top", "Mid", "Lower", "Bot"]);
+    room.spots.forEach((s, i) => {
+      s.occupant = named(i);
+      s.pendingOffer = null;
+    });
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+    expect(rects(svg, /data-box="([^"]+)"/g)).toHaveLength(4);
+    expectClearMap(svg);
+  });
+
   it("keeps the crowded 8-spot Rotting Shaft II clear", () => {
     const preset = resolvePreset("rotting2")!;
     const room = busyRoom("rotting2");
