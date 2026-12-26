@@ -23,6 +23,7 @@ import {
   offerSpot,
   passLeader,
   removeUser,
+  reopenRoom,
   seatOrMoveUser,
   serializeRoomForWeb,
   setSpotEta,
@@ -1260,5 +1261,55 @@ describe("pre-offers on occupied spots", () => {
     const claimed = mustOk(claimSpot(next, 0, u("1", "Leader"), false, 2300));
     expect(claimed.spots[0]!.occupant?.id).toBe("guest_randy");
     expect(claimed.leaderId).toBe("1");
+  });
+});
+
+describe("reopening a closed map", () => {
+  const HOUR = 3_600_000;
+  const leader = u("111111111111111111", "Leader");
+  const closedRoom = (source: "web" | "discord") => {
+    let room: RoomState = { ...makeRoom(1_000), source, messageId: source === "web" ? null : "900000000000000001" };
+    const creator = room.spots[0]!.occupant!;
+    room = mustOk(joinQueue(room, u("222222222222222222", "Waiter"), 2_000));
+    room.spots[0]!.note = "kill left";
+    room.spots[1]!.pendingOffer = { user: u("3", "Stale"), offeredAt: 2_000, expiresAt: 3_000 };
+    room.spots[2]!.pendingOffer = { user: u("4", "Fresh"), offeredAt: 2_000, expiresAt: 10 * HOUR };
+    return { creator, closed: mustOk(closeRoom(room, creator, false, 5_000)) };
+  };
+
+  it.each(["web", "discord"] as const)("restores a closed %s room for the Leader or a Mod", (source) => {
+    const { creator, closed } = closedRoom(source);
+    const now = 2 * HOUR;
+    for (const res of [reopenRoom(closed, creator, false, now), reopenRoom(closed, leader, true, now)]) {
+      const next = mustOk(res);
+      expect(res).toMatchObject({ visualChanged: true });
+      expect(next).toMatchObject({ roomId: closed.roomId, status: "active", expiresAt: now + 24 * HOUR });
+      expect(next.visualRevision).toBe(closed.visualRevision + 1);
+      expect(next.queue).toEqual(closed.queue);
+      expect(next.spotHistory).toEqual(closed.spotHistory);
+      expect(next.spots[0]).toMatchObject({ note: "kill left", occupant: creator, seatedAt: 1_000, spotSeatedAt: now });
+      expect(next.spots[1]!.pendingOffer).toBeNull();
+      expect(next.spots[2]!.pendingOffer?.user.name).toBe("Fresh");
+
+      // The next stint starts at the reopen, not before the close
+      const left = mustOk(leaveRoom(next, creator, now + 60_000));
+      expect(left.spotHistory?.at(-1)).toMatchObject({ startedAt: now, endedAt: now + 60_000 });
+    }
+  });
+
+  it("rejects strangers, active rooms, unposted reservations and purged maps", () => {
+    const { creator, closed } = closedRoom("discord");
+    const stranger = u("999999999999999999", "Stranger");
+    expect(reopenRoom(closed, stranger, false, 6_000)).toEqual({
+      ok: false, error: "Only the Party Leader or a Mod can reopen this map."
+    });
+    expect(reopenRoom({ ...closed, status: "active" }, creator, true, 6_000)).toEqual({
+      ok: false, error: "This map queue is already active."
+    });
+    expect(reopenRoom({ ...closed, status: "opening" }, creator, true, 6_000).ok).toBe(false);
+    expect(reopenRoom({ ...closed, messageId: null }, creator, true, 6_000).ok).toBe(false);
+    const failed = expireRoom({ ...makeRoom(1_000), status: "opening" }, 2_000);
+    expect(reopenRoom(failed, creator, true, 3_000).ok).toBe(false);
+    expect(reopenRoom(closed, creator, true, closed.updatedAt + 24 * HOUR).ok).toBe(false);
   });
 });

@@ -9,6 +9,7 @@ import {
   SYNC_RECOVERY_ALARM_MS
 } from "./types.ts";
 import { sanitizeLabel } from "./discord-security.ts";
+import { upsertDirectoryEntry } from "./web-api.ts";
 import {
   addGuestPlayer,
   adoptGuestSeat,
@@ -16,6 +17,8 @@ import {
   claimLeader,
   claimSpot,
   closeRoom,
+  reopenRoom,
+  buildDiscordWebRoomCode,
   createRoom,
   editChannel,
   editSpots,
@@ -264,6 +267,16 @@ export type RoomCommand =
       type: "close";
       interactionId: string;
       roomId?: string;
+      actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
+      isMod: boolean;
+    }
+  | {
+      type: "reopen";
+      interactionId: string;
+      roomId: string;
+      sourceMessageId?: string;
       actorId: string;
       /** Live-checked identity, for cross-device Leader matching. */
       actor?: UserRef;
@@ -2989,6 +3002,10 @@ export class MapRoomDO extends DurableObject<Env> {
     }
 
     const current = this.reconcileExpiry(now);
+    // The only command a closed room accepts
+    if (cmd.type === "reopen" && current?.status === "closed") {
+      return this.handleReopen(cmd, current, now);
+    }
     const sourceMessageId = "sourceMessageId" in cmd ? cmd.sourceMessageId : undefined;
     const invalid = this.validateRoomContext(current, cmd.roomId, sourceMessageId);
     if (invalid || !current) {
@@ -3157,6 +3174,10 @@ export class MapRoomDO extends DurableObject<Env> {
       case "edit_spots":
         outcome = editSpots(current, cmd.spots, cmd.actor ?? cmd.actorId, cmd.isMod, now);
         break;
+      case "reopen":
+        // Closed rooms returned above, so this only explains why nothing happened
+        outcome = reopenRoom(current, cmd.actor ?? cmd.actorId, cmd.isMod, now);
+        break;
       case "close":
         outcome = closeRoom(current, cmd.actor ?? cmd.actorId, cmd.isMod, now);
         break;
@@ -3200,6 +3221,83 @@ export class MapRoomDO extends DurableObject<Env> {
     }
 
     return res;
+  }
+
+  private async handleReopen(
+    cmd: Extract<RoomCommand, { type: "reopen" }>,
+    current: RoomState,
+    now: number
+  ): Promise<RoomCommandResponse> {
+    const reject = (reply: string): RoomCommandResponse => {
+      const res: RoomCommandResponse = { ok: false, reply };
+      this.recordSeen(cmd.interactionId, res, now);
+      return res;
+    };
+    if (current.roomId !== cmd.roomId) return reject("That board is from an older map session.");
+    if (cmd.sourceMessageId && current.messageId && current.messageId !== cmd.sourceMessageId) {
+      return reject("That button belongs to an outdated board message.");
+    }
+    // A clicked button proves an ambiguous post did reach Discord
+    const closed: RoomState =
+      current.messageId === null && cmd.sourceMessageId
+        ? { ...current, messageId: cmd.sourceMessageId, source: "discord", discordLinked: true }
+        : current;
+    const outcome = reopenRoom(closed, cmd.actor ?? cmd.actorId, cmd.isMod, now);
+    if (!outcome.ok) return reject(outcome.error);
+
+    const res: RoomCommandResponse = { ok: true, reply: outcome.reply, state: outcome.state };
+    this.ctx.storage.transactionSync(() => {
+      this.saveState(outcome.state);
+      this.enqueueBoardEdit(outcome.state, now);
+      this.recordSeen(cmd.interactionId, res, now);
+    });
+    if (outcome.state.messageId) {
+      this.ctx.waitUntil(
+        this.armRecoveryAndSync(now).catch((err) => console.error("Reopen sync failed:", err))
+      );
+    }
+    const listed = await this.relistRoom(outcome.state.roomId);
+    await this.rescheduleAlarm(now + SYNC_RECOVERY_ALARM_MS);
+    return { ...res, state: listed ?? outcome.state };
+  }
+
+  /**
+   * Put a reopened room back in the web directory. Another room holding its code keeps it,
+   * and this one takes a new code.
+   */
+  private async relistRoom(roomId: string): Promise<RoomState | null> {
+    // Re-read after every await: another command may have closed or replaced the room
+    const live = (): RoomState | null => {
+      const state = this.loadState();
+      return state?.status === "active" && state.roomId === roomId ? state : null;
+    };
+    try {
+      let room = live();
+      if (!room) return null;
+      const isWeb = room.source === "web";
+      if (!isWeb && room.webCode) {
+        let claimed = false;
+        for (let attempt = 0; attempt < ROOM_CODE_ATTEMPTS && !claimed; attempt++) {
+          const outcome = await this.requestDirectoryClaim(room);
+          room = live();
+          if (!room) return null;
+          if (outcome === "error") break;
+          claimed = outcome === "claimed";
+          if (!claimed) {
+            room.webCode = generateDiscordRoomCode();
+            this.saveState(room);
+          }
+        }
+        this.saveDirectoryClaimExpiry(claimed ? room.expiresAt : Date.now() + 10 * 60_000);
+        if (!claimed) return room;
+      }
+      const code = room.webCode || buildDiscordWebRoomCode(room.guildId, room.channelId);
+      const doName = isWeb ? `web:${code}` : `${room.guildId}:${room.channelId}`;
+      await upsertDirectoryEntry(this.env, room, code, doName, false);
+    } catch (err) {
+      console.error("Reopened room could not be listed:", err);
+    }
+    return live();
   }
 
   override async alarm(): Promise<void> {

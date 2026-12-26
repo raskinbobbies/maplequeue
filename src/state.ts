@@ -19,6 +19,7 @@ import {
   MAX_VISUAL_QUEUE,
   MAX_VISUAL_SPOT_WAITERS,
   OFFER_TTL_MS,
+  CLOSED_ROOM_PURGE_MS,
   ROOM_TTL_MS
 } from "./types.ts";
 import { isGuestUserId, sanitizeLabel, sanitizeNote, validateAvatarHash } from "./discord-security.ts";
@@ -1805,6 +1806,49 @@ export function closeRoom(
   endAllStints(next, now);
   bumpRevision(next, now, false);
   return { ok: true, state: next, visualChanged: false, reply: "Ended the map queue." };
+}
+
+export const REOPEN_FORBIDDEN_ERROR = "Only the Party Leader or a Mod can reopen this map.";
+
+/** Brings a closed map back with its spots, party, waitlist and history intact. */
+export function reopenRoom(
+  state: RoomState,
+  actorId: LeaderActor,
+  isMod: boolean,
+  now: number
+): StateOutcome {
+  if (state.status === "active") {
+    return { ok: false, error: "This map queue is already active." };
+  }
+  // A Discord reservation that never posted was never a map
+  if (state.status !== "closed" || (state.source !== "web" && !state.messageId)) {
+    return { ok: false, error: "This map queue can't be reopened." };
+  }
+  if (!canManageRoom(state, actorId, isMod)) {
+    return { ok: false, error: REOPEN_FORBIDDEN_ERROR };
+  }
+  // Pending Discord work can delay the purge, so the window is checked here too
+  if (now >= state.updatedAt + CLOSED_ROOM_PURGE_MS) {
+    return { ok: false, error: "This map closed more than 24 hours ago. Open a new one." };
+  }
+  const next = cloneState(state);
+  next.status = "active";
+  next.pendingLeaderClaim = null;
+  for (const spot of next.spots) {
+    if (spot.pendingOffer && now >= spot.pendingOffer.expiresAt) spot.pendingOffer = null;
+    if (!spot.occupant) continue;
+    // New stint, so the closed downtime is not counted
+    spot.spotSeatedAt = now;
+    spot.seatedAt = spot.seatedAt ?? now;
+    spot.leavingAt = null;
+  }
+  bumpRevision(next, now, true);
+  return {
+    ok: true,
+    state: next,
+    visualChanged: true,
+    reply: `Reopened **${next.mapName}** (Ch. ${next.ch} · ${next.world}).`
+  };
 }
 
 export const ETA_FORBIDDEN_ERROR = "Only the seated player, Leader, or a Mod can set a leave time.";

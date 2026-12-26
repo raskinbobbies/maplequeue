@@ -1,3 +1,4 @@
+import { parseCustomId } from "../src/discord-security.ts";
 import { passLeader, removeUser, stepDownLeader } from "../src/state.ts";
 import { buildQueuePreferencePayload } from "../src/format.ts";
 import { describe, expect, it } from "vitest";
@@ -685,5 +686,29 @@ describe("Manage Players hub", () => {
   it("points to Manage Players for adding in-game guests in the help text", () => {
     expect(buildDiscordHelpText()).toContain("**Manage Players** (add in-game guests");
     expect(buildDiscordHelpText()).not.toContain("**+ Add**");
+  });
+});
+
+describe("closed board", () => {
+  it("offers only Reopen Map and stays within Discord limits with 8 full spots", () => {
+    const preset = resolvePreset("pd3")!;
+    const player = (n: number): UserRef => ({ id: `${n}`.repeat(18), name: `Player${n}`, ign: `Player${n}`, avatar: null });
+    const room = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", creator: player(1), now: 1_000,
+      spots: Array.from({ length: 8 }, (_, i) => ({ label: `Spot ${i + 1}`, x: 0.5, y: 0.5, note: "n".repeat(60) }))
+    });
+    room.spots.forEach((spot, i) => (spot.occupant = player(i + 1)));
+    room.queue = Array.from({ length: MAX_QUEUE }, (_, i) => ({ user: player((i % 9) + 1), joinedAt: 1_000 }));
+    room.status = "closed";
+
+    const board = buildBoardPayload(room, { attachmentFilename: "map-r1.png" });
+    expect(countComponents(board.components)).toBeLessThanOrEqual(40);
+    expect(countTextChars(board.components)).toBeLessThanOrEqual(4000);
+    expect(actionRows(board.components).flat()).toEqual([
+      { type: 2, style: 2, label: "Reopen Map", custom_id: "mq:r1:reopen" }
+    ]);
+    expect(parseCustomId("mq:r1:reopen")).toEqual({ roomId: "r1", action: "reopen" });
+    expect(JSON.stringify(buildBoardPayload({ ...room, status: "active" }).components)).not.toContain("Reopen Map");
   });
 });

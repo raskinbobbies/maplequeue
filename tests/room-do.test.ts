@@ -1468,6 +1468,18 @@ describe("MapRoomDO sticky check throttle", () => {
     return { calls, channel, mock, run, join, leader };
   }
 
+  it("flips a closed Discord board back to live buttons and a fresh image on reopen", async () => {
+    const { calls, mock, run, leader } = await setup();
+    await run({ type: "close", actorId: leader.id, isMod: false });
+    const closed = mock.getState()!;
+    await run({ type: "reopen", actorId: leader.id, isMod: false, sourceMessageId: "board-1" });
+    expect(mock.getState()).toMatchObject({ status: "active", roomId: "r1" });
+    expect(mock.getState()!.visualRevision).toBe(closed.visualRevision + 1);
+    expect(calls.patches).toBe(2);
+    expect(mock.getPending()).toEqual([]);
+    expect(mock.getAlarm()).toBeLessThanOrEqual(mock.getState()!.expiresAt);
+  });
+
   it("patches in place without a channel read within 12s, then checks again after idle chat", async () => {
     const { calls, channel, join } = await setup();
     await join("u2");
