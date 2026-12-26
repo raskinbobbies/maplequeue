@@ -251,23 +251,34 @@ describe("classicrank guild info, batch and roster", () => {
     }
   });
 
-  it("makes one upstream call for concurrent identical lookups", async () => {
+  it("does not carry a failed lookup over to later calls, and caches the success", async () => {
+    let fail = true;
     const mock = vi.fn(async (input: RequestInfo | URL) => {
+      if (fail) throw new DOMException("aborted", "AbortError");
       const url = new URL(String(input));
       const character = { name: "Alpha", photo: "https://classicrank.com/photos/1.png" };
       if (url.pathname.includes("/guilds/")) return Response.json({ data: { name: "Delulu" } });
       return Response.json({ data: url.searchParams.has("names") ? [character] : character });
     });
-    const fetchImpl = mock as typeof fetch;
-    const five = <T>(run: () => Promise<T>) => Promise.all(Array.from({ length: 5 }, run));
-
-    await five(() => lookupClassicRankCharacter("Alpha", "Windia", fetchImpl, "k"));
-    expect(mock).toHaveBeenCalledTimes(1);
-    await five(() => lookupClassicRankGuild("Delulu", "Windia", "k", fetchImpl));
-    expect(mock).toHaveBeenCalledTimes(2);
-    const batches = await five(() => lookupClassicRankCharactersBatch(["Alpha", "Bravo"], "Windia", "k", fetchImpl));
-    expect(mock).toHaveBeenCalledTimes(3);
-    expect(batches.map((b) => b.characters.length)).toEqual([1, 1, 1, 1, 1]);
+    vi.stubGlobal("fetch", mock);
+    try {
+      // The single lookup only caches when it runs on the global fetch
+      for (const run of [
+        () => lookupClassicRankCharacter("Alpha", "Windia", fetch, "k"),
+        () => lookupClassicRankGuild("Delulu", "Windia", "k"),
+        () => lookupClassicRankCharactersBatch(["Alpha"], "Zenith", "k")
+      ]) {
+        mock.mockClear();
+        fail = true;
+        expect(await run()).toMatchObject({ ok: false, reason: "unavailable" });
+        fail = false;
+        expect(await run()).toMatchObject({ ok: true });
+        expect(await run()).toMatchObject({ ok: true });
+        expect(mock).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("omits guild from batch fields without a key", async () => {

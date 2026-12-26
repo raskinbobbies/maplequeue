@@ -31,10 +31,6 @@ const guildCache = new Map<string, CacheEntry<ClassicRankGuild | null>>();
 // Upstream 429 cooldown: while active, nothing is sent to ClassicRank
 let rateLimitedUntil = 0;
 
-const inFlightSingle = new Map<string, Promise<ClassicRankLookupResult>>();
-const inFlightBatch = new Map<string, Promise<ClassicRankBatchResult>>();
-const inFlightGuild = new Map<string, Promise<ClassicRankGuildResult>>();
-
 function isCoolingDown(): boolean {
   return Date.now() < rateLimitedUntil;
 }
@@ -44,15 +40,6 @@ function startCooldown(res: Response): void {
   const seconds = /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
   const clamped = Number.isFinite(seconds) ? Math.min(120, Math.max(5, seconds)) : 30;
   rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + clamped * 1000);
-}
-
-function shareInFlight<T>(map: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> {
-  let pending = map.get(key);
-  if (!pending) {
-    pending = run().finally(() => map.delete(key));
-    map.set(key, pending);
-  }
-  return pending;
 }
 
 function readCache<T>(cache: Map<string, CacheEntry<T>>, key: string): CacheEntry<T> | undefined {
@@ -82,9 +69,6 @@ export function clearClassicRankCache(): void {
   lookupCache.clear();
   batchCache.clear();
   guildCache.clear();
-  inFlightSingle.clear();
-  inFlightBatch.clear();
-  inFlightGuild.clear();
   rateLimitedUntil = 0;
 }
 
@@ -255,20 +239,7 @@ export async function lookupClassicRankCharacter(
     }
     if (cached) lookupCache.delete(cacheKey);
   }
-  return shareInFlight(inFlightSingle, cacheKey, () =>
-    fetchCharacter(ign, worldSlug, cacheKey, fetchImpl, apiKey)
-  );
-}
-
-async function fetchCharacter(
-  ign: string,
-  worldSlug: string,
-  cacheKey: string,
-  fetchImpl: typeof fetch,
-  apiKey?: string
-): Promise<ClassicRankLookupResult> {
   if (isCoolingDown()) return { ok: false, reason: "rate_limited" };
-  const now = Date.now();
   const url = `${CLASSICRANK_API_BASE}/characters/${encodeURIComponent(ign)}?world=${worldSlug}`;
 
   const cacheAndReturn = (result: ClassicRankLookupResult): ClassicRankLookupResult => {
@@ -363,24 +334,8 @@ export async function lookupClassicRankCharactersBatch(
   }
   if (missing.size === 0) return { ok: true, characters };
 
-  const key = `${worldSlug}:${[...missing.keys()].sort().join(",")}`;
-  const fetched = await shareInFlight(inFlightBatch, key, () =>
-    fetchBatch(missing, world, apiKey, fetchImpl)
-  );
-  return { ...fetched, characters: [...characters, ...fetched.characters] };
-}
-
-async function fetchBatch(
-  requested: Map<string, string>,
-  world: World,
-  apiKey: string | undefined,
-  fetchImpl: typeof fetch
-): Promise<ClassicRankBatchResult> {
-  const characters: ClassicRankBatchCharacter[] = [];
   if (isCoolingDown()) return { ok: false, reason: "rate_limited", characters };
 
-  const worldSlug = world === "Zenith" ? "zenith" : "windia";
-  const missing = new Map(requested);
   // Guild fields need a partner key; asking without one gets the whole request refused
   const fields = `name,level,job,photo,verified${apiKey?.trim() ? ",guild" : ""}`;
   const url =
@@ -451,20 +406,7 @@ export async function lookupClassicRankGuild(
   if (cached) {
     return cached.value ? { ok: true, guild: cached.value } : { ok: false, reason: "not_found" };
   }
-  return shareInFlight(inFlightGuild, cacheKey, () =>
-    fetchGuild(name, world, cacheKey, apiKey, fetchImpl)
-  );
-}
-
-async function fetchGuild(
-  name: string,
-  world: World,
-  cacheKey: string,
-  apiKey: string,
-  fetchImpl: typeof fetch
-): Promise<ClassicRankGuildResult> {
   if (isCoolingDown()) return { ok: false, reason: "rate_limited" };
-  const worldSlug = world === "Zenith" ? "zenith" : "windia";
   const notFound = (): ClassicRankGuildResult => {
     writeCache(guildCache, MAX_GUILD_CACHE, cacheKey, null, MISS_CACHE_TTL_MS);
     return { ok: false, reason: "not_found" };
