@@ -632,7 +632,11 @@ describe("crowded avatars on a narrow shaft", () => {
         expect(hit(labels[i]!, labels[j]!)).toBe(false);
       }
     }
-    expect(svg).toContain("data-avatar-anchor=");
+    const dots = circles(/<circle data-anchor-dot="\d+" cx="([\d.]+)" cy="([\d.]+)" r="(3)"/g);
+    expect(dots.length).toBeGreaterThan(0);
+    for (const dot of dots) {
+      for (const box of [...avatars, ...badges, ...labels]) expect(hit(dot, box)).toBe(false);
+    }
   });
 
   it("keeps zone bands when a pin is dragged off-center and ignores 5 and 7 digit hex tints", () => {

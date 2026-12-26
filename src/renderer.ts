@@ -318,7 +318,11 @@ function drawSpots(
 
   // Avatars sit on their pins unless that would hide another one; place them all before any label
   const taken: Box[] = [];
-  for (const a of anchors) {
+  // No avatar may hide another spot's pin, which is where its dot goes if that avatar moves
+  const pinBoxes: Box[] = anchors.map((a) => ({ x: a.px - 5, y: a.py - 5, w: 10, h: 10 }));
+  const anchorDots: string[] = [];
+  const displacedPins: Box[] = [];
+  for (const [i, a] of anchors.entries()) {
     if (!a.user) continue;
     // Footprint covers the verified ring, spot number badge and leader crown
     const top = r + (a.isLead ? 14 : 5);
@@ -330,8 +334,10 @@ function drawSpots(
       w,
       h
     };
-    if (taken.some((t) => overlapArea(box, t) > 0)) {
-      box = placeBox(w, h, [], [box.x + w / 2, box.y + h / 2], taken, bounds).box;
+    const otherPins = pinBoxes.filter((_, j) => j !== i);
+    if ([...taken, ...otherPins].some((t) => overlapArea(box, t) > 0)) {
+      // A moved avatar leaves a dot behind, so it must clear its own pin too
+      box = placeBox(w, h, [], [box.x + w / 2, box.y + h / 2], [...taken, ...pinBoxes], bounds).box;
     }
     taken.push(box);
     const cx = box.x + r + 5;
@@ -339,12 +345,19 @@ function drawSpots(
     if (Math.hypot(cx - a.cx, cy - a.cy) > 6) {
       const color = SPOT_COLORS[a.spot.index % SPOT_COLORS.length]!;
       pins.push(
-        `<g data-avatar-anchor="${a.spot.index}"><line x1="${a.px.toFixed(1)}" y1="${a.py.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="${color}" stroke-width="1.2" stroke-opacity="0.8"/><circle cx="${a.px.toFixed(1)}" cy="${a.py.toFixed(1)}" r="3" fill="${color}"/></g>`
+        `<line data-avatar-anchor="${a.spot.index}" x1="${a.px.toFixed(1)}" y1="${a.py.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="${color}" stroke-width="1.2" stroke-opacity="0.8"/>`
       );
+      anchorDots.push(
+        `<circle data-anchor-dot="${a.spot.index}" cx="${a.px.toFixed(1)}" cy="${a.py.toFixed(1)}" r="3" fill="${color}" stroke="#ffffff" stroke-width="1.5"/>`
+      );
+      displacedPins.push(pinBoxes[i]!);
     }
     a.cx = cx;
     a.cy = cy;
   }
+  // Dots go over every leader line, and labels stay off them
+  pins.push(...anchorDots);
+  taken.push(...displacedPins);
 
   anchors.forEach(({ spot, px, py, cx, cy, user, isLead }, i) => {
     const isPending = !spot.occupant && Boolean(spot.pendingOffer);
