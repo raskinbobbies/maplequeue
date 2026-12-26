@@ -39,6 +39,8 @@ import {
   seatOrMoveUser,
   serializeRoomForWeb,
   isStaleDiscordCode,
+  generateDiscordRoomCode,
+  ROOM_CODE_ATTEMPTS,
   updateQueuePreference,
   setSpotEta,
   type LeaderActor,
@@ -298,6 +300,8 @@ export interface RoomCommandResponse {
   state?: RoomState;
   /** Set by `adopt_guest`: false when there was no guest seat to link. */
   adopted?: boolean;
+  /** Set by `open_web` when the code's room is still active, so the caller can pick another. */
+  codeTaken?: boolean;
 }
 
 type PendingEditRow = {
@@ -497,6 +501,10 @@ export class MapRoomDO extends DurableObject<Env> {
           channel_id TEXT NOT NULL,
           next_retry_at INTEGER NOT NULL,
           attempts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS directory_claim (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          expires_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS sync_meta (
           id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1081,6 +1089,11 @@ export class MapRoomDO extends DurableObject<Env> {
     const deadlines: number[] = [];
     if (state && state.status === "active") {
       deadlines.push(state.expiresAt);
+      // The room has outlived its directory row: wake in time to renew it
+      const published = this.directoryClaimExpiry();
+      if (state.source !== "web" && published !== null && state.expiresAt > published) {
+        deadlines.push(published);
+      }
       for (const spot of state.spots) {
         if (spot.pendingOffer) {
           deadlines.push(spot.pendingOffer.expiresAt);
@@ -1907,6 +1920,46 @@ export class MapRoomDO extends DurableObject<Env> {
         }))
       });
     }
+    if (url.pathname === "/directory/claim" && request.method === "POST") {
+      const b = (await request.json()) as {
+        code?: string;
+        doName?: string;
+        roomId?: string;
+        expiresAt?: number;
+      };
+      if (!b?.code || !b.doName || !b.roomId) {
+        return new Response("Invalid directory claim", { status: 400 });
+      }
+      const now = Date.now();
+      this.ctx.storage.sql.exec("DELETE FROM web_rooms WHERE expires_at < ?", now - 3600_000);
+      // Check and insert run with no await between them, so two boards cannot claim one code.
+      // Any row counts as taken: its expiry can lag behind a room that is still in use.
+      const holder = this.ctx.storage.sql
+        .exec<{ do_name: string }>("SELECT do_name FROM web_rooms WHERE code = ? LIMIT 1", b.code)
+        .toArray()[0];
+      if (holder) {
+        if (holder.do_name !== b.doName) return Response.json({ claimed: false });
+        this.ctx.storage.sql.exec(
+          "UPDATE web_rooms SET expires_at = MAX(expires_at, ?) WHERE code = ?",
+          b.expiresAt ?? now + 86_400_000,
+          b.code
+        );
+        return Response.json({ claimed: true });
+      }
+      // 'reserved' reads back as closed until the open board upserts its real entry
+      this.ctx.storage.sql.exec(
+        `INSERT INTO web_rooms (
+           code, do_name, room_id, source, map_slug, map_name, short_name,
+           ch, world, active_count, spot_count, queue_count, is_public, status, updated_at, expires_at
+         ) VALUES (?, ?, ?, 'discord', 'custom', 'Map', 'Map', 1, 'Windia', 0, 1, 0, 0, 'reserved', ?, ?)`,
+        b.code,
+        b.doName,
+        b.roomId,
+        now,
+        b.expiresAt ?? now + 86_400_000
+      );
+      return Response.json({ claimed: true });
+    }
     if (url.pathname === "/directory" && request.method === "PUT") {
       const b = (await request.json()) as {
         code?: string;
@@ -1935,7 +1988,6 @@ export class MapRoomDO extends DurableObject<Env> {
            ch, world, active_count, spot_count, queue_count, is_public, status, updated_at, expires_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(code) DO UPDATE SET
-           do_name = excluded.do_name,
            room_id = excluded.room_id,
            source = excluded.source,
            map_slug = excluded.map_slug,
@@ -1949,7 +2001,8 @@ export class MapRoomDO extends DurableObject<Env> {
            is_public = excluded.is_public,
            status = excluded.status,
            updated_at = excluded.updated_at,
-           expires_at = excluded.expires_at`,
+           expires_at = excluded.expires_at
+         WHERE web_rooms.do_name = excluded.do_name`,
         b.code,
         b.doName,
         b.roomId,
@@ -2461,6 +2514,79 @@ export class MapRoomDO extends DurableObject<Env> {
     throw new Error("Unreachable");
   }
 
+  private directoryClaimExpiry(): number | null {
+    const rows = this.ctx.storage.sql
+      .exec<{ expires_at: number }>("SELECT expires_at FROM directory_claim WHERE id = 1")
+      .toArray();
+    return rows[0]?.expires_at ?? null;
+  }
+
+  private saveDirectoryClaimExpiry(expiresAt: number): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO directory_claim (id, expires_at) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET expires_at = excluded.expires_at`,
+      expiresAt
+    );
+  }
+
+  /** Claim or renew the board's code. "error" means the directory gave no answer. */
+  private async requestDirectoryClaim(room: RoomState): Promise<"claimed" | "taken" | "error"> {
+    try {
+      const directory = this.env.MAP_ROOMS.get(this.env.MAP_ROOMS.idFromName("global:web_directory"));
+      const res = await directory.fetch("https://room.internal/directory/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: room.webCode,
+          doName: `${room.guildId}:${room.channelId}`,
+          roomId: room.roomId,
+          expiresAt: room.expiresAt
+        })
+      });
+      if (!res.ok) {
+        console.error("Room code claim failed:", res.status);
+        return "error";
+      }
+      return ((await res.json()) as { claimed?: boolean }).claimed === false ? "taken" : "claimed";
+    } catch (err) {
+      console.error("Room code claim failed:", err);
+      return "error";
+    }
+  }
+
+  /**
+   * Claim the new board's code, swapping in another while a different room holds it.
+   * An unreachable directory gets a long code instead of blocking `/map open`.
+   */
+  private async claimDiscordCode(room: RoomState): Promise<boolean> {
+    this.saveDirectoryClaimExpiry(room.expiresAt);
+    for (let attempt = 0; attempt < ROOM_CODE_ATTEMPTS; attempt++) {
+      if (attempt > 0) {
+        room.webCode = generateDiscordRoomCode();
+        this.saveState(room);
+      }
+      const outcome = await this.requestDirectoryClaim(room);
+      if (outcome === "claimed") return true;
+      if (outcome === "error") {
+        room.webCode = generateDiscordRoomCode(8);
+        this.saveState(room);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Actions extend a board's life without touching the directory, so renew its row from the alarm. */
+  private async refreshDirectoryClaim(now: number): Promise<void> {
+    const published = this.directoryClaimExpiry();
+    if (published === null || now < published) return;
+    const state = this.loadState();
+    if (!state || state.status !== "active" || state.source === "web" || !state.webCode) return;
+    const outcome = await this.requestDirectoryClaim(state);
+    // The row is purged an hour after it expires, which leaves room for several retries
+    this.saveDirectoryClaimExpiry(outcome === "error" ? now + 10 * 60_000 : state.expiresAt);
+  }
+
   private async executeOpenUnlocked(
     cmd: Extract<RoomCommand, { type: "open" }>,
     now: number
@@ -2515,11 +2641,6 @@ export class MapRoomDO extends DurableObject<Env> {
       }
     }
 
-    const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
-    const codeBytes = new Uint8Array(8);
-    crypto.getRandomValues(codeBytes);
-    let randomWebCode = "dc";
-    for (const b of codeBytes) randomWebCode += alphabet[b % alphabet.length];
     const reservation: RoomState = {
       ...createRoom({
         roomId: cmd.roomId,
@@ -2536,7 +2657,7 @@ export class MapRoomDO extends DurableObject<Env> {
         status: "opening"
       }),
       // Set now, so a board still opening, or one that failed to post, never matches the channel's legacy code
-      webCode: randomWebCode
+      webCode: generateDiscordRoomCode()
     };
     // Sockets opened with the previous room's code must not follow this one; reconnecting re-checks the code
     for (const ws of this.ctx.getWebSockets?.() ?? []) {
@@ -2547,6 +2668,11 @@ export class MapRoomDO extends DurableObject<Env> {
       }
     }
     this.saveState(reservation);
+
+    if (!(await this.claimDiscordCode(reservation))) {
+      this.saveState(expireRoom(reservation, Date.now()));
+      return { ok: false, reply: "Could not create a room code. Please try again." };
+    }
 
     const activeView: RoomState = {
       ...reservation,
@@ -2780,10 +2906,12 @@ export class MapRoomDO extends DurableObject<Env> {
 
     if (cmd.type === "open_web") {
       const existing = this.reconcileExpiry(now);
-      if (existing && existing.status === "active") {
+      // Closed rooms too: their 24h signed tokens would otherwise open the new room
+      if (existing) {
         return {
           ok: false,
-          reply: "A room with that code is already active."
+          reply: "A room with that code is already in use.",
+          codeTaken: true
         };
       }
       const created = createRoom({
@@ -2802,6 +2930,14 @@ export class MapRoomDO extends DurableObject<Env> {
       });
       created.source = "web";
       created.webCode = cmd.webCode;
+      // Sockets left from a purged room must not follow this one
+      for (const ws of this.ctx.getWebSockets?.() ?? []) {
+        try {
+          ws.close(1012, "Room replaced");
+        } catch {
+          // Already closed
+        }
+      }
       const res: RoomCommandResponse = {
         ok: true,
         reply: `Opened **${created.mapName}** (Ch. ${created.ch} · ${created.world}).`,
@@ -3054,6 +3190,7 @@ export class MapRoomDO extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     const now = Date.now();
     this.reconcileExpiry(now);
+    await this.refreshDirectoryClaim(now);
     await this.triggerSync();
   }
 }

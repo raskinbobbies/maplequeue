@@ -18,6 +18,9 @@ import {
 import { isGuestUserId, sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
   buildDiscordWebRoomCode,
+  generateDiscordRoomCode,
+  generateWebRoomCode,
+  ROOM_CODE_ATTEMPTS,
   canManageRoom,
   isStaleDiscordCode,
   ETA_FORBIDDEN_ERROR,
@@ -50,7 +53,7 @@ import {
 } from "./verify.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
-export { buildDiscordWebRoomCode };
+export { buildDiscordWebRoomCode, generateDiscordRoomCode, generateWebRoomCode };
 
 export const WEB_APP_ORIGIN = "https://maplelounge.app";
 export const WEB_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
@@ -294,15 +297,6 @@ export async function verifyVerifyCheckToken(
 function newVerifyRef(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
   return `mlchk_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
-}
-
-export function generateRoomCode(prefix = ""): string {
-  const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
-  const bytes = new Uint8Array(8);
-  crypto.getRandomValues(bytes);
-  let out = prefix;
-  for (const b of bytes) out += alphabet[b % alphabet.length];
-  return out;
 }
 
 export function buildWebRoomUrl(code: string, token?: string, verifyPassToken?: string): string {
@@ -1365,8 +1359,6 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: ownership.error }, ownership.status);
     }
 
-    const code = generateRoomCode();
-    const doName = `web:${code}`;
     // `ign_`, `guest_` and Discord IDs are reserved; a new room may only be led by a browser ID
     const rawCreatorId: unknown = body.creator?.id;
     if (rawCreatorId != null && !isWebUserId(rawCreatorId)) {
@@ -1390,31 +1382,45 @@ export async function handleWebApiRequest(
     const mapSlug = preset ? preset.slug : "custom";
     // Queues are strictly private to each party (accessible only via link/code)
     const isPublic = false;
-    const roomId = `w_${code}`;
 
-    const stub = env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName(doName));
-    const openRes = await stub.fetch("https://room.internal/command", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        type: "open_web",
-        interactionId: `webopen:${code}`,
-        roomId,
-        webCode: code,
-        mapSlug,
-        mapName,
-        shortName,
-        ch,
-        world,
-        spots,
-        creator,
-        isPublic
-      } satisfies RoomCommand)
-    });
-    if (!openRes.ok) {
+    // The room's own object refuses a code whose room is still active, so creation needs no extra lookup
+    let code = "";
+    let doName = "";
+    let roomId = "";
+    let openData: (RoomCommandResponse & { state?: RoomState }) | null = null;
+    for (let attempt = 0; attempt < ROOM_CODE_ATTEMPTS; attempt++) {
+      code = generateWebRoomCode();
+      doName = `web:${code}`;
+      roomId = `w_${code}`;
+      const stub = env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName(doName));
+      const openRes = await stub.fetch("https://room.internal/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "open_web",
+          // Unique per request: a repeated code must not replay the other room's cached response
+          interactionId: `webopen:${code}:${crypto.randomUUID()}`,
+          roomId,
+          webCode: code,
+          mapSlug,
+          mapName,
+          shortName,
+          ch,
+          world,
+          spots,
+          creator,
+          isPublic
+        } satisfies RoomCommand)
+      });
+      if (!openRes.ok) {
+        return jsonWithCors(request, { ok: false, error: "Could not create room." }, 500);
+      }
+      openData = (await openRes.json()) as RoomCommandResponse & { state?: RoomState };
+      if (!openData.codeTaken) break;
+    }
+    if (!openData || openData.codeTaken) {
       return jsonWithCors(request, { ok: false, error: "Could not create room." }, 500);
     }
-    const openData = (await openRes.json()) as RoomCommandResponse & { state?: RoomState };
     if (!openData.ok || !openData.state) {
       return jsonWithCors(request, { ok: false, error: openData.reply }, 400);
     }

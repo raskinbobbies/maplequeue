@@ -1643,14 +1643,8 @@ describe("web request Durable Object hops", () => {
 
   it("skips the directory lookup for web rooms and signed room tokens", async () => {
     const { env, hops, api, count } = await setup();
-    // A random code can start with "dc", which takes the directory path
-    vi.spyOn(crypto, "getRandomValues").mockImplementationOnce((bytes) => {
-      (bytes as Uint8Array).fill(0);
-      return bytes;
-    });
     const opened = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha" } });
     const code = opened.body.code as string;
-    expect(code).toBe("aaaaaaaa");
     hops.length = 0;
     expect((await api(`/${code}`)).status).toBe(200);
     const session = { Authorization: `Bearer ${opened.body.sessionToken}` };

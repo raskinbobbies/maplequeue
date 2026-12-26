@@ -41,7 +41,10 @@ export function createRoomNamespace(env: Env) {
         room = new MapRoomDO(createSqliteState().state, env);
         rooms.set(name, room);
       }
-      return { fetch: (url: string, init?: RequestInit) => room.fetch(new Request(url, init)) };
+      return {
+        fetch: (url: string, init?: RequestInit) => room.fetch(new Request(url, init)),
+        alarm: () => room.alarm()
+      };
     }
   } as unknown as DurableObjectNamespace;
 }
