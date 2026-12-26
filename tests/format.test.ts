@@ -14,7 +14,15 @@ import {
   countComponents,
   countTextChars
 } from "../src/format.ts";
-import { addGuestPlayer, createRoom, joinQueue, leaveRoom, offerSpot, seatOrMoveUser } from "../src/state.ts";
+import {
+  addGuestPlayer,
+  createRoom,
+  joinQueue,
+  leaveRoom,
+  offerSpot,
+  resolveRealRoomUserId,
+  seatOrMoveUser
+} from "../src/state.ts";
 import { autocompletePresets, MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
 import { DISCORD_IS_COMPONENTS_V2, MAX_QUEUE, type RoomState, type UserRef } from "../src/types.ts";
 
@@ -174,7 +182,7 @@ describe("format and Discord limits", () => {
     // Step-2 Assign/Swap panel for a seated player offers swapping with the other 7 spots
     const moveSub = buildManageAssignTargetPayload(room, "s1");
     expect(moveSub).not.toBeNull();
-    expect(JSON.stringify(moveSub!.components)).toContain("mq:r9:seat_to:s1");
+    expect(JSON.stringify(moveSub!.components)).toContain(`mq:r9:seat_to:${room.publicAliases!["s1"]}`);
 
     const modal = buildEditChannelModal(room.roomId, room.ch);
     expect(modal.type).toBe(9);
@@ -284,5 +292,47 @@ describe("spot notes on the board card", () => {
     expect(row).not.toContain("://e.vil");
     expect(row).not.toContain("**a**");
     expect(board.allowed_mentions).toEqual({ parse: [] });
+  });
+});
+
+describe("Discord select menus", () => {
+  it("never carry raw web or Discord user ids, only aliases the room can resolve", () => {
+    const preset = resolvePreset("pd3")!;
+    let room = createRoom({
+      roomId: "r1",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: preset.slug,
+      mapName: preset.name,
+      shortName: preset.shortName,
+      ch: 1,
+      world: "Windia",
+      spots: preset.spots,
+      creator: u("web_secretleader", "Lead"),
+      now: 1000
+    });
+    room = mustOk(joinQueue(room, u("web_secretqueued", "Waiting"), 1001));
+    room = mustOk(joinQueue(room, u("123456789012", "Seated"), 1002));
+    room = mustOk(seatOrMoveUser(room, "123456789012", 1, "web_secretleader", false, 1003));
+    room = mustOk(joinQueue(room, u("web_secretoffered", "Offered"), 1004));
+    room = mustOk(offerSpot(room, 2, "web_secretleader", false, 1005, "web_secretoffered"));
+
+    const panels = [
+      buildMovePanelPayload(room),
+      buildRemovePanelPayload(room),
+      buildManagePanelPayload(room, { actorId: "web_secretleader" }),
+      buildManageAssignTargetPayload(room, "web_secretqueued"),
+      buildManageAssignTargetPayload(room, "web_secretoffered"),
+      buildManageAssignTargetPayload(room, "123456789012")
+    ];
+    const selects = panels.flatMap((panel) =>
+      JSON.stringify(panel!.components).match(/"(?:value|custom_id)":"[^"]*"/g)!
+    );
+    expect(selects.join()).not.toMatch(/web_secret|123456789012/);
+    for (const id of ["web_secretqueued", "web_secretoffered", "123456789012"]) {
+      const alias = room.publicAliases![id]!;
+      expect(selects.join()).toContain(alias);
+      expect(resolveRealRoomUserId(room, alias)).toBe(id);
+    }
   });
 });

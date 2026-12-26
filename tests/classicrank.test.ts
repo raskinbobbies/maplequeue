@@ -5,6 +5,10 @@ import {
   isAllowedClassicRankPhotoUrl,
   lookupClassicRankCharacter,
   lookupClassicRankCharactersBatch,
+  lookupClassicRankDiscordVerified,
+  pollClassicRankVerify,
+  startClassicRankVerify,
+  swapClassicRankVerify,
   lookupClassicRankGuild
 } from "../src/classicrank.ts";
 
@@ -334,5 +338,69 @@ describe("classicrank guild info, batch and roster", () => {
       reason: "no_api_key"
     });
     expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("classicrank whisper verification client", () => {
+  const pending = { status: "pending", code: "LOUNGE-ABC123", scanner: "Scanner", expires_in: 600 };
+
+  it("sends an authenticated, uncached, non-redirecting request with the ref and discord_id", async () => {
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({ data: pending }, { status: 201 })
+    );
+    const params = { world: "Zenith" as const, name: "Alpha", ref: "discord:42", discordId: "42" };
+    const first = await startClassicRankVerify(params, " key ", mockFetch as typeof fetch);
+    await startClassicRankVerify(params, "key", mockFetch as typeof fetch);
+    expect(first).toMatchObject({ ok: true, data: { code: "LOUNGE-ABC123", scanner: "Scanner", expiresIn: 600 } });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const [url, init] = mockFetch.mock.calls[0]!;
+    expect(String(url)).toBe("https://classicrank.com/api/v1/verify");
+    expect(init).toMatchObject({ method: "POST", redirect: "manual" });
+    expect((init!.headers as Record<string, string>).Authorization).toBe("Bearer key");
+    expect(JSON.parse(String(init!.body))).toEqual({
+      world: "zenith",
+      name: "Alpha",
+      ref: "discord:42",
+      discord_id: "42"
+    });
+  });
+
+  it("maps failures and never calls upstream for a bad code or a missing key", async () => {
+    const reply = (body: unknown, status: number) =>
+      vi.fn(async () => Response.json(body, { status })) as unknown as typeof fetch;
+    const params = { world: "Windia" as const, name: "Alpha", ref: "web:abcd" };
+    expect(await startClassicRankVerify(params, "key", reply({ code: "no_scanner" }, 503))).toEqual({
+      ok: false,
+      reason: "no_scanner"
+    });
+    expect(await pollClassicRankVerify("LOUNGE-ABC123", "key", reply({}, 404))).toEqual({
+      ok: false,
+      reason: "not_found"
+    });
+    expect(await swapClassicRankVerify("LOUNGE-ABC123", "key", reply({}, 500))).toEqual({
+      ok: false,
+      reason: "unavailable"
+    });
+    // An instant pass for another character is refused
+    expect(
+      await startClassicRankVerify(params, "key", reply({ data: { status: "verified", name: "Bravo" } }, 200))
+    ).toEqual({ ok: false, reason: "unavailable" });
+
+    const never = vi.fn() as unknown as typeof fetch;
+    expect((await pollClassicRankVerify("../characters", "key", never)).ok).toBe(false);
+    expect((await swapClassicRankVerify("LOUNGE-ABC123", "", never)).ok).toBe(false);
+    expect(await lookupClassicRankDiscordVerified("42", undefined, never)).toEqual([]);
+    expect(never).not.toHaveBeenCalled();
+  });
+
+  it("lists Discord-verified characters and returns none on failure", async () => {
+    const ok = vi.fn(async () =>
+      Response.json({ data: [{ name: "Alpha", world: "zenith" }, { name: "NoWorld" }] })
+    ) as unknown as typeof fetch;
+    expect(await lookupClassicRankDiscordVerified("42", "key", ok)).toEqual([{ name: "Alpha", world: "Zenith" }]);
+    const down = vi.fn(async () => {
+      throw new Error("offline");
+    }) as unknown as typeof fetch;
+    expect(await lookupClassicRankDiscordVerified("42", "key", down)).toEqual([]);
   });
 });

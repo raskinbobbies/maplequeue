@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MapRoomDO } from "../src/room-do.ts";
 import { resolvePreset } from "../src/presets.ts";
+import { createRoom, joinQueue } from "../src/state.ts";
 import { handleWebApiRequest, signWebToken, WEB_TOKEN_TTL_MS } from "../src/web-api.ts";
 import type { Env, RoomState } from "../src/types.ts";
 
@@ -1193,5 +1194,50 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       (globalThis as Record<string, unknown>).WebSocketPair = origWebSocketPair;
       globalThis.Response = origResponse;
     }
+  });
+});
+
+describe("MapRoomDO select-menu aliases", () => {
+  it("resolves a public alias to the real player before running the command", async () => {
+    const preset = resolvePreset("pd3")!;
+    let room = createRoom({
+      roomId: "r1",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: preset.slug,
+      mapName: preset.name,
+      shortName: preset.shortName,
+      ch: 1,
+      world: "Windia",
+      spots: preset.spots,
+      creator: { id: "web_lead", name: "Lead", avatar: null },
+      now: Date.now()
+    });
+    const joined = joinQueue(room, { id: "web_waiting", name: "Waiting", avatar: null }, Date.now());
+    if (!joined.ok) throw new Error(joined.error);
+    room = joined.state;
+    const mock = makeMockDOState({ initialRoomJson: JSON.stringify(room) });
+    const inst = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "test-secret" } as Env);
+    const read = async () =>
+      ((await (await inst.fetch(new Request("https://room.internal/state"))).json()) as { state: RoomState }).state;
+
+    const before = await read();
+    const alias = before.publicAliases!["web_waiting"]!;
+    const res = await inst.fetch(
+      new Request("https://room.internal/command", {
+        method: "POST",
+        body: JSON.stringify({
+          type: "remove",
+          interactionId: "i-remove",
+          roomId: "r1",
+          targetUserId: alias,
+          scope: "queue",
+          actorId: "web_lead",
+          isMod: false
+        })
+      })
+    );
+    expect(await res.json()).toMatchObject({ ok: true });
+    expect((await read()).queue).toHaveLength(0);
   });
 });

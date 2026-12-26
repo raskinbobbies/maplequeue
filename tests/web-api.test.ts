@@ -7,6 +7,7 @@ import {
   buildDiscordWebRoomCode,
   clearPartnerRateLimits,
   extractWebRoomCode,
+  signVerifyCheckToken,
   sanitizeWebReply,
   signWebToken,
   WEB_TOKEN_TTL_MS
@@ -490,5 +491,262 @@ describe("MapleLounge ClassicRank endpoints", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("no-store");
     expect(await res.json()).toEqual({ ok: true, world: "Zenith", characters: [] });
+  });
+});
+
+describe("MapleLounge ClassicRank whisper verification API", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearClassicRankCache();
+    clearPartnerRateLimits();
+  });
+
+  const who = { ownerId: "web:owner1", ign: "alpha", world: "Windia" };
+  const code = "LOUNGE-ABC123";
+  let sentRef = "";
+  const record = (over: Record<string, unknown> = {}) => ({
+    status: "pending",
+    code,
+    name: "Alpha",
+    world: "windia",
+    ref: sentRef,
+    scanner: "Scanner",
+    steps: ["/w Scanner", code],
+    expires_in: 600,
+    ...over
+  });
+
+  function setup() {
+    const claims = new Map<string, { ownerId: string }>();
+    const calls: string[] = [];
+    const upstream = {
+      start: () => Response.json({ data: record() }, { status: 201 }),
+      poll: () => Response.json({ data: record() }),
+      swap: () => Response.json({ data: record({ scanner: "Other" }) })
+    };
+    const stub = {
+      fetch: vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        if (init?.method === "PUT") {
+          const b = JSON.parse(String(init.body)) as { ign: string; ownerId: string };
+          const cur = claims.get(b.ign.toLowerCase());
+          if (cur && cur.ownerId !== b.ownerId) {
+            return Response.json({ ok: false, error: "IGN is already verified by another player." }, { status: 409 });
+          }
+          claims.set(b.ign.toLowerCase(), b);
+          return Response.json({ ok: true, record: b });
+        }
+        return Response.json({ record: claims.get((parsed.searchParams.get("ign") ?? "").toLowerCase()) ?? null });
+      })
+    };
+    const env = {
+      DISCORD_BOT_TOKEN: "secret",
+      CLASSICRANK_API_KEY: "cr-key",
+      MAP_ROOMS: { idFromName: vi.fn((n: string) => n), get: vi.fn(() => stub) }
+    } as unknown as Env;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/v1/characters/")) {
+        return Response.json({ data: { world: "windia", name: "Alpha", photo: "https://classicrank.com/photos/1.png" } });
+      }
+      calls.push(`${init?.method} ${url.split("/api/v1")[1]}`);
+      if (url.endsWith("/swap")) return upstream.swap();
+      if (url.endsWith("/verify")) {
+        sentRef = (JSON.parse(String(init?.body)) as { ref: string }).ref;
+        return upstream.start();
+      }
+      return upstream.poll();
+    }) as unknown as typeof fetch;
+    const post = async (path: string, body: unknown, ip = "1.1.1.1") => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/verify/${path}`, {
+          method: "POST",
+          headers: { "CF-Connecting-IP": ip },
+          body: JSON.stringify(body)
+        }),
+        env
+      );
+      return { status: res.status, headers: res.headers, body: (await res.json()) as Record<string, unknown> };
+    };
+    /** Start a check and return the body a client would poll and swap with. */
+    const begin = async () => {
+      const started = await post("start", who);
+      return { ...who, code, checkToken: String(started.body.checkToken) };
+    };
+    return { claims, calls, upstream, post, begin };
+  }
+
+  it("starts a check with the canonical IGN, or issues a token when ClassicRank already verified it", async () => {
+    const { upstream, post, claims } = setup();
+    expect(await post("start", who)).toMatchObject({
+      status: 200,
+      body: { status: "pending", ign: "Alpha", world: "Windia", code, scanner: "Scanner", expiresIn: 600 }
+    });
+    expect(claims.size).toBe(0);
+
+    upstream.start = () => Response.json({ data: { status: "verified", via: "classicrank", name: "Alpha" } });
+    const instant = await post("start", who);
+    expect(instant.body).toMatchObject({ status: "verified", via: "classicrank", ign: "Alpha" });
+    expect(instant.body.verifiedToken).toBeTruthy();
+
+    expect((await post("start", { ...who, ownerId: "web:someoneelse" })).status).toBe(409);
+  });
+
+  it("rejects web callers posing as a Discord owner and reports a missing Scanner", async () => {
+    const { upstream, post, calls } = setup();
+    for (const path of ["start", "poll", "swap"]) {
+      expect((await post(path, { ...who, code, ownerId: "discord:123456" })).status).toBe(400);
+    }
+    expect((await post("poll", { ...who, code: "nope" })).status).toBe(400);
+    expect(calls).toHaveLength(0);
+
+    upstream.start = () => Response.json({ code: "no_scanner" }, { status: 503 });
+    expect(await post("start", who)).toMatchObject({ status: 503, body: { code: "NO_SCANNER" } });
+  });
+
+  it("polls pending, expired and verified checks, and enforces the 1-to-1 lock", async () => {
+    const { upstream, post, claims, begin } = setup();
+    const check = await begin();
+    upstream.poll = () =>
+      Response.json({ data: record({ heard: { message: "Wrong character" }, note: "waiting" }) });
+    expect((await post("poll", check)).body).toMatchObject({
+      status: "pending",
+      heard: { message: "Wrong character" },
+      note: "waiting"
+    });
+
+    upstream.poll = () => Response.json({ data: record({ status: "expired" }) });
+    expect((await post("poll", check)).body).toMatchObject({ ok: true, status: "expired" });
+
+    upstream.poll = () => Response.json({ data: record({ status: "verified" }) });
+    const done = await post("poll", check);
+    expect(done.body).toMatchObject({ status: "verified", ign: "Alpha", via: "whisper" });
+    expect(done.body.verifiedToken).toBeTruthy();
+
+    claims.set("alpha", { ownerId: "web:faster" });
+    expect((await post("poll", check)).status).toBe(409);
+  });
+
+  it("sends ClassicRank a random ref and requires the signed checkToken", async () => {
+    const { upstream, post, claims, calls, begin } = setup();
+    const first = await begin();
+    const ref = sentRef;
+    expect(ref).toMatch(/^mlchk_[0-9a-f]{16}$/);
+    await begin();
+    expect(sentRef).not.toBe(ref);
+
+    const check = await begin();
+    upstream.poll = () => Response.json({ data: record({ status: "verified" }) });
+    calls.length = 0;
+    const forged = await signVerifyCheckToken(
+      { ref: sentRef, ownerId: who.ownerId, ign: "Alpha", world: "Windia", exp: Date.now() + 60_000 },
+      "not-the-secret"
+    );
+    const expired = await signVerifyCheckToken(
+      { ref: sentRef, ownerId: who.ownerId, ign: "Alpha", world: "Windia", exp: Date.now() - 1 },
+      "secret"
+    );
+    const [payload, sig] = check.checkToken.split(".") as [string, string];
+    for (const bad of [
+      { checkToken: undefined },
+      { checkToken: `${payload}x.${sig}` },
+      { checkToken: forged },
+      { checkToken: expired },
+      { ownerId: "web:thief" },
+      { ign: "Bravo" },
+      { world: "Zenith" }
+    ]) {
+      expect((await post("poll", { ...check, ...bad })).status).toBe(403);
+      expect((await post("swap", { ...check, ...bad })).status).toBe(403);
+    }
+    expect(calls).toHaveLength(0);
+    // A token from an earlier check does not open a later one
+    expect((await post("poll", first)).status).toBe(403);
+    expect(claims.size).toBe(0);
+    expect((await post("poll", check)).body.status).toBe("verified");
+  });
+
+  it("refuses codes belonging to another ref, character or world, before any claim or swap", async () => {
+    const { upstream, post, claims, calls, begin } = setup();
+    const check = await begin();
+    for (const over of [{ ref: "mlchk_other" }, { name: "Bravo" }, { world: "zenith" }, { ref: null }]) {
+      upstream.poll = () => Response.json({ data: record({ status: "verified", ...over }) });
+      expect((await post("poll", check)).status).toBe(403);
+      expect((await post("swap", check)).status).toBe(403);
+    }
+    expect(claims.size).toBe(0);
+    expect(calls.some((c) => c.endsWith("/swap"))).toBe(false);
+  });
+
+  it("normalizes expiry to epoch milliseconds", async () => {
+    const { upstream, post } = setup();
+    const startWith = async (over: Record<string, unknown>) => {
+      upstream.start = () =>
+        Response.json({ data: record({ expires_in: undefined, ...over }) }, { status: 201 });
+      return (await post("start", who)).body as { expiresAt: number; expiresIn: number };
+    };
+    const iso = "2030-12-21T18:19:11Z";
+    expect((await startWith({ expires_at: iso })).expiresAt).toBe(Date.parse(iso));
+    expect((await startWith({ expires_at: 1924107551 })).expiresAt).toBe(1924107551000);
+    expect((await startWith({ expires_at: 1924107551000 })).expiresAt).toBe(1924107551000);
+    for (const [over, seconds] of [[{ expires_in: 300 }, 300], [{}, 900]] as const) {
+      const before = Date.now();
+      const body = await startWith(over);
+      expect(body.expiresAt).toBeGreaterThanOrEqual(before + seconds * 1000);
+      expect(body.expiresAt).toBeLessThanOrEqual(Date.now() + seconds * 1000);
+      expect(body.expiresIn).toBe(seconds);
+    }
+  });
+
+  it("returns a finished or expired check from swap", async () => {
+    const { upstream, post, claims, begin } = setup();
+    const check = await begin();
+    upstream.swap = () => Response.json({ data: { status: "expired", code } });
+    expect((await post("swap", check)).body).toMatchObject({ ok: true, status: "expired" });
+    expect(claims.size).toBe(0);
+
+    upstream.swap = () => Response.json({ data: { status: "pending", code: "LOUNGE-NEW999", scanner: "Other" } });
+    expect((await post("swap", check)).body).toMatchObject({ code: "LOUNGE-NEW999", scanner: "Other" });
+    upstream.swap = () => Response.json({ data: { status: "pending", scanner: "Other" } });
+    expect((await post("swap", check)).body.code).toBe(code);
+
+    upstream.swap = () => Response.json({ data: { status: "verified", code } });
+    const done = await post("swap", check);
+    expect(done.body).toMatchObject({ status: "verified", ign: "Alpha" });
+    expect(done.body.verifiedToken).toBeTruthy();
+    expect(claims.get("alpha")?.ownerId).toBe("web:owner1");
+  });
+
+  it("limits each IP to 60 verify requests a minute and passes through upstream 429", async () => {
+    const { upstream, post, begin } = setup();
+    const check = await begin();
+    for (let i = 0; i < 59; i++) expect((await post("poll", check)).status).toBe(200);
+    const limited = await post("poll", check);
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect((await post("start", who)).status).toBe(429);
+    expect((await post("poll", check, "2.2.2.2")).status).toBe(200);
+
+    upstream.poll = () => new Response("slow down", { status: 429, headers: { "Retry-After": "7" } });
+    const upstreamLimited = await post("poll", check, "3.3.3.3");
+    expect(upstreamLimited.status).toBe(429);
+    expect(upstreamLimited.headers.get("Retry-After")).toBe("7");
+  });
+
+  it("swaps the Scanner only for a waiting check it owns", async () => {
+    const { upstream, post, calls, begin } = setup();
+    const check = await begin();
+    calls.length = 0;
+    expect((await post("swap", check)).body).toMatchObject({ status: "pending", code, scanner: "Other" });
+    expect(calls).toEqual([`GET /verify/${code}`, `POST /verify/${code}/swap`]);
+
+    upstream.swap = () => Response.json({ code: "no_scanner" }, { status: 503 });
+    expect(await post("swap", check)).toMatchObject({ status: 503, body: { code: "NO_SCANNER" } });
+
+    upstream.poll = () => Response.json({ data: record({ status: "expired" }) });
+    calls.length = 0;
+    expect((await post("swap", check)).body).toMatchObject({ status: "expired" });
+    expect(calls).toEqual([`GET /verify/${code}`]);
   });
 });

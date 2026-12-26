@@ -157,7 +157,7 @@ export interface DiscordInteraction {
   app_permissions?: string;
   member?: DiscordMember;
   user?: DiscordUser;
-  message?: { id: string };
+  message?: { id: string; content?: string };
   data?: {
     name?: string;
     custom_id?: string;

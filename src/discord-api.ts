@@ -78,7 +78,8 @@ export interface DiscordClient {
   editInteractionOriginal(
     applicationId: string,
     interactionToken: string,
-    content: string
+    content: string,
+    components?: unknown[]
   ): Promise<void>;
 }
 
@@ -423,7 +424,7 @@ export function createDiscordClient(
       );
     },
 
-    async editInteractionOriginal(applicationId, interactionToken, content) {
+    async editInteractionOriginal(applicationId, interactionToken, content, components) {
       for (let attempt = 0; attempt <= ORIGINAL_404_DELAYS_MS.length; attempt++) {
         try {
           await requestJson(
@@ -431,6 +432,7 @@ export function createDiscordClient(
             `/webhooks/${applicationId}/${interactionToken}/messages/@original`,
             {
               content,
+              ...(components ? { components } : {}),
               allowed_mentions: { parse: [] }
             },
             undefined,
