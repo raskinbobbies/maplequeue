@@ -464,12 +464,6 @@ function renderBoard(
         {
           type: 2,
           style: 1, // Primary
-          label: "+ Add",
-          custom_id: buildCustomId(state.roomId, "addign")
-        },
-        {
-          type: 2,
-          style: 1, // Primary
           label: "Manage Players",
           custom_id: buildCustomId(state.roomId, "manage_players")
         },
@@ -590,19 +584,28 @@ function listRoomPlayers(state: RoomState) {
 }
 
 /** Step 1 of Manage Players: pick anyone in the room. */
-export function buildPlayerListPayload(state: RoomState): EphemeralPanel | null {
+export function buildPlayerListPayload(state: RoomState): EphemeralPanel {
   const options = listRoomPlayers(state).map((p) => ({
     label: truncateCodePoints(p.user.ign || p.user.name, 100),
     value: opaqueRoomUserId(state, p.user.id),
     description: truncateCodePoints(p.where, 100)
   }));
-  if (options.length === 0) return null;
+  const rows: DiscordComponent[] = [];
   // A select holds 25 options and a full room can exceed that
-  const rows = [selectRow(buildCustomId(state.roomId, "mp_pick"), "Pick a player...", options.slice(0, 25))];
+  if (options.length > 0) {
+    rows.push(selectRow(buildCustomId(state.roomId, "mp_pick"), "Pick a player...", options.slice(0, 25)));
+  }
   if (options.length > 25) {
     rows.push(selectRow(buildCustomId(state.roomId, "mp_more"), "More players...", options.slice(25, 50)));
   }
-  return ephemeralPanel(`**Manage Players — ${state.mapName} (Ch. ${state.ch})**`, rows);
+  rows.push({
+    type: 1,
+    components: [
+      { type: 2, style: 1, label: "+ Add Player", custom_id: buildCustomId(state.roomId, "addign") }
+    ]
+  });
+  const empty = options.length === 0 ? "\n_No players in this room or waitlist yet._" : "";
+  return ephemeralPanel(`**Manage Players — ${state.mapName} (Ch. ${state.ch})**${empty}`, rows);
 }
 
 const MANAGE_ETA_OPTIONS = [
@@ -702,7 +705,10 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
       const holder = s.occupant ? s.occupant.ign || s.occupant.name : s === offered ? "Offered" : "Open";
       return {
         label: truncateCodePoints(`${s.index + 1} · ${s.label} (${holder})`, 100),
-        value: String(s.index)
+        value: String(s.index),
+        ...(s.occupant
+          ? { description: seated ? "Swap spots" : "Replaces occupant (leaves party)" }
+          : {})
       };
     });
   if (seatOptions.length > 0) {
@@ -1157,7 +1163,7 @@ export function buildDiscordHelpText(): string {
     "Already verified on [ClassicRank](<https://classicrank.com>)? Linking your IGN verifies you instantly. Otherwise run `/map verify` and whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",
     "",
     "**Party Leader controls**",
-    "• On the board: **↑ Offer #1**, **+ Add** (in-game guests), **Manage Players** (seat, queue, pass Leader, remove), **📌 Bump**.",
+    "• On the board: **↑ Offer #1**, **Manage Players** (add in-game guests, seat, queue, pass Leader, remove), **📌 Bump**.",
     "• **Map Settings:** edit channel (1–40) or spots, pass leadership or step down, bump or end the map.",
     "• **⏰ Leaving in~:** seated players can share when they're leaving (Leader/Mods can set it for anyone seated).",
     "• The Leader stays Leader even after leaving their spot or the queue.",

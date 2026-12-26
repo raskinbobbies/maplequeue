@@ -1333,9 +1333,7 @@ async function handleComponent(
     if (!canManageRoom(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can manage players.");
     }
-    const panel = buildPlayerListPayload(state);
-    if (!panel) return ephemeralReply("No players in this room or waitlist to manage yet.");
-    return Response.json({ type: opensPlayerList ? 4 : 7, data: panel });
+    return Response.json({ type: opensPlayerList ? 4 : 7, data: buildPlayerListPayload(state) });
   }
 
   if (parsed.action === "manage" || parsed.action === "manage_back") {
@@ -1775,7 +1773,7 @@ function parseWorldInput(raw: string): World | null {
   return null;
 }
 
-/** `+ Add` spot field: blank/`any` queue anywhere, `q2`/`queue top` queue for one, `2`/`top` seat. */
+/** `+ Add Player` spot field: blank/`any` queue anywhere, `q2`/`queue top` queue for one, `2`/`top` seat. */
 function parseGuestSpotInput(
   raw: string,
   spots: RoomState["spots"]

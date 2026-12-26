@@ -184,7 +184,8 @@ describe("format and Discord limits", () => {
 
     const list = buildPlayerListPayload(room)!;
     expect(list.allowed_mentions).toEqual({ parse: [] });
-    const selects = list.components.map(
+    expect(JSON.stringify(list.components.at(-1))).toContain("mq:r9:addign");
+    const selects = list.components.slice(0, -1).map(
       (row) => (row.components as Array<{ custom_id: string; options: unknown[] }>)[0]!
     );
     // 33 players spill into a second select so nobody is unreachable
@@ -381,10 +382,11 @@ describe("unified board and Manage Players panel", () => {
     return rows[1]!.components.map((b) => b.label);
   };
 
-  it("shows five controls, swapping Bump for Claim Leader when the role is vacant", () => {
+  it("shows four controls, swapping Bump for Claim Leader when the role is vacant", () => {
     const room = room8();
-    expect(buttons(room)).toEqual(["+ Add", "Manage Players", "⏰ Leaving in~", "Map Settings", "📌 Bump"]);
-    expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[4]).toBe("👑 Claim Leader");
+    expect(buttons(room)).toEqual(["Manage Players", "⏰ Leaving in~", "Map Settings", "📌 Bump"]);
+    expect(JSON.stringify(buildBoardPayload(room).components)).not.toContain(":addign");
+    expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[3]).toBe("👑 Claim Leader");
     const settings = JSON.stringify(buildManagePanelPayload(room, { actor: "100000000000000001" }).components);
     expect(settings).toContain("Step Down");
     expect(settings).toContain("↓ Bump");
@@ -589,5 +591,53 @@ describe("Leader takeover and pass-by-IGN panels", () => {
     const passed = mustOk(passLeader(room, "guest_here", "1", false, 2300));
     expect(JSON.stringify(buildPlayerPanelPayload(passed, "guest_here")!.components)).not.toContain("mp_lead");
     expect(buildDiscordHelpText()).toContain("Request Leadership");
+  });
+});
+
+describe("Manage Players hub", () => {
+  const leader = "100000000000000001";
+  const make = () =>
+    createRoom({
+      roomId: "hub",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "Map",
+      shortName: "Map",
+      ch: 1,
+      world: "Windia",
+      spots: parseCustomPlatforms("S1, S2, S3"),
+      creator: u(leader, "Lead"),
+      now: 1000
+    });
+
+  it("offers + Add Player with and without players", () => {
+    const addign = { type: 2, style: 1, label: "+ Add Player", custom_id: "mq:hub:addign" };
+    const filled = buildPlayerListPayload(make());
+    expect(filled.components.at(-1)).toEqual({ type: 1, components: [addign] });
+    expect(JSON.stringify(filled.components)).toContain("mq:hub:mp_pick");
+
+    const empty = buildPlayerListPayload(mustOk(leaveRoom(make(), leader, 2000)));
+    expect(empty.components).toEqual([{ type: 1, components: [addign] }]);
+    expect(empty.content).toBe("**Manage Players — Map (Ch. 1)**\n_No players in this room or waitlist yet._");
+  });
+
+  it("says whether an occupied spot swaps or replaces", () => {
+    let room = mustOk(joinQueue(make(), u("100000000000000002", "Two"), 1100));
+    room = mustOk(seatOrMoveUser(room, "100000000000000002", 1, leader, false, 1200));
+    room = mustOk(joinQueue(room, u("100000000000000003", "Three"), 1300));
+    const descriptions = (userId: string) => {
+      const row = buildPlayerPanelPayload(room, userId)!.components[0]!;
+      const select = (row.components as Array<{ options: Array<{ description?: string }> }>)[0]!;
+      return select.options.map((o) => o.description);
+    };
+    expect(descriptions(leader)).toEqual(["Swap spots", undefined]);
+    const replace = "Replaces occupant (leaves party)";
+    expect(descriptions("100000000000000003")).toEqual([replace, replace, undefined]);
+  });
+
+  it("points to Manage Players for adding in-game guests in the help text", () => {
+    expect(buildDiscordHelpText()).toContain("**Manage Players** (add in-game guests");
+    expect(buildDiscordHelpText()).not.toContain("**+ Add**");
   });
 });
