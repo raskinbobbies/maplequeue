@@ -329,7 +329,7 @@ async function handleIgnUpdate(
     return "Unlinked your MapleStory IGN. Link an IGN again anytime before joining queues or managing parties.";
   }
 
-  const lookup = await lookupClassicRankCharacter(trimmed, world);
+  const lookup = await lookupClassicRankCharacter(trimmed, world, fetch, env.CLASSICRANK_API_KEY);
   if (!lookup.ok) {
     switch (lookup.reason) {
       case "invalid_ign":
@@ -1659,7 +1659,7 @@ async function handleModalSubmit(
         }
       }
 
-      const lookup = await lookupClassicRankCharacter(rawIgn, current.world);
+      const lookup = await lookupClassicRankCharacter(rawIgn, current.world, fetch, env.CLASSICRANK_API_KEY);
       const resolvedIgn = lookup.ok ? lookup.character.ign : rawIgn;
       const guest: UserRef = {
         id: `guest_${resolvedIgn.toLowerCase()}`,
