@@ -801,3 +801,28 @@ describe("board header next opening", () => {
     expect(header({ ...withEtas(), status: "closed" })).not.toContain("next opening");
   });
 });
+
+describe("board header Web room link", () => {
+  const room = (webCode?: string | null): RoomState => {
+    const preset = resolvePreset("pd3")!;
+    const base = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Lead"), now: 1
+    });
+    return { ...base, webCode };
+  };
+  const header = (state: RoomState) =>
+    (buildBoardPayload(state).components[0]!.components as DiscordComponent[])[0]!.content as string;
+  const link = "\n🌐 <https://maplelounge.app/#queue/BCDFGH>";
+
+  it("shows the shareable link on active and closed boards", () => {
+    expect(header(room("BCDFGH"))).toContain(link);
+    expect(header({ ...room("BCDFGH"), status: "closed" })).toContain(link);
+  });
+
+  it("omits the line on boards without a code", () => {
+    for (const webCode of [null, undefined, ""]) {
+      expect(header(room(webCode))).not.toContain("maplelounge.app");
+    }
+  });
+});
