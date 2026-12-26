@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index.ts";
-import { createRoom } from "../src/state.ts";
+import { createRoom, editSpots } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
 import {
   buildDiscordWebRoomCode,
@@ -10,7 +10,7 @@ import {
   WEB_TOKEN_TTL_MS
 } from "../src/web-api.ts";
 import { parseCustomId } from "../src/discord-security.ts";
-import type { Env, RoomState } from "../src/types.ts";
+import type { Env, PresetSpot, RoomState } from "../src/types.ts";
 
 describe("MapleLounge Web Queue API", () => {
   it("handles presets, CORS, standalone web room lifecycle, per-spot queueing, and Discord-synced token auth", async () => {
@@ -76,6 +76,12 @@ describe("MapleLounge Web Queue API", () => {
             current.ch = Number(cmd.newCh);
             current.revision += 1;
             return Response.json({ ok: true, reply: `Ch ${current.ch}`, state: current });
+          }
+          if (cmd.type === "edit_spots") {
+            const out = editSpots(current, cmd.spots as PresetSpot[], String(cmd.actorId), Boolean(cmd.isMod), Date.now());
+            if (!out.ok) return Response.json({ ok: false, reply: out.error });
+            rooms.set(doName, out.state);
+            return Response.json({ ok: true, reply: out.reply, state: out.state });
           }
           return Response.json({ ok: true, reply: `ok:${cmd.type}`, state: current });
         }
@@ -287,6 +293,35 @@ describe("MapleLounge Web Queue API", () => {
     );
     expect(editRes.status).toBe(200);
     expect(((await editRes.json()) as { state: RoomState }).state.ch).toBe(9);
+
+    // 4b. edit_spots forwards a sanitized note; omitting it keeps the note, null clears it
+    const saveSpots = async (note?: unknown) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms/${created.code}/action`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${created.leaderToken}`
+          },
+          body: JSON.stringify({
+            action: "edit_spots",
+            spots: created.state.spots.map((sp, i) => ({
+              label: sp.label,
+              x: sp.x,
+              y: sp.y,
+              ...(i === 0 && note !== undefined ? { note } : {})
+            }))
+          })
+        }),
+        env
+      );
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { state: RoomState }).state.spots[0]?.note;
+    };
+    expect(await saveSpots(`Rec.\nLv 55+ ${"x".repeat(80)}`)).toBe(`Rec. Lv 55+ ${"x".repeat(48)}`);
+    expect(await saveSpots()).toBe(`Rec. Lv 55+ ${"x".repeat(48)}`);
+    expect(await saveSpots(42)).toBe(`Rec. Lv 55+ ${"x".repeat(48)}`);
+    expect(await saveSpots(null)).toBeNull();
 
     // 5. Discord-synced room blocks unauthenticated actions, allows valid HMAC Discord token
     const rs2 = resolvePreset("rotting2")!;

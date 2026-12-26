@@ -32,6 +32,7 @@ export interface Spot {
   label: string;
   x: number;
   y: number;
+  note?: string | null;
   occupant: UserRef | null;
   seatedAt: number | null;
   pendingOffer?: PendingOffer | null;
@@ -77,6 +78,7 @@ export interface PresetSpot {
   label: string;
   x: number;
   y: number;
+  note?: string | null;
 }
 
 export interface MapPreset {
@@ -100,6 +102,7 @@ export interface Env {
 export const MAX_SPOTS = 8;
 export const MAX_CHANNEL = 40;
 export const MAX_QUEUE = 25;
+export const MAX_SPOT_NOTE = 60;
 export const MAX_VISIBLE_QUEUE = 10;
 export const MAX_VISUAL_QUEUE = 5;
 export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;

@@ -32,6 +32,7 @@ describe("format and Discord limits", () => {
       "Platform One Alpha, Platform Two Beta, Platform Three Gamma, Platform Four Delta, Platform Five Epsilon, Platform Six Zeta, Platform Seven Eta, Platform Eight Theta"
     );
     expect(spots).toHaveLength(8);
+    for (const s of spots) s.note = "*".repeat(60); // worst case: every char escaped
 
     let room = createRoom({
       roomId: "1324567890123456789",
@@ -243,5 +244,45 @@ describe("format and Discord limits", () => {
     expect(customModal.type).toBe(9);
     expect(customModal.data.custom_id).toBe("mq:launcher:open_modal:custom");
     expect(customModal.data.components).toHaveLength(4);
+  });
+});
+
+describe("spot notes on the board card", () => {
+  const room = (notes: Array<string | null>) =>
+    createRoom({
+      roomId: "1324567890123456789",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "Custom",
+      shortName: "C",
+      ch: 1,
+      world: "Windia",
+      spots: notes.map((note, i) => ({ label: `P${i + 1}`, x: 0.5, y: 0.5, note })),
+      creator: u("1", "Lead"),
+      now: 1000
+    });
+  const text = (state: RoomState) => JSON.stringify(buildBoardPayload(state).components);
+
+  it("renders non-empty notes under occupied, open and offered rows and hides blanks", () => {
+    let state = room(["Rec. Lv 55+", "Cleric preferred", "  ", null]);
+    state = mustOk(joinQueue(state, u("2", "Waiter"), 2000));
+    const board = text(state);
+    expect(board).toContain("\\n-# *Rec. Lv 55+*");
+    expect(board).toContain("\\n-# *Cleric preferred*");
+    expect(board.match(/-# /g)).toHaveLength(2);
+
+    const offered = mustOk(offerSpot(state, 1, "1", false, 3000));
+    expect(text(offered)).toContain("-# *Cleric preferred*");
+  });
+
+  it("neutralizes markdown, mentions, links and backticks", () => {
+    const board = buildBoardPayload(room(["`**a** @everyone <@5> [x](https://e.vil)`"]));
+    const row = JSON.stringify(board.components);
+    expect(row).not.toContain("`");
+    expect(row).not.toContain("@everyone");
+    expect(row).not.toContain("://e.vil");
+    expect(row).not.toContain("**a**");
+    expect(board.allowed_mentions).toEqual({ parse: [] });
   });
 });

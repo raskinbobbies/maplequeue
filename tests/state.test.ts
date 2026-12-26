@@ -17,10 +17,11 @@ import {
   passLeader,
   removeUser,
   seatOrMoveUser,
+  serializeRoomForWeb,
   updateQueuePreference
 } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
-import { MAX_QUEUE, OFFER_TTL_MS, type RoomState, type UserRef } from "../src/types.ts";
+import { MAX_QUEUE, OFFER_TTL_MS, type PresetSpot, type RoomState, type UserRef } from "../src/types.ts";
 
 const u = (id: string, name: string): UserRef => ({ id, name, avatar: null });
 
@@ -438,6 +439,55 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     if (passed.ok) {
       expect(passed.state.leaderId).toBe("web_bobo");
       expect(canManageRoom(passed.state, "web_bobo", false)).toBe(true);
+    }
+  });
+});
+
+describe("spot notes", () => {
+  const edit = (room: RoomState, spots: PresetSpot[]) => editSpots(room, spots, "1", false, 2000);
+  const pins = (room: RoomState): PresetSpot[] =>
+    room.spots.map((s) => ({ label: s.label, x: s.x, y: s.y }));
+
+  it("sanitizes notes on create to a single line of at most 60 chars or null", () => {
+    const base = makeRoom();
+    const room = createRoom({
+      roomId: "r",
+      guildId: "g",
+      channelId: "c",
+      mapSlug: "custom",
+      mapName: "Custom",
+      shortName: "C",
+      ch: 1,
+      world: "Windia",
+      spots: [
+        { ...pins(base)[0]!, note: "  Rec.\n\tLv\u0007 55+  " },
+        { ...pins(base)[1]!, note: "x".repeat(80) },
+        { ...pins(base)[2]!, note: "   " },
+        pins(base)[3]!
+      ],
+      creator: u("1", "Lead"),
+      now: 1000
+    });
+    expect(room.spots.map((s) => s.note)).toEqual(["Rec. Lv 55+", "x".repeat(60), null, null]);
+  });
+
+  it("edits, preserves when omitted, and clears notes without a re-render", () => {
+    const room = makeRoom();
+    const set = edit(room, pins(room).map((s, i) => (i === 0 ? { ...s, note: "Cleric\r\npreferred" } : s)));
+    expect(set.ok && set.visualChanged).toBe(false);
+    const noted = mustOk(set);
+    expect(noted.spots[0]?.note).toBe("Cleric preferred");
+    expect(noted.revision).toBe(room.revision + 1);
+    expect(noted.visualRevision).toBe(room.visualRevision);
+    expect(serializeRoomForWeb(noted).spots.map((s) => s.note)).toEqual(["Cleric preferred", null, null, null, null]);
+
+    const moved = edit(noted, pins(noted).map((s, i) => (i === 0 ? { ...s, x: 0.5 } : s)));
+    expect(moved.ok && moved.visualChanged).toBe(true);
+    expect(mustOk(moved).spots[0]?.note).toBe("Cleric preferred");
+
+    for (const blank of ["", null]) {
+      const cleared = mustOk(edit(noted, pins(noted).map((s) => ({ ...s, note: blank }))));
+      expect(cleared.spots[0]?.note).toBeNull();
     }
   });
 });

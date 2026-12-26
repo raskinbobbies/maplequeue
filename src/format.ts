@@ -3,7 +3,7 @@ import {
   DISCORD_EPHEMERAL,
   DISCORD_IS_COMPONENTS_V2
 } from "./types.ts";
-import { buildCustomId, isGuestUserId, truncateCodePoints } from "./discord-security.ts";
+import { buildCustomId, isGuestUserId, sanitizeNote, truncateCodePoints } from "./discord-security.ts";
 import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
 
 function formatBoardUser(user: {
@@ -20,6 +20,17 @@ function formatBoardUser(user: {
     return `**${user.ign}**${badge}`;
   }
   return user.id.startsWith("web_") ? `**${user.name}**${badge}` : `<@${user.id}>`;
+}
+
+/** Subtext line under a spot row; user text is escaped so it renders literally. */
+function formatSpotNote(note: string | null | undefined): string {
+  const clean = sanitizeNote(note)?.replace(/`/g, "").trim();
+  if (!clean) return "";
+  const escaped = clean
+    .replace(/[\\*_~|<>[\]()]/g, "\\$&")
+    .replace(/@/g, "@\u200b")
+    .replace(/:\/\//g, ":\u200b//");
+  return `\n-# *${escaped}*`;
 }
 
 function formatLeaderHeader(state: RoomState): string {
@@ -257,6 +268,7 @@ export function buildBoardPayload(
   for (const spot of state.spots) {
     const queueLine = formatSpotQueueLine(spot.index);
     const spotWaiters = getSpotWaiters(spot.index);
+    const noteLine = formatSpotNote(spot.note);
     if (spot.occupant) {
       const crown = spot.occupant.id === state.leaderId ? " 👑" : "";
       const since =
@@ -265,6 +277,7 @@ export function buildBoardPayload(
           : "";
       occupiedBuffer.push(
         `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}` +
+          noteLine +
           (queueLine ? `\n${queueLine}` : "")
       );
     } else if (spot.pendingOffer && state.status === "active") {
@@ -276,6 +289,7 @@ export function buildBoardPayload(
             type: 10,
             content:
               `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>` +
+              noteLine +
               (queueLine ? `\n${queueLine}` : "")
           }
         ],
@@ -295,6 +309,7 @@ export function buildBoardPayload(
             type: 10,
             content:
               `**${spot.index + 1} · ${spot.label}** — 🟢 Open` +
+              noteLine +
               (queueLine ? `\n${queueLine}` : "")
           }
         ],
@@ -306,9 +321,9 @@ export function buildBoardPayload(
         }
       });
     } else if (state.status === "active") {
-      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — 🟢 Open`);
+      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — 🟢 Open${noteLine}`);
     } else {
-      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — _Open_`);
+      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — _Open_${noteLine}`);
     }
   }
   flushOccupied();
