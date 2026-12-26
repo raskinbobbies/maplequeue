@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { Resvg } from "@resvg/resvg-wasm";
 import { buildTacticalCardSvg, renderTacticalCardPng } from "../src/renderer.ts";
 import { clearAvatarCache, fetchRoomAvatars } from "../src/avatars.ts";
 import { createRoom, joinQueue, leaveRoom, passLeader } from "../src/state.ts";
@@ -36,7 +37,7 @@ const u = (id: string, name: string, avatar: string | null = null): UserRef => (
 });
 
 describe("renderer and avatar fetcher", () => {
-  it("renders valid 1280px-wide PNGs for tall, wide, 8-spot, empty-party queue-leader, dynamic RS2 zone boxes, and non-ASCII labels", async () => {
+  it("renders valid 2x PNGs for tall, wide, 8-spot, empty-party queue-leader, dynamic RS2 zone boxes, and non-ASCII labels", async () => {
     const rot2 = resolvePreset("rotting2")!;
     let tallRoom = createRoom({
       roomId: "r-tall",
@@ -64,7 +65,7 @@ describe("renderer and avatar fetcher", () => {
     const tallPng = await renderTacticalCardPng(tallRoom, avatars, {
       rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
     });
-    expect(readPngSize(tallPng)).toEqual({ width: 1280, height: 1387 });
+    expect(readPngSize(tallPng)).toEqual({ width: 960, height: 1040 });
 
     // Tall minimap renders circular player avatar directly on the map with pixelated ClassicRank portrait
     const mapleRoom = createRoom({
@@ -116,7 +117,7 @@ describe("renderer and avatar fetcher", () => {
       now: 1000
     });
     const customPng = await renderTacticalCardPng(customRoom, new Map(), {});
-    expect(readPngSize(customPng)).toEqual({ width: 1280, height: 1067 });
+    expect(readPngSize(customPng)).toEqual({ width: 1080, height: 900 });
 
     // RS2 horizontal zone boxes dynamically track edited pin Y midpoints instead of hardcoded 25% bands
     const shiftedRs2 = createRoom({
@@ -386,7 +387,58 @@ describe("full-width schematic card", () => {
 
     const png = await renderTacticalCardPng(room, new Map(), {});
     expect(png.length).toBeGreaterThan(5000);
-    expect(readPngSize(png).width).toBe(1280);
+    const isShaft = ["rotting2", "sleepy3", "sleepy4"].includes(slug);
+    expect(readPngSize(png)).toEqual(isShaft ? { width: 960, height: 1040 } : { width: 1080, height: 900 });
+  });
+
+  const emptyRoom = (slug: string): RoomState => {
+    const preset = resolvePreset(slug)!;
+    return createRoom({
+      roomId: `r-${slug}`,
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: preset.slug,
+      mapName: preset.name,
+      shortName: preset.shortName,
+      ch: 1,
+      world: "Windia",
+      spots: preset.spots,
+      creator: u("100000000000000001", "BabyMilo"),
+      now: 1000
+    });
+  };
+
+  it.each([
+    ["rotting2", 960, 1040],
+    ["sleepy3", 960, 1040],
+    ["sleepy4", 960, 1040],
+    ["pd3", 1080, 900],
+    ["dv2", 1080, 900],
+    ["tomb", 1080, 900]
+  ])("renders %s at 2x its logical canvas (%ix%i)", async (slug, width, height) => {
+    const png = await renderTacticalCardPng(emptyRoom(slug), new Map());
+    expect(readPngSize(png)).toEqual({ width, height });
+  });
+
+  it("retries at 1x when the 2x render throws, and throws if 1x fails too", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const render = vi.spyOn(Resvg.prototype, "render");
+    try {
+      render.mockImplementationOnce(() => {
+        throw new Error("out of memory");
+      });
+      const png = await renderTacticalCardPng(emptyRoom("rotting2"), new Map());
+      expect(readPngSize(png)).toEqual({ width: 480, height: 520 });
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      render.mockImplementation(() => {
+        throw new Error("still out of memory");
+      });
+      await expect(renderTacticalCardPng(emptyRoom("rotting2"), new Map())).rejects.toThrow("still out of memory");
+    } finally {
+      render.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   it("shows open spots and an empty dock", () => {

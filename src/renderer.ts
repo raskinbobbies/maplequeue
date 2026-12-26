@@ -17,7 +17,9 @@ const TALL_MAP_INSET = 26; // shafts sit left, leaving the right side for pills 
 const PAD = 7;
 const DOCK_H = 54;
 const EMPTY_DOCK_H = 38;
-const OUTPUT_W = 1280; // 2x HiDPI Retina crispness (1280px wide PNG)
+// 2x the logical canvas is Retina-crisp at Discord's ~520px media width; more pixels only cost
+// Worker CPU and WASM memory, which makes boards drop their image
+const OUTPUT_SCALE = 2;
 const SAFE_DATA_URI_RE = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/;
 
 const SPOT_COLORS = [
@@ -647,18 +649,30 @@ export async function renderTacticalCardPng(
 ): Promise<Uint8Array> {
   await ensureWasm();
   const svg = buildTacticalCardSvg(state, avatars, mapAssets);
-  const resvg = new Resvg(svg, {
-    fitTo: { mode: "width", value: OUTPUT_W },
-    font: { loadSystemFonts: false }
-  });
+  // The canvas width depends on the map's shape, so read it back from the SVG root
+  const width = Number(/^<svg [^>]*?\bwidth="(\d+)"/.exec(svg)![1]);
+  try {
+    return rasterize(svg, width * OUTPUT_SCALE);
+  } catch (err) {
+    // A softer 1x image beats losing the map to a text-only board
+    console.warn("2x minimap render failed; retrying at 1x:", err);
+    return rasterize(svg, width);
+  }
+}
+
+function rasterize(svg: string, targetWidth: number): Uint8Array {
+  let resvg: InstanceType<typeof Resvg> | null = null;
   let rendered: { asPng(): Uint8Array; free(): void } | null = null;
   try {
+    resvg = new Resvg(svg, {
+      fitTo: { mode: "width", value: targetWidth },
+      font: { loadSystemFonts: false }
+    });
     rendered = resvg.render();
     // Copy out before freeing WASM memory
-    const png = new Uint8Array(rendered.asPng());
-    return png;
+    return new Uint8Array(rendered.asPng());
   } finally {
     rendered?.free();
-    resvg.free();
+    resvg?.free();
   }
 }
