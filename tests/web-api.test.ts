@@ -2129,6 +2129,27 @@ describe("direct Web entry into Discord-opened rooms", () => {
     expect(posted.join("\n")).not.toContain("<@web_");
   });
 
+  it("hands an occupied spot to a Web player once they claim the pre-offer", async () => {
+    const { api, rawState, discordSession } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    const first = await api({ action: "join", actor: { id: "web_first", ign: "First" } });
+    await api({ action: "fill", spotIndex: 1, targetUserId: first.body.userId }, leader);
+    await api({ action: "claim", spotIndex: 1 }, { Authorization: `Bearer ${first.body.sessionToken}` });
+    const next = await api({ action: "join", actor: { id: "web_next", ign: "Nextup" } });
+    const offered = await api({ action: "fill", spotIndex: 1, targetUserId: next.body.userId }, leader);
+    expect(offered.body.ok).toBe(true);
+    expect((await rawState()).spots[1]).toMatchObject({
+      occupant: { id: "web_first" },
+      pendingOffer: { user: { id: "web_next" } }
+    });
+
+    const claim = await api({ action: "claim", spotIndex: 1 }, { Authorization: `Bearer ${next.body.sessionToken}` });
+    expect(claim.body.ok).toBe(true);
+    const state = await rawState();
+    expect(state.spots[1]).toMatchObject({ occupant: { id: "web_next" }, pendingOffer: null });
+    expect(state.spotHistory?.at(-1)).toMatchObject({ ign: "First", reason: "replaced" });
+  });
+
   it("still requires a session or verified Leader proof for privileged actions", async () => {
     const { api, rawState, verified } = await setup();
     const stranger = await verified("Echo", "web:web_echo");

@@ -1176,3 +1176,89 @@ describe("spot stint history", () => {
     expect(brief(left)).toEqual([["Two", 1, T + 10, T + 100, "left"]]);
   });
 });
+
+describe("pre-offers on occupied spots", () => {
+  /** Leader "1" holds Spot 1, "2" sits on Spot 2 and "3" is offered that same spot. */
+  function handoff(): RoomState {
+    let room = makeRoom(1000);
+    room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
+    room = mustOk(seatOrMoveUser(room, "2", 1, "1", false, 1200));
+    room = mustOk(joinQueue(room, u("3", "Cipro"), 1300));
+    return mustOk(offerSpot(room, 1, "1", false, 2000, "3"));
+  }
+
+  it("keeps the occupant seated until the claim, which replaces them", () => {
+    const offered = handoff();
+    expect(offered.spots[1]!.occupant?.id).toBe("2");
+    expect(offered.spots[1]!.pendingOffer?.user.id).toBe("3");
+    expect(offerSpot(offered, 1, "1", false, 2100).ok).toBe(false);
+    expect(claimSpot(offered, 1, u("2", "Aimie"), false, 2100).ok).toBe(false);
+
+    const res = claimSpot(offered, 1, u("3", "Cipro"), false, 3000);
+    const room = mustOk(res);
+    expect(res.ok && res.reply).toContain("<@2> left the party");
+    expect(room.spots[1]).toMatchObject({ pendingOffer: null, seatedAt: 3000, spotSeatedAt: 3000, leavingAt: null });
+    expect(room.spots[1]!.occupant?.id).toBe("3");
+    expect(room.queue).toEqual([]);
+    expect(room.spotHistory?.at(-1)).toMatchObject({ ign: "Aimie", spotIndex: 1, endedAt: 3000, reason: "replaced" });
+    expect(room.recentPlayers?.some((p) => p.id === "2")).toBe(true);
+    expect(room.leaderId).toBe("1");
+  });
+
+  it("keeps the offer when the occupant leaves or is removed first", () => {
+    for (const res of [
+      leaveRoom(handoff(), "2", 2500),
+      removeUser(handoff(), "2", "1", false, 2500)
+    ]) {
+      const room = mustOk(res);
+      expect(room.spots[1]!.occupant).toBeNull();
+      expect(room.spots[1]!.pendingOffer?.user.id).toBe("3");
+      expect(mustOk(claimSpot(room, 1, u("3", "Cipro"), false, 3000)).spots[1]!.occupant?.id).toBe("3");
+    }
+  });
+
+  it("keeps the occupant when the offered player passes or the offer is cancelled or expires", () => {
+    for (const room of [
+      mustOk(leaveRoom(handoff(), "3", 2500)),
+      mustOk(removeUser(handoff(), "3", "1", false, 2500, "seat")),
+      expirePendingOffers(handoff(), 2000 + OFFER_TTL_MS)!
+    ]) {
+      expect(room.spots[1]!.pendingOffer).toBeNull();
+      expect(room.spots[1]!.occupant?.id).toBe("2");
+    }
+  });
+
+  it("applies a leave time to the occupant only and refuses a swap onto the promised spot", () => {
+    const room = handoff();
+    expect(mustOk(setSpotEta(room, 1, 5, "2", false, 2500)).spots[1]!.leavingAt).toBeGreaterThan(2500);
+    expect(setSpotEta(room, 1, 5, "3", false, 2500).ok).toBe(false);
+    expect(seatOrMoveUser(room, "2", 0, "1", false, 2500).ok).toBe(false);
+    const moved = mustOk(seatOrMoveUser(room, "2", 2, "1", false, 2500));
+    expect(moved.spots[1]!.pendingOffer?.user.id).toBe("3");
+    // Seating the offered player directly is the same handoff, without the claim
+    const seated = mustOk(seatOrMoveUser(room, "3", 1, "1", false, 2500));
+    expect(seated.spots[1]!.occupant?.id).toBe("3");
+    expect(seated.spots[1]!.pendingOffer).toBeNull();
+  });
+
+  it("rejects a second untargeted Offer #1 click once the first has seated a guest", () => {
+    let room = makeRoom(1000);
+    room = mustOk(addGuestPlayer(room, { id: "guest_randy", name: "Randy", ign: "Randy", avatar: null }, null, "1", false, 1100));
+    room = mustOk(joinQueue(room, u("2", "Aimie"), 1200));
+    room = mustOk(offerSpot(room, 2, "1", false, 1300));
+    expect(room.spots[2]!.occupant?.id).toBe("guest_randy");
+    expect(offerSpot(room, 2, "1", false, 1301).ok).toBe(false);
+  });
+
+  it("offers an occupied spot to an in-game guest instead of seating them", () => {
+    let room = handoff();
+    room = mustOk(addGuestPlayer(room, { id: "guest_randy", name: "Randy", ign: "Randy", avatar: null }, null, "1", false, 2100));
+    const res = offerSpot(room, 0, "1", false, 2200, "guest_randy");
+    const next = mustOk(res);
+    expect(res.ok && res.promoted?.user.id).toBe("guest_randy");
+    expect(next.spots[0]!.occupant?.id).toBe("1");
+    const claimed = mustOk(claimSpot(next, 0, u("1", "Leader"), false, 2300));
+    expect(claimed.spots[0]!.occupant?.id).toBe("guest_randy");
+    expect(claimed.leaderId).toBe("1");
+  });
+});

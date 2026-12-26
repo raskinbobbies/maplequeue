@@ -290,7 +290,7 @@ function renderBoard(
   const interactiveSpotRows =
     state.status === "active"
       ? state.spots.filter(
-          (s) => !s.occupant && (Boolean(s.pendingOffer) || state.queue.length > 0)
+          (s) => Boolean(s.pendingOffer) || (!s.occupant && state.queue.length > 0)
         ).length
       : 0;
   // Keep worst-case 8-open-spot custom boards safely within Discord's 40-component cap
@@ -310,6 +310,17 @@ function renderBoard(
       occupiedBuffer = [];
     }
   };
+
+  const claimSection = (spotIndex: number, content: string): DiscordComponent => ({
+    type: 9, // Section
+    components: [{ type: 10, content }],
+    accessory: {
+      type: 2, // Button
+      style: 3, // Success (green)
+      label: "✓ Claim Spot",
+      custom_id: buildCustomId(state.roomId, "claim", spotIndex)
+    }
+  });
 
   const waiterLine = (rank: number, entry: RoomState["queue"][number]): string => {
     const since =
@@ -343,31 +354,30 @@ function renderBoard(
         spot.leavingAt != null && state.status === "active"
           ? ` · leaving <t:${Math.floor(spot.leavingAt / 1000)}:R>`
           : "";
-      occupiedBuffer.push(
-        `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}` +
-          noteLine +
-          (queueLine ? `\n${queueLine}` : "")
-      );
+      const seatedLine = `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}`;
+      const offer = state.status === "active" ? spot.pendingOffer : null;
+      const rest = noteLine + (queueLine ? `\n${queueLine}` : "");
+      if (offer) {
+        flushOccupied();
+        containerChildren.push(
+          claimSection(
+            spot.index,
+            `${seatedLine}\n↳ ⏳ Offered to ${formatBoardUser(offer.user)} · expires <t:${Math.floor(offer.expiresAt / 1000)}:R>${rest}`
+          )
+        );
+      } else {
+        occupiedBuffer.push(seatedLine + rest);
+      }
     } else if (spot.pendingOffer && state.status === "active") {
       flushOccupied();
-      containerChildren.push({
-        type: 9, // Section
-        components: [
-          {
-            type: 10,
-            content:
-              `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>` +
-              noteLine +
-              (queueLine ? `\n${queueLine}` : "")
-          }
-        ],
-        accessory: {
-          type: 2, // Button
-          style: 3, // Success (green)
-          label: "✓ Claim Spot",
-          custom_id: buildCustomId(state.roomId, "claim", spot.index)
-        }
-      });
+      containerChildren.push(
+        claimSection(
+          spot.index,
+          `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>` +
+            noteLine +
+            (queueLine ? `\n${queueLine}` : "")
+        )
+      );
     } else if (state.status === "active" && hasWaiters) {
       flushOccupied();
       containerChildren.push({
@@ -726,6 +736,25 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
     ])
   );
 
+  // Offering an occupied spot lines this player up before the current one leaves
+  if (!seated && !offered) {
+    const offerOptions = state.spots
+      .filter((s) => !s.pendingOffer)
+      .map((s) => ({
+        label: truncateCodePoints(
+          `${s.index + 1} · ${s.label} (${s.occupant ? s.occupant.ign || s.occupant.name : "Open"})`,
+          100
+        ),
+        value: String(s.index),
+        ...(s.occupant ? { description: "Occupant stays until the offer is claimed" } : {})
+      }));
+    if (offerOptions.length > 0) {
+      rows.push(
+        selectRow(buildCustomId(state.roomId, "mp_hand", arg), `Offer Spot to ${name} (5 min claim)...`, offerOptions)
+      );
+    }
+  }
+
   if (seated) {
     rows.push(selectRow(buildCustomId(state.roomId, "mp_eta", arg), "Leaving in~", MANAGE_ETA_OPTIONS));
   }
@@ -739,7 +768,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   rows.push({
     type: 1,
     components: [
-      ...(seated || offered ? [button("mp_off", "Vacate Spot", 2)] : []),
+      ...(seated || offered ? [button("mp_off", seated ? "Vacate Spot" : "Cancel Offer (removes player)", 2)] : []),
       ...(isLeaderPlayer(state, target) ? [] : [button("mp_lead", "👑 Pass Leader", 1)]),
       button("mp_remove", "Remove from Room", 4),
       { type: 2, style: 2, label: "← Back", custom_id: buildCustomId(state.roomId, "mp_back") }
