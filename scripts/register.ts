@@ -103,15 +103,7 @@ const commands = [
       {
         type: 1, // SUB_COMMAND
         name: "verify",
-        description: "Verify your linked IGN via an in-game speech bubble screenshot (locks IGN to you)",
-        options: [
-          {
-            type: 11, // ATTACHMENT
-            name: "screenshot",
-            description: "Screenshot showing your character nameplate and speech bubble with the code",
-            required: false
-          }
-        ]
+        description: "Verify your linked IGN by whispering a ClassicRank Scanner in game (locks IGN to you)"
       },
       {
         type: 1, // SUB_COMMAND

@@ -110,5 +110,16 @@ describe("discord-security", () => {
     expect(parseCustomId("mq:1234567890:fill:abc")).toBeNull();
     expect(parseCustomId("mq:1234567890:join:extra")).toBeNull();
     expect(parseCustomId("mq:1234567890:unknown")).toBeNull();
+
+    // Verification buttons carry a ClassicRank code and nothing else
+    for (const action of ["check", "swap"]) {
+      const id = buildCustomId("verify", action, "LOUNGE-ABC123");
+      expect(parseCustomId(id)).toEqual({ roomId: "verify", action, arg: "LOUNGE-ABC123" });
+    }
+    expect(parseCustomId("mq:verify:check")).toBeNull();
+    expect(parseCustomId("mq:verify:check:../x")).toBeNull();
+    expect(parseCustomId("mq:verify:check:LOUNGE")).toBeNull();
+    expect(parseCustomId("mq:verify:join")).toBeNull();
+    expect(parseCustomId("mq:1234567890:check:LOUNGE-ABC123")).toBeNull();
   });
 });

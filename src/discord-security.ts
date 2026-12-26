@@ -1,4 +1,5 @@
 import { MAX_SPOT_NOTE } from "./types.ts";
+import { VERIFY_CODE_RE } from "./classicrank.ts";
 
 const MAX_TIMESTAMP_SKEW_SEC = 300;
 const HEX_RE = /^[0-9a-f]+$/i;
@@ -221,6 +222,12 @@ export function parseCustomId(raw?: string): ParsedCustomId | null {
   const action = parts[2];
   const arg = parts[3];
   if (!roomId || !action || !/^[a-z0-9_-]{1,24}$/i.test(roomId)) return null;
+
+  // Verification buttons: mq:verify:check|swap:<ClassicRank code>
+  if (roomId === "verify") {
+    if ((action !== "check" && action !== "swap") || !arg || !VERIFY_CODE_RE.test(arg)) return null;
+    return { roomId, action, arg };
+  }
 
   if (ACTIONS_WITH_INDEX.has(action)) {
     if (parts.length !== 4 || !arg || !/^\d+$/.test(arg)) return null;

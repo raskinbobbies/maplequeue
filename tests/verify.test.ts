@@ -151,14 +151,9 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
     expect(await verifyVerifiedIgnToken(tok + "x", "secret-1")).toBeNull();
   });
 
-  it("enforces 1-to-1 IGN lock after Web screenshot verification and attaches verified badge to owner", async () => {
+  it("enforces 1-to-1 IGN lock after Web whisper verification and attaches verified badge to owner", async () => {
     const rooms = new Map<string, RoomState>();
     const verifiedMap = new Map<string, { ign: string; world: string; ownerId: string; verifiedAt: number }>();
-    const challenges = new Map<
-      string,
-      { ownerId: string; ign: string; world: string; code: string; expiresAt: number; attempts: number }
-    >();
-
     const makeStub = (doName: string) => ({
       fetch: vi.fn(async (url: string, init?: RequestInit) => {
         const parsed = new URL(url);
@@ -180,35 +175,6 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
           }
           const k = `${(parsed.searchParams.get("ign") ?? "").toLowerCase()}:${parsed.searchParams.get("world") ?? "Windia"}`;
           return Response.json({ record: verifiedMap.get(k) ?? null });
-        }
-        if (parsed.pathname === "/verify-challenge") {
-          if (init?.method === "POST") {
-            const b = JSON.parse(String(init.body)) as { ownerId: string; ign: string; world: string };
-            const k = `${b.ownerId}:${b.ign.toLowerCase()}:${b.world}`;
-            const ch = {
-              ownerId: b.ownerId,
-              ign: b.ign,
-              world: b.world,
-              code: "ML-7392",
-              expiresAt: Date.now() + 600_000,
-              attempts: 0
-            };
-            challenges.set(k, ch);
-            return Response.json({ ok: true, challenge: ch });
-          }
-          if (init?.method === "DELETE") {
-            const k = `${parsed.searchParams.get("ownerId")}:${(parsed.searchParams.get("ign") ?? "").toLowerCase()}:${parsed.searchParams.get("world")}`;
-            challenges.delete(k);
-            return Response.json({ ok: true });
-          }
-        }
-        if (parsed.pathname === "/verify-challenge/attempt") {
-          const b = JSON.parse(String(init?.body)) as { ownerId: string; ign: string; world: string };
-          const k = `${b.ownerId}:${b.ign.toLowerCase()}:${b.world}`;
-          const ch = challenges.get(k);
-          if (!ch) return Response.json({ ok: false, reason: "expired" }, { status: 404 });
-          ch.attempts += 1;
-          return Response.json({ ok: true, challenge: ch });
         }
         if (parsed.pathname === "/directory") {
           return Response.json({ ok: true, entry: null, rooms: [] });
@@ -243,7 +209,7 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
       DISCORD_PUBLIC_KEY: "00".repeat(32),
       DISCORD_BOT_TOKEN: "verify-secret",
       DISCORD_APPLICATION_ID: "app1",
-      GEMINI_API_KEY: "fake-gemini-key",
+      CLASSICRANK_API_KEY: "cr-key",
       MAP_ROOMS: {
         idFromName: vi.fn((n: string) => n),
         get: vi.fn((n: string) => {
@@ -277,80 +243,52 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
           headers: { Location: "https://classicrank.com/photos/777.png?v=1" }
         });
       }
-      if (url.includes("generativelanguage.googleapis.com")) {
+      if (url.endsWith("/api/v1/verify")) {
+        return Response.json(
+          { data: { status: "pending", code: "LOUNGE-ABC123", scanner: "Scanner", expires_in: 600 } },
+          { status: 201 }
+        );
+      }
+      if (url.endsWith("/api/v1/verify/LOUNGE-ABC123")) {
         return Response.json({
-          candidates: [
-            {
-              content: {
-                parts: [
-                  { thought: true, text: "Checking speech bubble and nameplate..." },
-                  {
-                    text: JSON.stringify({
-                      isGameScreenshot: true,
-                      sameCharacter: true,
-                      detectedNameplate: "RaskinRobbi",
-                      detectedSpeech: "ML-7392",
-                      reason: ""
-                    })
-                  }
-                ]
-              }
-            }
-          ]
+          data: {
+            status: "verified",
+            code: "LOUNGE-ABC123",
+            name: "RaskinRobbi",
+            world: "windia",
+            ref: "web:realowner"
+          }
         });
       }
       return new Response("not found", { status: 404 });
     }) as unknown as typeof fetch;
 
     try {
-      // 1. Start challenge
-      const startRes = await worker.fetch(
-        new Request("https://queue.maplelounge.app/api/web/verify/start", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ownerId: "web:realowner", ign: "RaskinRobbi", world: "Windia" })
-        }),
-        env
-      );
+      const post = (path: string, body: Record<string, unknown>) =>
+        worker.fetch(
+          new Request(`https://queue.maplelounge.app/api/web/verify/${path}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body)
+          }),
+          env
+        );
+      const who = { ownerId: "web:realowner", ign: "RaskinRobbi", world: "Windia" };
+
+      // 1. Start a whisper check
+      const startRes = await post("start", who);
       expect(startRes.status).toBe(200);
-      const startData = (await startRes.json()) as { ok: boolean; code: string };
-      expect(startData.code).toBe("ML-7392");
+      expect(((await startRes.json()) as { code: string }).code).toBe("LOUNGE-ABC123");
 
-      // 2. Without server GEMINI_API_KEY, /verify/submit returns 503 VERIFY_UNAVAILABLE (never proxies user keys!)
-      const envNoServerKey = { ...env, GEMINI_API_KEY: undefined } as unknown as Env;
-      const missingKeyRes = await worker.fetch(
-        new Request("https://queue.maplelounge.app/api/web/verify/submit", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ownerId: "web:realowner",
-            ign: "RaskinRobbi",
-            world: "Windia",
-            imageDataUrl: TINY_PNG_URI,
-            geminiApiKey: "AQ.Ab8RN6UserKeyMustNotBeProxied123456"
-          })
-        }),
-        envNoServerKey
-      );
-      expect(missingKeyRes.status).toBe(503);
+      // 2. The retired screenshot endpoint answers with a clear upgrade message
+      const oldRes = await post("submit", { ...who, imageDataUrl: TINY_PNG_URI });
+      expect(oldRes.status).toBe(410);
 
-      // With server GEMINI_API_KEY configured, verification succeeds and returns signed verifiedToken!
-      const subRes = await worker.fetch(
-        new Request("https://queue.maplelounge.app/api/web/verify/submit", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ownerId: "web:realowner",
-            ign: "RaskinRobbi",
-            world: "Windia",
-            imageDataUrl: TINY_PNG_URI
-          })
-        }),
-        env
-      );
+      // Polling after the whisper returns a signed verifiedToken
+      const subRes = await post("poll", { ...who, code: "LOUNGE-ABC123" });
       expect(subRes.status).toBe(200);
-      const subData = (await subRes.json()) as { ok: boolean; verified: boolean; verifiedToken: string };
-      expect(subData.verified).toBe(true);
+      const subData = (await subRes.json()) as { status: string; verifiedToken: string };
+      expect(subData.status).toBe("verified");
       expect(subData.verifiedToken).toBeTruthy();
 
       // 3. Impersonator WITHOUT verifiedToken is BLOCKED (403) from creating a queue as RaskinRobbi!

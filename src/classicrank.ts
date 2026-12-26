@@ -460,3 +460,180 @@ export async function lookupClassicRankGuild(
     return { ok: false, reason: "unavailable" };
   }
 }
+
+const VERIFY_TIMEOUT_MS = 6000;
+export const VERIFY_CODE_RE = /^[A-Z0-9]{2,12}-[A-Z0-9]{4,16}$/i;
+
+export interface ClassicRankVerification {
+  status: "pending" | "verified" | "expired";
+  code: string | null;
+  name: string | null;
+  world: string | null;
+  ref: string | null;
+  via: string | null;
+  scanner: string | null;
+  steps: string[];
+  expiresAt: string | number | null;
+  expiresIn: number | null;
+  heard: { message?: unknown; [key: string]: unknown } | null;
+  note: string | null;
+  message: string | null;
+}
+
+export type ClassicRankVerifyResult =
+  | { ok: true; data: ClassicRankVerification }
+  | { ok: false; reason: "no_scanner" | "not_found" | "unavailable" };
+
+export interface ClassicRankDiscordCharacter {
+  name: string;
+  world: World;
+}
+
+// Verification responses are per-player and live: never cached, never shared between requests
+async function verifyRequest(
+  path: string,
+  apiKey: string | undefined,
+  fetchImpl: typeof fetch,
+  body?: Record<string, unknown>,
+  method: "GET" | "POST" = body ? "POST" : "GET"
+): Promise<ClassicRankVerifyResult> {
+  if (!apiKey?.trim()) return { ok: false, reason: "unavailable" };
+  try {
+    const res = await fetchImpl(`${CLASSICRANK_API_BASE}/verify${path}`, {
+      method,
+      redirect: "manual",
+      headers: { ...apiHeaders(apiKey), ...(body ? { "Content-Type": "application/json" } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS)
+    });
+    const parsed = (await res.json().catch(() => null)) as {
+      code?: unknown;
+      message?: unknown;
+      error?: unknown;
+      data?: Record<string, unknown>;
+    } | null;
+    if (!res.ok) {
+      const error = parsed?.error as { code?: unknown } | string | null | undefined;
+      const errorCode = parsed?.code ?? (typeof error === "string" ? error : error?.code);
+      if (res.status === 503 && errorCode === "no_scanner") return { ok: false, reason: "no_scanner" };
+      if (res.status === 404) return { ok: false, reason: "not_found" };
+      return { ok: false, reason: "unavailable" };
+    }
+    const data = parsed?.data;
+    const status = data?.status;
+    if (!data || (status !== "pending" && status !== "verified" && status !== "expired")) {
+      return { ok: false, reason: "unavailable" };
+    }
+    const code = toText(data.code);
+    const scanner = toText(data.scanner);
+    return {
+      ok: true,
+      data: {
+        status,
+        code: code && VERIFY_CODE_RE.test(code) ? code : null,
+        name: toText(data.name),
+        world: toText(data.world)?.toLowerCase() ?? null,
+        ref: toText(data.ref),
+        via: toText(data.via),
+        // Shown to players as a whisper target, so it must look like a character name
+        scanner: scanner && IGN_RE.test(scanner) ? scanner : null,
+        steps: Array.isArray(data.steps) ? data.steps.filter((s): s is string => typeof s === "string") : [],
+        expiresAt:
+          typeof data.expires_at === "string" || typeof data.expires_at === "number" ? data.expires_at : null,
+        expiresIn: toNumber(data.expires_in),
+        heard: data.heard && typeof data.heard === "object" ? (data.heard as ClassicRankVerification["heard"]) : null,
+        note: toText(data.note),
+        message: toText(data.message) ?? toText(parsed?.message)
+      }
+    };
+  } catch (err) {
+    console.warn("ClassicRank verify failed:", err instanceof Error ? err.message : String(err));
+    return { ok: false, reason: "unavailable" };
+  }
+}
+
+/** A pending check is only usable if the player can be told what to whisper and to whom. */
+function requireWhisperTarget(result: ClassicRankVerifyResult): ClassicRankVerifyResult {
+  if (result.ok && result.data.status === "pending" && (!result.data.code || !result.data.scanner)) {
+    return { ok: false, reason: "unavailable" };
+  }
+  return result;
+}
+
+export async function startClassicRankVerify(
+  params: { world: World; name: string; ref: string; discordId?: string },
+  apiKey?: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<ClassicRankVerifyResult> {
+  const world = params.world === "Zenith" ? "zenith" : "windia";
+  const result = await verifyRequest("", apiKey, fetchImpl, {
+    world,
+    name: params.name,
+    ref: params.ref,
+    ...(params.discordId ? { discord_id: params.discordId } : {})
+  });
+  // Never accept an instant pass for a different character than the one asked about
+  if (
+    result.ok &&
+    ((result.data.name && result.data.name.toLowerCase() !== params.name.toLowerCase()) ||
+      (result.data.world && result.data.world !== world))
+  ) {
+    return { ok: false, reason: "unavailable" };
+  }
+  return requireWhisperTarget(result);
+}
+
+export async function pollClassicRankVerify(
+  code: string,
+  apiKey?: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<ClassicRankVerifyResult> {
+  if (!VERIFY_CODE_RE.test(code)) return { ok: false, reason: "not_found" };
+  return verifyRequest(`/${encodeURIComponent(code)}`, apiKey, fetchImpl);
+}
+
+export async function swapClassicRankVerify(
+  code: string,
+  apiKey?: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<ClassicRankVerifyResult> {
+  if (!VERIFY_CODE_RE.test(code)) return { ok: false, reason: "not_found" };
+  return requireWhisperTarget(
+    await verifyRequest(`/${encodeURIComponent(code)}/swap`, apiKey, fetchImpl, undefined, "POST")
+  );
+}
+
+/** Characters this Discord account verified on ClassicRank; empty on any failure. */
+export async function lookupClassicRankDiscordVerified(
+  discordId: string,
+  apiKey?: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<ClassicRankDiscordCharacter[]> {
+  if (!apiKey?.trim() || !/^[A-Za-z0-9_-]+$/.test(discordId)) return [];
+  try {
+    const res = await fetchImpl(`${CLASSICRANK_API_BASE}/verify/discord/${encodeURIComponent(discordId)}`, {
+      method: "GET",
+      redirect: "manual",
+      headers: apiHeaders(apiKey),
+      signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS)
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return [];
+    }
+    const data = ((await res.json()) as { data?: unknown })?.data;
+    if (!Array.isArray(data)) return [];
+    const characters: ClassicRankDiscordCharacter[] = [];
+    for (const item of data as Array<Record<string, unknown> | null>) {
+      const name = toText(item?.name);
+      const world = toText(item?.world)?.toLowerCase();
+      if (name && (world === "windia" || world === "zenith")) {
+        characters.push({ name, world: world === "zenith" ? "Zenith" : "Windia" });
+      }
+    }
+    return characters;
+  } catch (err) {
+    console.warn("ClassicRank Discord lookup failed:", err instanceof Error ? err.message : String(err));
+    return [];
+  }
+}

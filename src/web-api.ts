@@ -7,7 +7,12 @@ import {
   lookupClassicRankCharactersBatch,
   lookupClassicRankGuild,
   IGN_RE,
-  MAX_BATCH_NAMES
+  MAX_BATCH_NAMES,
+  pollClassicRankVerify,
+  startClassicRankVerify,
+  swapClassicRankVerify,
+  VERIFY_CODE_RE,
+  type ClassicRankVerification
 } from "./classicrank.ts";
 import { sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
@@ -17,13 +22,10 @@ import {
   serializeRoomForWeb
 } from "./state.ts";
 import {
-  parseBase64DataUrl,
   signVerifiedIgnToken,
   VERIFIED_PASS_TTL_MS,
-  verifyScreenshotWithGemini,
   verifyVerifiedIgnToken,
-  type VerifiedIgnRecord,
-  type VerifyChallenge
+  type VerifiedIgnRecord
 } from "./verify.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
@@ -289,55 +291,6 @@ export async function releaseAllVerifiedIgnsForOwner(
   }
 }
 
-export async function startVerifyChallenge(
-  env: Env,
-  ownerId: string,
-  ign: string,
-  world: World,
-  regenerate = false
-): Promise<VerifyChallenge | null> {
-  const res = await getDirectoryStub(env).fetch("https://room.internal/verify-challenge", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ownerId, ign, world, regenerate })
-  });
-  if (!res.ok) return null;
-  const data = (await res.json()) as { challenge?: VerifyChallenge | null };
-  return data.challenge ?? null;
-}
-
-export async function consumeVerifyAttempt(
-  env: Env,
-  ownerId: string,
-  ign: string,
-  world: World
-): Promise<{ ok: true; challenge: VerifyChallenge } | { ok: false; reason: string }> {
-  const res = await getDirectoryStub(env).fetch("https://room.internal/verify-challenge/attempt", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ownerId, ign, world })
-  });
-  const data = (await res.json()) as { ok?: boolean; challenge?: VerifyChallenge; reason?: string };
-  if (!res.ok || !data.ok || !data.challenge) {
-    return { ok: false, reason: data.reason ?? "expired" };
-  }
-  return { ok: true, challenge: data.challenge };
-}
-
-export async function clearVerifyChallenge(
-  env: Env,
-  ownerId: string,
-  ign: string,
-  world: World
-): Promise<void> {
-  await getDirectoryStub(env)
-    .fetch(
-      `https://room.internal/verify-challenge?ownerId=${encodeURIComponent(ownerId)}&ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`,
-      { method: "DELETE" }
-    )
-    .catch(() => {});
-}
-
 async function resolveWebIgnOwnership(
   env: Env,
   ign: string,
@@ -492,6 +445,118 @@ function jsonWithCors(
   });
 }
 
+const VERIFY_UNAVAILABLE_ERROR = "IGN verification is temporarily unavailable. Please try again shortly.";
+const VERIFY_EXPIRED_ERROR = "Verification code expired. Start a new check to get a fresh code.";
+
+interface WebVerifyInput {
+  ownerId: string;
+  ign: string;
+  world: World;
+  code: string;
+}
+
+async function readVerifyInput(request: Request, needsCode: boolean): Promise<WebVerifyInput | Response> {
+  const fail = (error: string) => jsonWithCors(request, { ok: false, error }, 400);
+  let body: { ownerId?: string; ign?: string; world?: string; code?: string };
+  try {
+    body = ((await request.json()) ?? {}) as typeof body;
+  } catch {
+    return fail("Invalid JSON body.");
+  }
+  const ign = String(body.ign ?? "").trim();
+  const world: World = String(body.world ?? "Windia").toLowerCase() === "zenith" ? "Zenith" : "Windia";
+  const ownerId = String(body.ownerId ?? "").trim();
+  const code = String(body.code ?? "").trim();
+  if (!IGN_RE.test(ign)) return fail("Enter a valid 2–13 character IGN.");
+  // "discord:" owners are proven by signed interactions only; Discord IDs are public, so the web may not claim one
+  if (!/^[a-z0-9_:-]{4,56}$/i.test(ownerId) || /^discord:/i.test(ownerId)) return fail("Missing session ID.");
+  if (needsCode && !VERIFY_CODE_RE.test(code)) return fail("Invalid verification code.");
+  return { ownerId, ign, world, code };
+}
+
+function verifyFailure(request: Request, reason: "no_scanner" | "not_found" | "unavailable", world: World): Response {
+  if (reason === "no_scanner") {
+    return jsonWithCors(
+      request,
+      {
+        ok: false,
+        code: "NO_SCANNER",
+        error: `No ClassicRank Scanner is online on ${world} right now (likely maintenance or a patch). Please try again shortly.`
+      },
+      503
+    );
+  }
+  if (reason === "not_found") {
+    return jsonWithCors(request, { ok: false, error: VERIFY_EXPIRED_ERROR }, 404);
+  }
+  return jsonWithCors(request, { ok: false, code: "VERIFY_UNAVAILABLE", error: VERIFY_UNAVAILABLE_ERROR }, 503);
+}
+
+function pendingBody(data: ClassicRankVerification, code: string) {
+  return {
+    ok: true,
+    status: "pending",
+    code,
+    scanner: data.scanner,
+    steps: data.steps,
+    expiresAt: data.expiresAt,
+    expiresIn: data.expiresIn
+  };
+}
+
+/** Fetch a check and make sure it was started by this caller for this character. */
+async function pollOwnedVerification(
+  request: Request,
+  env: Env,
+  input: WebVerifyInput
+): Promise<ClassicRankVerification | Response> {
+  const polled = await pollClassicRankVerify(input.code, env.CLASSICRANK_API_KEY);
+  if (!polled.ok) return verifyFailure(request, polled.reason, input.world);
+  const data = polled.data;
+  if (
+    data.ref !== input.ownerId ||
+    data.name?.toLowerCase() !== input.ign.toLowerCase() ||
+    data.world !== input.world.toLowerCase()
+  ) {
+    return jsonWithCors(request, { ok: false, error: "This verification code belongs to a different check." }, 403);
+  }
+  return data;
+}
+
+async function completeWebVerification(
+  request: Request,
+  env: Env,
+  ign: string,
+  world: World,
+  ownerId: string,
+  extra: { via: string; message?: string }
+): Promise<Response> {
+  const claimed = await claimVerifiedIgn(env, ign, world, ownerId);
+  if (!claimed.ok) {
+    return jsonWithCors(request, { ok: false, error: claimed.error }, 409);
+  }
+  const { record } = claimed;
+  const verifiedToken = await signVerifiedIgnToken(
+    {
+      ign: record.ign,
+      world: record.world,
+      ownerId: record.ownerId,
+      verifiedAt: record.verifiedAt,
+      exp: Date.now() + VERIFIED_PASS_TTL_MS
+    },
+    env.DISCORD_BOT_TOKEN
+  );
+  return jsonWithCors(request, {
+    ok: true,
+    status: "verified",
+    ign: record.ign,
+    world: record.world,
+    verifiedAt: record.verifiedAt,
+    verifiedToken,
+    ...extra
+  });
+}
+
 export async function handleWebApiRequest(
   request: Request,
   url: URL,
@@ -603,7 +668,7 @@ export async function handleWebApiRequest(
     return jsonWithCors(request, { ok: true, guild: result.guild }, 200, "public, max-age=900");
   }
 
-  // 3b. Speech-bubble IGN verification endpoints (Web)
+  // 3b. ClassicRank Scanner whisper IGN verification endpoints (Web)
   if (request.method === "GET" && url.pathname === "/api/web/verify/status") {
     const rawIgn = (url.searchParams.get("ign") ?? "").trim();
     const world: World =
@@ -630,169 +695,85 @@ export async function handleWebApiRequest(
   }
 
   if (request.method === "POST" && url.pathname === "/api/web/verify/start") {
-    if (!env.GEMINI_API_KEY?.trim()) {
-      return jsonWithCors(
-        request,
-        {
-          ok: false,
-          code: "VERIFY_UNAVAILABLE",
-          error:
-            "Automated IGN verification is currently unavailable while we upgrade verification. Your Gemini key never leaves your browser."
-        },
-        503
-      );
+    if (!env.CLASSICRANK_API_KEY?.trim()) {
+      return verifyFailure(request, "unavailable", "Windia");
     }
-    let body: { ownerId?: string; ign?: string; world?: string; regenerate?: boolean };
-    try {
-      body = (await request.json()) as typeof body;
-    } catch {
-      return jsonWithCors(request, { ok: false, error: "Invalid JSON body." }, 400);
+    const input = await readVerifyInput(request, false);
+    if (input instanceof Response) return input;
+    const { ownerId, ign, world } = input;
+    const lookup = await lookupClassicRankCharacter(ign, world, fetch, env.CLASSICRANK_API_KEY);
+    // A character without a portrait still exists and can whisper
+    if (!lookup.ok && lookup.reason !== "no_photo") {
+      if (lookup.reason !== "not_found") return verifyFailure(request, "unavailable", world);
+      return jsonWithCors(request, { ok: false, error: `Could not find ${ign} on ${world} in ClassicRank.` }, 404);
     }
-    const rawIgn = String(body.ign ?? "").trim();
-    const world: World =
-      String(body.world ?? "Windia").toLowerCase() === "zenith" ? "Zenith" : "Windia";
-    const ownerId = String(body.ownerId ?? "").trim();
-    if (!IGN_RE.test(rawIgn)) {
-      return jsonWithCors(request, { ok: false, error: "Enter a valid 2–13 character IGN." }, 400);
-    }
-    if (!ownerId || !/^[a-z0-9_:-]{4,56}$/i.test(ownerId)) {
-      return jsonWithCors(request, { ok: false, error: "Missing session ID." }, 400);
-    }
-    const lookup = await lookupClassicRankCharacter(rawIgn, world, fetch, env.CLASSICRANK_API_KEY);
-    if (!lookup.ok) {
-      return jsonWithCors(
-        request,
-        { ok: false, error: `Could not find ${rawIgn} on ${world} in ClassicRank.` },
-        404
-      );
-    }
-    const canonicalIgn = lookup.character.ign;
+    const canonicalIgn = lookup.ok ? lookup.character.ign : ign;
     const existing = await lookupVerifiedIgn(env, canonicalIgn, world);
     if (existing && existing.ownerId !== ownerId) {
       return jsonWithCors(
         request,
-        {
-          ok: false,
-          error: `${canonicalIgn} (${world}) is already ✓ Verified by another player.`
-        },
+        { ok: false, error: `${canonicalIgn} (${world}) is already ✓ Verified by another player.` },
         409
       );
     }
-    const challenge = await startVerifyChallenge(
-      env,
-      ownerId,
-      canonicalIgn,
-      world,
-      Boolean(body.regenerate)
+    const started = await startClassicRankVerify(
+      { world, name: canonicalIgn, ref: ownerId },
+      env.CLASSICRANK_API_KEY
     );
-    if (!challenge) {
-      return jsonWithCors(request, { ok: false, error: "Could not start verification challenge." }, 500);
+    if (!started.ok) {
+      return verifyFailure(request, started.reason === "no_scanner" ? "no_scanner" : "unavailable", world);
     }
-    return jsonWithCors(request, {
-      ok: true,
-      ign: challenge.ign,
-      world: challenge.world,
-      code: challenge.code,
-      expiresAt: challenge.expiresAt
+    const data = started.data;
+    if (data.status === "verified") {
+      return completeWebVerification(request, env, canonicalIgn, world, ownerId, {
+        via: data.via ?? "classicrank",
+        message: data.message ?? "You verified on ClassicRank! Welcome in"
+      });
+    }
+    if (data.status !== "pending") return verifyFailure(request, "unavailable", world);
+    return jsonWithCors(request, { ...pendingBody(data, data.code!), ign: canonicalIgn, world });
+  }
+
+  if (
+    request.method === "POST" &&
+    (url.pathname === "/api/web/verify/poll" || url.pathname === "/api/web/verify/swap")
+  ) {
+    const input = await readVerifyInput(request, true);
+    if (input instanceof Response) return input;
+    const data = await pollOwnedVerification(request, env, input);
+    if (data instanceof Response) return data;
+
+    if (url.pathname === "/api/web/verify/swap") {
+      if (data.status !== "pending") {
+        return jsonWithCors(request, { ok: false, error: "This check is no longer waiting for a whisper." }, 409);
+      }
+      const swapped = await swapClassicRankVerify(input.code, env.CLASSICRANK_API_KEY);
+      if (!swapped.ok) return verifyFailure(request, swapped.reason, input.world);
+      return jsonWithCors(request, pendingBody(swapped.data, input.code));
+    }
+
+    if (data.status === "expired") {
+      return jsonWithCors(request, { ok: true, status: "expired", error: VERIFY_EXPIRED_ERROR });
+    }
+    if (data.status === "pending") {
+      return jsonWithCors(request, { ...pendingBody(data, input.code), heard: data.heard, note: data.note });
+    }
+    return completeWebVerification(request, env, data.name!, input.world, input.ownerId, {
+      via: data.via ?? "whisper"
     });
   }
 
+  // Retired screenshot flow: tell stale clients what replaced it
   if (request.method === "POST" && url.pathname === "/api/web/verify/submit") {
-    let body: {
-      ownerId?: string;
-      ign?: string;
-      world?: string;
-      imageDataUrl?: string;
-      geminiApiKey?: string;
-    };
-    try {
-      body = (await request.json()) as typeof body;
-    } catch {
-      return jsonWithCors(request, { ok: false, error: "Invalid JSON body." }, 400);
-    }
-    const rawIgn = String(body.ign ?? "").trim();
-    const world: World =
-      String(body.world ?? "Windia").toLowerCase() === "zenith" ? "Zenith" : "Windia";
-    const ownerId = String(body.ownerId ?? "").trim();
-    if (!IGN_RE.test(rawIgn) || !ownerId || !/^[a-z0-9_:-]{4,56}$/i.test(ownerId)) {
-      return jsonWithCors(request, { ok: false, error: "Invalid verification submission." }, 400);
-    }
-    const parsedImg = parseBase64DataUrl(String(body.imageDataUrl ?? ""));
-    if (!parsedImg) {
-      return jsonWithCors(
-        request,
-        { ok: false, error: "Upload or paste a valid PNG, JPEG, or WebP screenshot (max 4 MB)." },
-        400
-      );
-    }
-    // Never accept or proxy user Gemini API keys through MapleLounge servers.
-    const effectiveGeminiKey = env.GEMINI_API_KEY?.trim() || "";
-    if (!effectiveGeminiKey) {
-      return jsonWithCors(
-        request,
-        {
-          ok: false,
-          code: "VERIFY_UNAVAILABLE",
-          error:
-            "Automated IGN verification is currently unavailable while we move away from user-key proxying. Your Gemini key never leaves your browser."
-        },
-        503
-      );
-    }
-
-    const attempt = await consumeVerifyAttempt(env, ownerId, rawIgn, world);
-    if (!attempt.ok) {
-      const msg =
-        attempt.reason === "too_many_attempts"
-          ? "Too many tries on this code. Click New Code to generate a fresh verification code."
-          : "Verification code expired or not found. Start verification again for a fresh code.";
-      return jsonWithCors(request, { ok: false, error: msg }, attempt.reason === "too_many_attempts" ? 429 : 400);
-    }
-
-    const vision = await verifyScreenshotWithGemini(
-      parsedImg.bytes,
-      parsedImg.mime,
-      attempt.challenge.ign,
-      attempt.challenge.code,
-      effectiveGeminiKey
-    );
-    if (!vision.ok) {
-      return jsonWithCors(
-        request,
-        {
-          ok: false,
-          ...(vision.code ? { code: vision.code } : { verified: false }),
-          error: vision.reason
-        },
-        200
-      );
-    }
-
-    const claimed = await claimVerifiedIgn(env, attempt.challenge.ign, world, ownerId);
-    if (!claimed.ok) {
-      return jsonWithCors(request, { ok: false, error: claimed.error }, 409);
-    }
-    await clearVerifyChallenge(env, ownerId, attempt.challenge.ign, world);
-
-    const verifiedToken = await signVerifiedIgnToken(
+    return jsonWithCors(
+      request,
       {
-        ign: claimed.record.ign,
-        world: claimed.record.world,
-        ownerId: claimed.record.ownerId,
-        verifiedAt: claimed.record.verifiedAt,
-        exp: Date.now() + VERIFIED_PASS_TTL_MS
+        ok: false,
+        code: "VERIFY_UPGRADED",
+        error: "Screenshot verification was replaced by ClassicRank whisper verification. Refresh the page and start again."
       },
-      env.DISCORD_BOT_TOKEN
+      410
     );
-
-    return jsonWithCors(request, {
-      ok: true,
-      verified: true,
-      ign: claimed.record.ign,
-      world: claimed.record.world,
-      verifiedAt: claimed.record.verifiedAt,
-      verifiedToken
-    });
   }
 
   if (request.method === "POST" && url.pathname === "/api/web/verify/release") {

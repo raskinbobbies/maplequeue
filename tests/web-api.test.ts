@@ -492,3 +492,150 @@ describe("MapleLounge ClassicRank endpoints", () => {
     expect(await res.json()).toEqual({ ok: true, world: "Zenith", characters: [] });
   });
 });
+
+describe("MapleLounge ClassicRank whisper verification API", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearClassicRankCache();
+  });
+
+  const who = { ownerId: "web:owner1", ign: "alpha", world: "Windia" };
+  const code = "LOUNGE-ABC123";
+  const check = { ...who, code };
+  const record = (over: Record<string, unknown> = {}) => ({
+    status: "pending",
+    code,
+    name: "Alpha",
+    world: "windia",
+    ref: "web:owner1",
+    scanner: "Scanner",
+    steps: ["/w Scanner", code],
+    expires_in: 600,
+    ...over
+  });
+
+  function setup() {
+    const claims = new Map<string, { ownerId: string }>();
+    const calls: string[] = [];
+    const upstream = {
+      start: () => Response.json({ data: record() }, { status: 201 }),
+      poll: () => Response.json({ data: record() }),
+      swap: () => Response.json({ data: record({ scanner: "Other" }) })
+    };
+    const stub = {
+      fetch: vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        if (init?.method === "PUT") {
+          const b = JSON.parse(String(init.body)) as { ign: string; ownerId: string };
+          const cur = claims.get(b.ign.toLowerCase());
+          if (cur && cur.ownerId !== b.ownerId) {
+            return Response.json({ ok: false, error: "IGN is already verified by another player." }, { status: 409 });
+          }
+          claims.set(b.ign.toLowerCase(), b);
+          return Response.json({ ok: true, record: b });
+        }
+        return Response.json({ record: claims.get((parsed.searchParams.get("ign") ?? "").toLowerCase()) ?? null });
+      })
+    };
+    const env = {
+      DISCORD_BOT_TOKEN: "secret",
+      CLASSICRANK_API_KEY: "cr-key",
+      MAP_ROOMS: { idFromName: vi.fn((n: string) => n), get: vi.fn(() => stub) }
+    } as unknown as Env;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/v1/characters/")) {
+        return Response.json({ data: { world: "windia", name: "Alpha", photo: "https://classicrank.com/photos/1.png" } });
+      }
+      calls.push(`${init?.method} ${url.split("/api/v1")[1]}`);
+      if (url.endsWith("/swap")) return upstream.swap();
+      if (url.endsWith("/verify")) return upstream.start();
+      return upstream.poll();
+    }) as unknown as typeof fetch;
+    const post = async (path: string, body: unknown) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/verify/${path}`, {
+          method: "POST",
+          body: JSON.stringify(body)
+        }),
+        env
+      );
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+    return { claims, calls, upstream, post };
+  }
+
+  it("starts a check with the canonical IGN, or issues a token when ClassicRank already verified it", async () => {
+    const { upstream, post, claims } = setup();
+    expect(await post("start", who)).toMatchObject({
+      status: 200,
+      body: { status: "pending", ign: "Alpha", world: "Windia", code, scanner: "Scanner", expiresIn: 600 }
+    });
+    expect(claims.size).toBe(0);
+
+    upstream.start = () => Response.json({ data: { status: "verified", via: "classicrank", name: "Alpha" } });
+    const instant = await post("start", who);
+    expect(instant.body).toMatchObject({ status: "verified", via: "classicrank", ign: "Alpha" });
+    expect(instant.body.verifiedToken).toBeTruthy();
+
+    expect((await post("start", { ...who, ownerId: "web:someoneelse" })).status).toBe(409);
+  });
+
+  it("rejects web callers posing as a Discord owner and reports a missing Scanner", async () => {
+    const { upstream, post, calls } = setup();
+    for (const path of ["start", "poll", "swap"]) {
+      expect((await post(path, { ...check, ownerId: "discord:123456" })).status).toBe(400);
+    }
+    expect((await post("poll", { ...check, code: "nope" })).status).toBe(400);
+    expect(calls).toHaveLength(0);
+
+    upstream.start = () => Response.json({ code: "no_scanner" }, { status: 503 });
+    expect(await post("start", who)).toMatchObject({ status: 503, body: { code: "NO_SCANNER" } });
+  });
+
+  it("polls pending, expired and verified checks, and enforces the 1-to-1 lock", async () => {
+    const { upstream, post, claims } = setup();
+    upstream.poll = () =>
+      Response.json({ data: record({ heard: { message: "Wrong character" }, note: "waiting" }) });
+    expect((await post("poll", check)).body).toMatchObject({
+      status: "pending",
+      heard: { message: "Wrong character" },
+      note: "waiting"
+    });
+
+    upstream.poll = () => Response.json({ data: record({ status: "expired" }) });
+    expect((await post("poll", check)).body).toMatchObject({ ok: true, status: "expired" });
+
+    upstream.poll = () => Response.json({ data: record({ status: "verified" }) });
+    const done = await post("poll", check);
+    expect(done.body).toMatchObject({ status: "verified", ign: "Alpha", via: "whisper" });
+    expect(done.body.verifiedToken).toBeTruthy();
+
+    claims.set("alpha", { ownerId: "web:faster" });
+    expect((await post("poll", check)).status).toBe(409);
+  });
+
+  it("refuses codes belonging to another ref, character or world, before any claim or swap", async () => {
+    const { upstream, post, claims, calls } = setup();
+    for (const over of [{ ref: "web:other" }, { name: "Bravo" }, { world: "zenith" }, { ref: null }]) {
+      upstream.poll = () => Response.json({ data: record({ status: "verified", ...over }) });
+      expect((await post("poll", check)).status).toBe(403);
+      expect((await post("swap", check)).status).toBe(403);
+    }
+    expect(claims.size).toBe(0);
+    expect(calls.some((c) => c.endsWith("/swap"))).toBe(false);
+  });
+
+  it("swaps the Scanner only for a waiting check it owns", async () => {
+    const { upstream, post, calls } = setup();
+    expect((await post("swap", check)).body).toMatchObject({ status: "pending", code, scanner: "Other" });
+    expect(calls).toEqual([`GET /verify/${code}`, `POST /verify/${code}/swap`]);
+
+    upstream.swap = () => Response.json({ code: "no_scanner" }, { status: 503 });
+    expect(await post("swap", check)).toMatchObject({ status: 503, body: { code: "NO_SCANNER" } });
+
+    upstream.poll = () => Response.json({ data: record({ status: "expired" }) });
+    expect((await post("swap", check)).status).toBe(409);
+  });
+});

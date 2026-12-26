@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { clearClassicRankCache } from "../src/classicrank.ts";
 import worker from "../src/index.ts";
 import { createDiscordClient, DiscordApiError } from "../src/discord-api.ts";
 import { createRoom } from "../src/state.ts";
@@ -1022,5 +1023,183 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe("Discord ClassicRank verification", () => {
+  const code = "LOUNGE-ABC123";
+
+  async function setup() {
+    const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const pubHex = bytesToHex(new Uint8Array((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer));
+    const profiles = new Map<string, { userId: string; verified?: boolean }>();
+    const claims = new Map<string, { ownerId: string }>();
+    const sentCmds: Array<{ type: string; actor?: { verified?: boolean } }> = [];
+    const calls: string[] = [];
+    const edits: Array<{ content: string; components?: unknown[] }> = [];
+    const upstream = {
+      discord: () => Response.json({ data: [] as unknown[] }),
+      start: () => Response.json({ data: { status: "pending", code, scanner: "Scanner" } }, { status: 201 }),
+      poll: (): Response =>
+        Response.json({
+          data: { status: "pending", code, name: "Alpha", world: "windia", ref: "discord:42", scanner: "Scanner" }
+        }),
+      swap: () => Response.json({ data: { status: "pending", code, scanner: "Other" } })
+    };
+    const stub = {
+      fetch: vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        if (parsed.pathname === "/profile") {
+          if (init?.method === "PUT") {
+            const b = JSON.parse(String(init.body)) as { userId: string };
+            profiles.set(b.userId, b);
+            return Response.json({ ok: true });
+          }
+          return Response.json({ profile: profiles.get(parsed.searchParams.get("userId") ?? "") ?? null });
+        }
+        if (parsed.pathname === "/verified-ign") {
+          if (init?.method === "PUT") {
+            const b = JSON.parse(String(init.body)) as { ign: string; ownerId: string };
+            claims.set(b.ign.toLowerCase(), b);
+            return Response.json({ ok: true, record: b });
+          }
+          return Response.json({ record: claims.get((parsed.searchParams.get("ign") ?? "").toLowerCase()) ?? null });
+        }
+        sentCmds.push(JSON.parse(String(init?.body)));
+        return Response.json({ ok: true, reply: "ok" });
+      })
+    };
+    const env = {
+      DISCORD_PUBLIC_KEY: pubHex,
+      DISCORD_BOT_TOKEN: "test-token",
+      DISCORD_APPLICATION_ID: "app1",
+      CLASSICRANK_API_KEY: "cr-key",
+      MAP_ROOMS: { idFromName: vi.fn((n: string) => n), get: vi.fn(() => stub) }
+    } as unknown as Env;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/webhooks/")) {
+        edits.push(JSON.parse(String(init?.body)));
+        return Response.json({ id: "m1" });
+      }
+      if (url.includes("/api/v1/characters/")) {
+        return Response.json({ data: { world: "windia", name: "Alpha", photo: "https://classicrank.com/photos/1.png" } });
+      }
+      calls.push(url.split("/api/v1")[1]!);
+      if (url.includes("/verify/discord/")) return upstream.discord();
+      if (url.endsWith("/swap")) return upstream.swap();
+      if (url.endsWith("/verify")) return upstream.start();
+      return upstream.poll();
+    }) as unknown as typeof fetch;
+
+    const bg: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => bg.push(p) } as unknown as ExecutionContext;
+    const send = async (type: number, data: unknown) => {
+      const res = await worker.fetch(
+        await signedRequest(kp, {
+          id: "i1",
+          type,
+          token: "tok",
+          guild_id: "g1",
+          channel_id: "c1",
+          member: { user: { id: "42", username: "Tester" }, permissions: "0" },
+          data
+        }),
+        env,
+        ctx
+      );
+      await Promise.all(bg.splice(0));
+      return (await res.json()) as { type: number };
+    };
+    const slash = (name: string, options: unknown[] = []) =>
+      send(2, { name: "map", options: [{ name, type: 1, options }] });
+    const link = () => slash("ign", [{ name: "name", type: 3, value: "Alpha" }]);
+    const press = (action: string) => send(3, { custom_id: `mq:verify:${action}:${code}` });
+    return { profiles, claims, sentCmds, calls, edits, upstream, slash, link, press };
+  }
+
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearClassicRankCache();
+  });
+
+  it("auto-verifies a linked IGN that this Discord account verified on ClassicRank", async () => {
+    const { upstream, link, edits, claims, profiles, sentCmds } = await setup();
+    upstream.discord = () => Response.json({ data: [{ name: "alpha", world: "windia" }] });
+    await link();
+    expect(edits[0]?.content).toContain("✓ Auto-verified via ClassicRank!");
+    expect(claims.get("alpha")?.ownerId).toBe("discord:42");
+    expect(profiles.get("42")?.verified).toBe(true);
+    expect(sentCmds[0]).toMatchObject({ type: "refresh_user", actor: { verified: true } });
+  });
+
+  it("still links unverified when ClassicRank verification is unreachable or lists another world", async () => {
+    const { upstream, link, edits, claims, profiles } = await setup();
+    upstream.discord = () => new Response("down", { status: 500 });
+    await link();
+    upstream.discord = () => Response.json({ data: [{ name: "Alpha", world: "zenith" }] });
+    await link();
+    expect(edits.every((e) => e.content.startsWith("Linked **Alpha**"))).toBe(true);
+    expect(claims.size).toBe(0);
+    expect(profiles.get("42")?.verified).toBe(false);
+  });
+
+  it("verifies instantly from /map verify", async () => {
+    const { upstream, link, slash, edits, claims } = await setup();
+    await link();
+    upstream.start = () => Response.json({ data: { status: "verified", via: "classicrank", name: "Alpha" } });
+    expect((await slash("verify")).type).toBe(5);
+    expect(edits.at(-1)?.content).toBe("✓ **Alpha** (Windia) verified instantly via ClassicRank!");
+    expect(claims.get("alpha")?.ownerId).toBe("discord:42");
+  });
+
+  it("shows whisper instructions and handles the swap and check buttons", async () => {
+    const { upstream, link, slash, press, edits, claims, profiles } = await setup();
+    await link();
+    await slash("verify");
+    expect(edits.at(-1)?.content).toContain("`/w Scanner`");
+    expect(edits.at(-1)?.content).toContain("two separate lines");
+    expect(JSON.stringify(edits.at(-1)?.components)).toContain(`mq:verify:check:${code}`);
+    expect(JSON.stringify(edits.at(-1)?.components)).toContain(`mq:verify:swap:${code}`);
+
+    expect((await press("swap")).type).toBe(6);
+    expect(edits.at(-1)?.content).toContain("`/w Other`");
+
+    upstream.poll = () =>
+      Response.json({
+        data: {
+          status: "pending",
+          code,
+          name: "Alpha",
+          world: "windia",
+          ref: "discord:42",
+          scanner: "Scanner",
+          heard: { message: "Heard AltMule, not Alpha" }
+        }
+      });
+    await press("check");
+    expect(edits.at(-1)?.content).toContain("Heard AltMule, not Alpha");
+    expect(claims.size).toBe(0);
+
+    upstream.poll = () =>
+      Response.json({ data: { status: "verified", name: "Alpha", world: "windia", ref: "discord:42" } });
+    await press("check");
+    expect(edits.at(-1)?.content).toContain("Verified Alpha (Windia)");
+    expect(edits.at(-1)?.components).toEqual([]);
+    expect(claims.get("alpha")?.ownerId).toBe("discord:42");
+    expect(profiles.get("42")?.verified).toBe(true);
+  });
+
+  it("never claims from a button whose code belongs to someone else", async () => {
+    const { upstream, link, press, edits, claims, calls } = await setup();
+    await link();
+    upstream.poll = () =>
+      Response.json({ data: { status: "verified", name: "Alpha", world: "windia", ref: "discord:99" } });
+    await press("check");
+    await press("swap");
+    expect(edits.at(-1)?.content).toContain("doesn't match your linked character");
+    expect(claims.size).toBe(0);
+    expect(calls.some((c) => c.endsWith("/swap"))).toBe(false);
   });
 });
