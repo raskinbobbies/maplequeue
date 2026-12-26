@@ -495,10 +495,12 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
     const patches: Array<{ multipart: boolean; payload: Record<string, unknown> }> = [];
     let failNextImagePatch = false;
     let attSeq = 0;
+    let lastPostMultipart = false;
 
     const origFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "POST") {
+        lastPostMultipart = init.body instanceof FormData;
         attSeq += 1;
         return galleryMessageResponse("board-v1", `gal-${attSeq}`, "map-r1.png");
       }
@@ -575,6 +577,7 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       // Simulate 403 Missing Attach Files on visual update -> retries once text-only with attachments: []!
       patches.length = 0;
       failNextImagePatch = true;
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
       await sendCmd(roomDo, {
         type: "leave",
         interactionId: "lv-3",
@@ -587,6 +590,26 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       expect(patches[1]?.multipart).toBe(false);
       expect(patches[1]?.payload.attachments).toEqual([]);
       expect(mock.getPending()).toHaveLength(0);
+      expect(errorLog).toHaveBeenCalledWith("Discord image upload rejected; falling back to text-only:", {
+        status: 403,
+        discordCode: 50013,
+        body: JSON.stringify({ code: 50013, message: "Missing Attach Files" })
+      });
+      errorLog.mockRestore();
+
+      // Bump retries the upload at once instead of waiting out the image cooldown
+      expect(mock.getAttachment("board-v1")?.image_retry_after).toBeGreaterThan(Date.now());
+      lastPostMultipart = false;
+      await sendCmd(roomDo, {
+        type: "bump",
+        interactionId: "bv-1",
+        roomId: "rv1",
+        actorId: "u1",
+        isMod: false
+      });
+      await mock.flushBackground();
+      expect(lastPostMultipart).toBe(true);
+      expect(mock.getAttachment("board-v1")?.image_retry_after).toBe(0);
     } finally {
       globalThis.fetch = origFetch;
     }

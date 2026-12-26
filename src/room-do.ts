@@ -355,6 +355,15 @@ function isRecoverableImage4xx(err: unknown): boolean {
   );
 }
 
+function logImageFallback(err: unknown): void {
+  if (!(err instanceof DiscordApiError)) return;
+  console.error("Discord image upload rejected; falling back to text-only:", {
+    status: err.status,
+    discordCode: err.discordCode,
+    body: err.body.slice(0, 300)
+  });
+}
+
 function normalizeRoomState(raw: RoomState): RoomState {
   const renderedRev =
     typeof raw.lastRenderedVisualRevision === "number" &&
@@ -1028,6 +1037,7 @@ export class MapRoomDO extends DurableObject<Env> {
       // If a non-404/429 4xx occurred with a file or kept attachment (e.g. lost Attach Files or stale attachment ID),
       // retry once with text-only + attachments: [] so queue state is never dropped.
       if (hasImagePayload && isRecoverableImage4xx(err)) {
+        logImageFallback(err);
         const textOnly = buildBoardPayload(snapshot, { clearAttachments: true });
         const result = await this.editWithArchivedRecovery(entry, textOnly);
         return { result, fellBackToTextOnly: true };
@@ -1231,7 +1241,9 @@ export class MapRoomDO extends DurableObject<Env> {
             const checkLatest = isCurrentActiveBoard && !forceRepost && !recentlyActive;
 
             // Render when reposting fresh board, or when visual state advanced (or missing attachment)
-            const canRender = snapshot.status === "active" && !imageOnCooldown;
+            // Bump is an explicit ask for a fresh board, so it retries the image during the cooldown
+            const bumped = isCurrentActiveBoard && this.stickyBumpRequested;
+            const canRender = snapshot.status === "active" && (!imageOnCooldown || bumped);
             const visualStale =
               snapshot.visualRevision > lastRenderedRev || !keepId || !keepFilename;
             const renderNow = canRender && (forceRepost || visualStale);
@@ -1274,6 +1286,7 @@ export class MapRoomDO extends DurableObject<Env> {
                   posted = await this.postBoardWithAmbiguousRetry(entry.channel_id, postPayload, file);
                 } catch (err) {
                   if (file && isRecoverableImage4xx(err)) {
+                    logImageFallback(err);
                     const textOnly: DiscordMessagePayload = {
                       ...buildBoardPayload(snapshot),
                       nonce: postNonce,
@@ -2289,6 +2302,7 @@ export class MapRoomDO extends DurableObject<Env> {
     } catch (err) {
       // Share the same non-404/429 4xx image fallback predicate as PATCH (covers 400, 403, 413, etc.)
       if (file && isRecoverableImage4xx(err)) {
+        logImageFallback(err);
         try {
           const textPayload = buildBoardPayload(activeView);
           textPayload.nonce = cmd.interactionId;
@@ -2390,6 +2404,7 @@ export class MapRoomDO extends DurableObject<Env> {
       posted = await this.postBoardWithAmbiguousRetry(cmd.channelId, payload, file);
     } catch (err) {
       if (file && isRecoverableImage4xx(err)) {
+        logImageFallback(err);
         try {
           const textPayload = buildBoardPayload(previewState);
           textPayload.nonce = cmd.interactionId;
