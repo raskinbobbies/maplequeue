@@ -1241,6 +1241,15 @@ describe("pre-offers on occupied spots", () => {
     expect(seated.spots[1]!.pendingOffer).toBeNull();
   });
 
+  it("rejects a second untargeted Offer #1 click once the first has seated a guest", () => {
+    let room = makeRoom(1000);
+    room = mustOk(addGuestPlayer(room, { id: "guest_randy", name: "Randy", ign: "Randy", avatar: null }, null, "1", false, 1100));
+    room = mustOk(joinQueue(room, u("2", "Aimie"), 1200));
+    room = mustOk(offerSpot(room, 2, "1", false, 1300));
+    expect(room.spots[2]!.occupant?.id).toBe("guest_randy");
+    expect(offerSpot(room, 2, "1", false, 1301).ok).toBe(false);
+  });
+
   it("offers an occupied spot to an in-game guest instead of seating them", () => {
     let room = handoff();
     room = mustOk(addGuestPlayer(room, { id: "guest_randy", name: "Randy", ign: "Randy", avatar: null }, null, "1", false, 2100));

@@ -380,6 +380,23 @@ describe("MapRoomDO spot offer expiry", () => {
     expect(notices).toEqual([]);
   });
 
+  it("drops a late ping once another player has been seated on the spot", async () => {
+    const { room, flush, command, state, rows, leader } = await setup();
+    noticeStatus = 500;
+    vi.setSystemTime(EXPIRY);
+    await state();
+    const other = "323456789012345678";
+    vi.setSystemTime(EXPIRY + 1000);
+    await command({ type: "join", actor: { id: other, name: "Other", avatar: null } });
+    await command({ type: "seat_move", spotIndex: 1, targetUserId: other, actor: leader, isMod: false });
+    noticeStatus = 200;
+    vi.setSystemTime(EXPIRY + 60_000);
+    await room.alarm();
+    await flush();
+    expect(rows("pending_expiry_pings")).toEqual([]);
+    expect(notices).toEqual([]);
+  });
+
   it("adds the offered player column to a deployed ping table", async () => {
     const db = createSqliteState();
     const first = await setup({ db });

@@ -451,10 +451,19 @@ describe("unified board and Manage Players panel", () => {
     const text = JSON.stringify(payload.components);
     expect(text.match(/✓ Claim Spot"/g)).toHaveLength(8);
     expect(text).toContain("<@300000000000000000>");
-    expect(text).toContain("↳ ⏳ Offered to **<@400000000000000000>**");
+    expect(text).toContain("↳ ⏳ Offered to <@400000000000000000>");
     expect(text).not.toContain("↑ Offer #1");
     expect(countComponents(payload.components)).toBeLessThanOrEqual(40);
     expect(countTextChars(payload.components)).toBeLessThanOrEqual(4000);
+  });
+
+  it("bolds a verified player's IGN once in the pre-offer line", () => {
+    const next = "100000000000000002";
+    let room = mustOk(joinQueue(room8(), { id: next, name: "Waiter", ign: "Zemii", avatar: null, verified: true, verifiedWorld: "Windia" }, 2000));
+    room = mustOk(offerSpot(room, 0, "100000000000000001", false, 3000, next));
+    const text = JSON.stringify(buildBoardPayload(room).components);
+    expect(text).toContain("Offered to **Zemii** ✓ ·");
+    expect(text).not.toContain("****");
   });
 
   it("lets Manage Players offer an occupied spot and cancel only the offer", () => {
@@ -462,7 +471,7 @@ describe("unified board and Manage Players panel", () => {
     const waiting = JSON.stringify(buildPlayerPanelPayload(room, "100000000000000002")!.components);
     expect(waiting).toContain("mp_hand");
     expect(waiting).toContain("Occupant stays until the offer is claimed");
-    room = mustOk(offerSpot(room, 0, "100000000000000001", false, 3000));
+    room = mustOk(offerSpot(room, 0, "100000000000000001", false, 3000, "100000000000000002"));
     const offered = JSON.stringify(buildPlayerPanelPayload(room, "100000000000000002")!.components);
     expect(offered).toContain("Cancel Offer");
     expect(offered).not.toContain("mp_hand");

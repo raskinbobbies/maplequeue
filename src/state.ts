@@ -885,6 +885,10 @@ export function offerSpot(
   }
   const spot = state.spots[spotIndex];
   if (!spot) return { ok: false, error: "That platform no longer exists." };
+  // Only a named player can be lined up behind an occupant, so a repeated "Offer #1" click is harmless
+  if (spot.occupant && !targetUserId) {
+    return { ok: false, error: `**${spot.index + 1} · ${spot.label}** is already taken.` };
+  }
   if (spot.pendingOffer && now < spot.pendingOffer.expiresAt) {
     return {
       ok: false,
@@ -1395,7 +1399,9 @@ export function removeUser(
     }
     const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
     if (offered) {
-      done.push(`Cancelled ${formatUserMention(offered.pendingOffer!.user)}'s offer on **${offered.index + 1} · ${offered.label}**.`);
+      // An offer holder is not in the waitlist, so cancelling the offer takes them out of the room
+      const gone = scope === "seat" ? " They're no longer in the room." : "";
+      done.push(`Cancelled ${formatUserMention(offered.pendingOffer!.user)}'s offer on **${offered.index + 1} · ${offered.label}**.${gone}`);
       offered.pendingOffer = null;
       platformChanged = true;
     }

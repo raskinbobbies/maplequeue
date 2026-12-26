@@ -937,7 +937,10 @@ export class MapRoomDO extends DurableObject<Env> {
           !latest.leaderId ||
           !spot ||
           spot.pendingOffer ||
-          (spot.occupant !== null && spot.occupant.id === ping.offered_user_id)
+          (spot.occupant !== null &&
+            (spot.occupant.id === ping.offered_user_id ||
+              // Someone was seated since the ping was queued, so the Leader has already acted
+              (spot.spotSeatedAt ?? spot.seatedAt ?? 0) >= ping.expires_at - EXPIRY_PING_MAX_AGE_MS))
         ) {
           return null;
         }

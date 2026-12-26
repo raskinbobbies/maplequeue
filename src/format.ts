@@ -362,7 +362,7 @@ function renderBoard(
         containerChildren.push(
           claimSection(
             spot.index,
-            `${seatedLine}\n↳ ⏳ Offered to **${formatBoardUser(offer.user)}** · expires <t:${Math.floor(offer.expiresAt / 1000)}:R>${rest}`
+            `${seatedLine}\n↳ ⏳ Offered to ${formatBoardUser(offer.user)} · expires <t:${Math.floor(offer.expiresAt / 1000)}:R>${rest}`
           )
         );
       } else {
@@ -768,7 +768,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   rows.push({
     type: 1,
     components: [
-      ...(seated || offered ? [button("mp_off", seated ? "Vacate Spot" : "Cancel Offer", 2)] : []),
+      ...(seated || offered ? [button("mp_off", seated ? "Vacate Spot" : "Cancel Offer (removes player)", 2)] : []),
       ...(isLeaderPlayer(state, target) ? [] : [button("mp_lead", "👑 Pass Leader", 1)]),
       button("mp_remove", "Remove from Room", 4),
       { type: 2, style: 2, label: "← Back", custom_id: buildCustomId(state.roomId, "mp_back") }
