@@ -44,13 +44,15 @@ function normalizeUser(user: UserRef): UserRef {
     avatar: validateAvatarHash(user.avatar),
     ...(ign ? { ign } : {}),
     ...(maplePhotoUrl ? { maplePhotoUrl } : {}),
-    ...(user.verified ? { verified: true } : {})
+    ...(user.verified ? { verified: true } : {}),
+    ...(user.verified && user.verifiedWorld ? { verifiedWorld: user.verifiedWorld } : {})
   };
 }
 
 function cloneState(state: RoomState): RoomState {
   return {
     ...state,
+    ...(state.leader ? { leader: { ...state.leader } } : {}),
     spots: state.spots.map((s) => ({
       ...s,
       occupant: s.occupant ? { ...s.occupant } : null,
@@ -91,6 +93,7 @@ function formatSpotPrefList(indices: number[], spots: RoomState["spots"]): strin
 }
 
 function bumpRevision(state: RoomState, now: number, visualChanged: boolean): RoomState {
+  syncLeader(state);
   state.revision += 1;
   if (visualChanged) state.visualRevision += 1;
   state.updatedAt = now;
@@ -133,18 +136,65 @@ function visibleQueueSignature(state: RoomState): string {
   ]);
 }
 
-export function isRoomLeader(state: RoomState, userId: string): boolean {
-  if (!state.leaderId || state.leaderId !== userId) return false;
-  // Leader must still be a current seated member (or first real player in queue / active offer if no real players are seated)
-  if (state.spots.some((s) => s.occupant?.id === userId)) return true;
-  const anySeated = state.spots.some((s) => s.occupant !== null && !isGuestUserId(s.occupant.id));
-  if (anySeated) return false;
-  if (state.queue.find((q) => !isGuestUserId(q.user.id))?.user.id === userId) return true;
-  return state.spots.some((s) => s.pendingOffer?.user.id === userId);
+/** A bare user ID, or a server-resolved actor whose `verified` flag was live-checked. */
+export type LeaderActor = string | Pick<UserRef, "id" | "ign" | "verified" | "verifiedWorld">;
+
+export function actorUserId(actor: LeaderActor): string {
+  return typeof actor === "string" ? actor : actor.id;
 }
 
-export function canManageRoom(state: RoomState, actorId: string, isMod: boolean): boolean {
-  return isMod || isRoomLeader(state, actorId);
+/**
+ * Leadership is independent of seats and the queue. A verified Leader is also recognised on
+ * another device when the actor has proven the same IGN in this room's world.
+ */
+export function isRoomLeader(state: RoomState, actorOrId: LeaderActor): boolean {
+  if (!state.leaderId) return false;
+  if (state.leaderId === actorUserId(actorOrId)) return true;
+  if (typeof actorOrId === "string") return false;
+  const leader = state.leader;
+  return Boolean(
+    leader?.verified === true &&
+      leader.ign &&
+      leader.verifiedWorld === state.world &&
+      actorOrId.verified === true &&
+      actorOrId.ign &&
+      actorOrId.verifiedWorld === state.world &&
+      leader.ign.toLowerCase() === actorOrId.ign.toLowerCase()
+  );
+}
+
+export function canManageRoom(state: RoomState, actor: LeaderActor, isMod: boolean): boolean {
+  return isMod || isRoomLeader(state, actor);
+}
+
+function findRoomUser(state: RoomState, userId: string): UserRef | null {
+  return (
+    state.spots.find((s) => s.occupant?.id === userId)?.occupant ??
+    state.spots.find((s) => s.pendingOffer?.user.id === userId)?.pendingOffer?.user ??
+    state.queue.find((q) => q.user.id === userId)?.user ??
+    null
+  );
+}
+
+/** Refreshes `state.leader` from the Leader's live entry, or keeps the last snapshot. */
+export function syncLeader(state: RoomState): void {
+  if (!state.leaderId) {
+    state.leader = null;
+    return;
+  }
+  const prev = state.leader?.id === state.leaderId ? state.leader : null;
+  const current = findRoomUser(state, state.leaderId);
+  if (!current) {
+    state.leader = prev ?? { id: state.leaderId, name: state.leaderName || "Leader", avatar: null };
+    return;
+  }
+  const next: UserRef = { ...current };
+  // A session without a fresh live check must not strip the world from an already proven IGN
+  if (next.verified && !next.verifiedWorld && prev?.verifiedWorld && prev.ign === next.ign) {
+    next.verifiedWorld = prev.verifiedWorld;
+  }
+  state.leader = next;
+  state.leaderName = next.ign || next.name;
 }
 
 function formatUserMention(user: { id: string; name?: string; ign?: string | null }): string {
@@ -155,54 +205,14 @@ function formatUserMention(user: { id: string; name?: string; ign?: string | nul
   return `<@${user.id}>`;
 }
 
-function resolveLeaderName(state: RoomState, leaderId: string | null): string | null {
-  if (!leaderId) return null;
-  const spotUser = state.spots.find((s) => s.occupant?.id === leaderId)?.occupant;
-  if (spotUser) return spotUser.ign || spotUser.name;
-  const qUser = state.queue.find((q) => q.user.id === leaderId)?.user;
-  if (qUser) return qUser.ign || qUser.name;
-  const offerUser = state.spots.find((s) => s.pendingOffer?.user.id === leaderId)?.pendingOffer?.user;
-  if (offerUser) return offerUser.ign || offerUser.name;
-  return state.leaderName ?? null;
-}
-
-function reconcileLeaderOnDeparture(state: RoomState, departedUserId: string): string | null {
-  if (state.leaderId !== departedUserId) return null;
-  const remaining = state.spots
-    .filter((s): s is typeof s & { occupant: UserRef; seatedAt: number } =>
-      s.occupant !== null && s.seatedAt !== null && !isGuestUserId(s.occupant.id)
-    )
-    .sort((a, b) => a.seatedAt - b.seatedAt || a.index - b.index);
-  if (remaining[0]) {
-    state.leaderId = remaining[0].occupant.id;
-    state.leaderName = remaining[0].occupant.ign || remaining[0].occupant.name;
-    return state.leaderId;
-  }
-  const nextQueued = state.queue.find((q) => !isGuestUserId(q.user.id));
-  if (nextQueued) {
-    state.leaderId = nextQueued.user.id;
-    state.leaderName = nextQueued.user.ign || nextQueued.user.name;
-    return state.leaderId;
-  }
-  const offered = state.spots.find(
-    (s) => s.pendingOffer !== null && s.pendingOffer !== undefined && !isGuestUserId(s.pendingOffer.user.id)
-  );
-  if (offered?.pendingOffer) {
-    state.leaderId = offered.pendingOffer.user.id;
-    state.leaderName = offered.pendingOffer.user.ign || offered.pendingOffer.user.name;
-    return state.leaderId;
-  }
-  state.leaderId = null;
-  state.leaderName = null;
-  return null;
+function setLeader(state: RoomState, user: UserRef): void {
+  state.leaderId = user.id;
+  state.leaderName = user.ign || user.name;
+  state.leader = { ...user };
 }
 
 function ensureLeaderWhenSeated(state: RoomState, user: UserRef): void {
-  if (isGuestUserId(user.id)) return;
-  if (!state.leaderId || !state.spots.some((s) => s.occupant?.id === state.leaderId)) {
-    state.leaderId = user.id;
-    state.leaderName = user.ign || user.name;
-  }
+  if (!state.leaderId && !isGuestUserId(user.id)) setLeader(state, user);
 }
 
 export function generatePublicSalt(): string {
@@ -238,6 +248,7 @@ export function ensureRoomAliases(state: RoomState): boolean {
     changed = true;
   };
   ensureOne(state.leaderId);
+  ensureOne(state.leader?.id);
   for (const s of state.spots) {
     ensureOne(s.occupant?.id);
     ensureOne(s.pendingOffer?.user.id);
@@ -302,6 +313,7 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
     world: state.world,
     leaderId: state.leaderId ? opaqueRoomUserId(state, state.leaderId) : null,
     leaderName: state.leaderName ?? null,
+    leader: state.leaderId && state.leader ? sanitizeWebUser(state, state.leader) : null,
     spots: state.spots.map((s) => ({
       index: s.index,
       label: s.label,
@@ -356,6 +368,7 @@ export function createRoom(input: CreateRoomInput): RoomState {
     world: input.world,
     leaderId: creator.id,
     leaderName: creator.ign || creator.name,
+    leader: { ...creator },
     spots: spots.map((s, idx) => ({
       index: idx,
       label: sanitizeLabel(s.label, 24) || `Spot ${idx + 1}`,
@@ -390,15 +403,10 @@ export function expirePendingOffers(state: RoomState, now: number): RoomState | 
   }
   if (!expiredAny) return null;
   const next = cloneState(state);
-  const expiredUserIds: string[] = [];
   for (const spot of next.spots) {
     if (spot.pendingOffer && now >= spot.pendingOffer.expiresAt) {
-      expiredUserIds.push(spot.pendingOffer.user.id);
       spot.pendingOffer = null;
     }
-  }
-  for (const uid of expiredUserIds) {
-    reconcileLeaderOnDeparture(next, uid);
   }
   bumpRevision(next, now, true);
   return next;
@@ -452,8 +460,7 @@ export function joinQueue(
     !next.spots.some((s) => s.occupant !== null && !isGuestUserId(s.occupant.id)) &&
     !isGuestUserId(user.id)
   ) {
-    next.leaderId = user.id;
-    next.leaderName = user.ign || user.name;
+    setLeader(next, user);
   }
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
@@ -490,10 +497,7 @@ export function adoptGuestSeat(
       ...actor,
       maplePhotoUrl: actor.maplePhotoUrl ?? seated.occupant.maplePhotoUrl ?? null
     };
-    if (!next.leaderId) {
-      next.leaderId = actor.id;
-      next.leaderName = actor.ign || actor.name;
-    }
+    if (!next.leaderId) setLeader(next, actor);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -524,10 +528,7 @@ export function adoptGuestSeat(
       ...actor,
       maplePhotoUrl: actor.maplePhotoUrl ?? qEntry.user.maplePhotoUrl ?? null
     };
-    if (!next.leaderId && !next.spots.some((s) => s.occupant !== null)) {
-      next.leaderId = actor.id;
-      next.leaderName = actor.ign || actor.name;
-    }
+    if (!next.leaderId && !next.spots.some((s) => s.occupant !== null)) setLeader(next, actor);
     bumpRevision(next, now, true);
     return {
       ok: true,
@@ -585,7 +586,7 @@ export function updateQueuePreference(
 export function offerSpot(
   state: RoomState,
   spotIndex: number,
-  actorId: string,
+  actorId: LeaderActor,
   isMod: boolean,
   now: number,
   targetUserId?: string
@@ -624,7 +625,7 @@ export function offerSpot(
       ok: false,
       error: targetUserId
         ? "That player is no longer in the waitlist."
-        : `No one in the waitlist is queued for **${nextSpot.index + 1} · ${nextSpot.label}** — use **Move / Assign** to offer someone manually.`
+        : `No one in the waitlist is queued for **${nextSpot.index + 1} · ${nextSpot.label}** — use **Manage Players** to seat someone manually.`
     };
   }
 
@@ -691,7 +692,7 @@ export function claimSpot(
 
   const actor = normalizeUser(rawActor);
   const isOfferedUser = offer.user.id === actor.id;
-  if (!isOfferedUser && !canManageRoom(state, actor.id, isMod)) {
+  if (!isOfferedUser && !canManageRoom(state, actor, isMod)) {
     return {
       ok: false,
       error: `This spot is reserved for <@${offer.user.id}> to claim.`
@@ -720,7 +721,7 @@ export function seatOrMoveUser(
   state: RoomState,
   targetUserId: string,
   targetSpotIndex: number,
-  actorId: string,
+  actorId: LeaderActor,
   isMod: boolean,
   now: number
 ): StateOutcome {
@@ -766,80 +767,117 @@ export function seatOrMoveUser(
     };
   }
 
-  // Case 2: Target currently holds a pending offer -> force-seat directly on dest
-  const offerSpotRow = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
-  if (offerSpotRow?.pendingOffer) {
-    if (dest.occupant) {
-      return { ok: false, error: `**${dest.index + 1} · ${dest.label}** is already occupied.` };
-    }
-    if (dest.index !== offerSpotRow.index && dest.pendingOffer && now < dest.pendingOffer.expiresAt) {
-      return {
-        ok: false,
-        error: `**${dest.index + 1} · ${dest.label}** already has a pending offer.`
-      };
-    }
-    const offeredUser = offerSpotRow.pendingOffer.user;
-    offerSpotRow.pendingOffer = null;
-    dest.pendingOffer = null;
-    dest.occupant = offeredUser;
-    dest.seatedAt = now;
-    ensureLeaderWhenSeated(next, offeredUser);
-    bumpRevision(next, now, true);
-    return {
-      ok: true,
-      state: next,
-      visualChanged: true,
-      reply: `Seated <@${offeredUser.id}> on **${dest.index + 1} · ${dest.label}**.`
-    };
-  }
-
-  // Case 3: Target is in the waitlist -> directly force-seat (skip claim) and ping
+  const offerRow = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
   const qIdx = next.queue.findIndex((q) => q.user.id === targetUserId);
-  if (qIdx !== -1) {
-    if (dest.occupant) {
-      return { ok: false, error: `**${dest.index + 1} · ${dest.label}** is already occupied.` };
+  const targetUser = offerRow?.pendingOffer?.user ?? next.queue[qIdx]?.user;
+  if (!targetUser) return { ok: false, error: "That player is no longer in this room." };
+  if (dest.index !== offerRow?.index && dest.pendingOffer && now < dest.pendingOffer.expiresAt) {
+    return {
+      ok: false,
+      error: `**${dest.index + 1} · ${dest.label}** already has a pending offer for ${formatUserMention(dest.pendingOffer.user)}.`
+    };
+  }
+
+  // Case 2: Target holds an offer or is waitlisted -> seat directly (skip claim)
+  if (offerRow) offerRow.pendingOffer = null;
+  if (qIdx !== -1) next.queue.splice(qIdx, 1);
+  const displaced = dest.occupant;
+  if (displaced) {
+    if (next.queue.length >= MAX_QUEUE) {
+      return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
     }
-    if (dest.pendingOffer && now < dest.pendingOffer.expiresAt) {
-      return {
-        ok: false,
-        error: `**${dest.index + 1} · ${dest.label}** already has a pending offer for <@${dest.pendingOffer.user.id}>.`
-      };
+    next.queue.unshift({ user: displaced, joinedAt: now });
+  }
+  dest.pendingOffer = null;
+  dest.occupant = targetUser;
+  dest.seatedAt = now;
+  ensureLeaderWhenSeated(next, targetUser);
+  bumpRevision(next, now, true);
+  const isGuest = isGuestUserId(targetUser.id);
+  const where = `**${dest.index + 1} · ${dest.label}**`;
+  const seatedText = isGuest
+    ? `Seated ${formatUserMention(targetUser)} on ${where}.`
+    : `Seated <@${targetUser.id}> directly on ${where}.`;
+  return {
+    ok: true,
+    state: next,
+    visualChanged: true,
+    reply: displaced
+      ? `${seatedText} ${formatUserMention(displaced)} moved to **#1** in the waitlist.`
+      : seatedText,
+    // Only waitlisted Discord members need a ping; an offer holder was already pinged
+    ...(qIdx !== -1 && !isGuest
+      ? {
+          promoted: {
+            user: targetUser,
+            spotIndex: dest.index,
+            spotLabel: `${dest.index + 1} · ${dest.label}`
+          }
+        }
+      : {})
+  };
+}
+
+export function moveToQueue(
+  state: RoomState,
+  targetUserId: string,
+  preferredSpots: number[] | undefined,
+  actor: LeaderActor,
+  isMod: boolean,
+  now: number
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue is already closed." };
+  }
+  if (!canManageRoom(state, actor, isMod)) {
+    return { ok: false, error: "Only the Party Leader or a Mod can move or assign players." };
+  }
+  const next = cloneState(state);
+  const prefs = normalizePreferredSpots(preferredSpots, next.spots.length);
+  const beforeVis = visibleQueueSignature(next);
+  const seated = next.spots.find((s) => s.occupant?.id === targetUserId);
+  const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
+  const user = seated?.occupant ?? offered?.pendingOffer?.user;
+
+  if (user) {
+    if (next.queue.length >= MAX_QUEUE) {
+      return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
     }
-    const [entry] = next.queue.splice(qIdx, 1);
-    if (!entry) return { ok: false, error: "That player is no longer in the waitlist." };
-    dest.pendingOffer = null;
-    dest.occupant = entry.user;
-    dest.seatedAt = now;
-    ensureLeaderWhenSeated(next, entry.user);
+    if (seated) {
+      seated.occupant = null;
+      seated.seatedAt = null;
+    }
+    if (offered) offered.pendingOffer = null;
+    next.queue.push({ user, joinedAt: now, ...(prefs.length > 0 ? { preferredSpots: prefs } : {}) });
     bumpRevision(next, now, true);
-    const isGuest = isGuestUserId(entry.user.id);
     return {
       ok: true,
       state: next,
       visualChanged: true,
-      reply: isGuest
-        ? `Seated ${formatUserMention(entry.user)} (in-game) on **${dest.index + 1} · ${dest.label}**.`
-        : `Seated <@${entry.user.id}> directly on **${dest.index + 1} · ${dest.label}**.`,
-      ...(isGuest
-        ? {}
-        : {
-            promoted: {
-              user: entry.user,
-              spotIndex: dest.index,
-              spotLabel: `${dest.index + 1} · ${dest.label}`
-            }
-          })
+      reply: `Moved ${formatUserMention(user)} to waitlist **#${next.queue.length}** (${formatSpotPrefList(prefs, next.spots)}).`
     };
   }
 
-  return { ok: false, error: "That player is no longer in this room." };
+  const qIdx = next.queue.findIndex((q) => q.user.id === targetUserId);
+  const entry = next.queue[qIdx];
+  if (!entry) return { ok: false, error: "That player is no longer in this room." };
+  if (prefs.length > 0) entry.preferredSpots = prefs;
+  else delete entry.preferredSpots;
+  const visualChanged = beforeVis !== visibleQueueSignature(next);
+  bumpRevision(next, now, visualChanged);
+  return {
+    ok: true,
+    state: next,
+    visualChanged,
+    reply: `${formatUserMention(entry.user)} is now queued for ${formatSpotPrefList(prefs, next.spots)} (**#${qIdx + 1}**).`
+  };
 }
 
 export function addGuestPlayer(
   state: RoomState,
   rawGuest: UserRef,
   spotIndex: number | null,
-  actorId: string,
+  actorId: LeaderActor,
   isMod: boolean,
   now: number,
   preferredSpots?: number[]
@@ -932,34 +970,29 @@ export function leaveRoom(state: RoomState, userId: string, now: number): StateO
     return { ok: false, error: "This map queue is already closed." };
   }
   const next = cloneState(state);
+  const kept = next.leaderId === userId ? " You're still Party Leader." : "";
   const seated = next.spots.find((s) => s.occupant?.id === userId);
   if (seated) {
     seated.occupant = null;
     seated.seatedAt = null;
-    const newLeader = reconcileLeaderOnDeparture(next, userId);
     bumpRevision(next, now, true);
     return {
       ok: true,
       state: next,
       visualChanged: true,
-      reply: newLeader
-        ? `Left **${seated.index + 1} · ${seated.label}**. Leadership passed to <@${newLeader}>.`
-        : `Left **${seated.index + 1} · ${seated.label}**.`
+      reply: `Left **${seated.index + 1} · ${seated.label}**.${kept}`
     };
   }
 
   const offered = next.spots.find((s) => s.pendingOffer?.user.id === userId);
   if (offered) {
     offered.pendingOffer = null;
-    const newLeader = reconcileLeaderOnDeparture(next, userId);
     bumpRevision(next, now, true);
     return {
       ok: true,
       state: next,
       visualChanged: true,
-      reply: newLeader
-        ? `Passed on **${offered.index + 1} · ${offered.label}**. Leadership passed to <@${newLeader}>.`
-        : `Passed on **${offered.index + 1} · ${offered.label}** and left the queue.`
+      reply: `Passed on **${offered.index + 1} · ${offered.label}** and left the queue.${kept}`
     };
   }
 
@@ -967,26 +1000,24 @@ export function leaveRoom(state: RoomState, userId: string, now: number): StateO
   if (qIdx !== -1) {
     const beforeVis = visibleQueueSignature(next);
     next.queue.splice(qIdx, 1);
-    const newLeader = reconcileLeaderOnDeparture(next, userId);
-    const visualChanged = beforeVis !== visibleQueueSignature(next) || newLeader !== null;
+    const visualChanged = beforeVis !== visibleQueueSignature(next);
     bumpRevision(next, now, visualChanged);
     return {
       ok: true,
       state: next,
       visualChanged,
-      reply: newLeader
-        ? `Removed you from the waitlist. Leadership passed to <@${newLeader}>.`
-        : "Removed you from the waitlist."
+      reply: `Removed you from the waitlist.${kept}`
     };
   }
 
   return { ok: false, error: "You are not seated or in the waitlist." };
 }
 
+/** Without a scope the player is removed from their platform, offer and queue entry at once. */
 export function removeUser(
   state: RoomState,
   targetUserId: string,
-  actorId: string,
+  actorId: LeaderActor,
   isMod: boolean,
   now: number,
   scope?: "seat" | "queue"
@@ -998,71 +1029,49 @@ export function removeUser(
     return { ok: false, error: "Only the Leader or a Mod can remove players." };
   }
   const next = cloneState(state);
+  const beforeVis = visibleQueueSignature(next);
+  const done: string[] = [];
+  let platformChanged = false;
 
   if (scope !== "queue") {
     const seated = next.spots.find((s) => s.occupant?.id === targetUserId);
     if (seated) {
-      const removedLabel = formatUserMention(seated.occupant!);
+      done.push(`Removed ${formatUserMention(seated.occupant!)} from **${seated.index + 1} · ${seated.label}**.`);
       seated.occupant = null;
       seated.seatedAt = null;
-      const newLeader = reconcileLeaderOnDeparture(next, targetUserId);
-      bumpRevision(next, now, true);
-      return {
-        ok: true,
-        state: next,
-        visualChanged: true,
-        reply: newLeader
-          ? `Removed ${removedLabel} from **${seated.index + 1} · ${seated.label}**. Leadership passed to <@${newLeader}>.`
-          : `Removed ${removedLabel} from **${seated.index + 1} · ${seated.label}**.`
-      };
+      platformChanged = true;
     }
     const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
     if (offered) {
+      done.push(`Cancelled <@${targetUserId}>'s offer on **${offered.index + 1} · ${offered.label}**.`);
       offered.pendingOffer = null;
-      const newLeader = reconcileLeaderOnDeparture(next, targetUserId);
-      bumpRevision(next, now, true);
-      return {
-        ok: true,
-        state: next,
-        visualChanged: true,
-        reply: newLeader
-          ? `Cancelled <@${targetUserId}>'s offer on **${offered.index + 1} · ${offered.label}**. Leadership passed to <@${newLeader}>.`
-          : `Cancelled <@${targetUserId}>'s offer on **${offered.index + 1} · ${offered.label}**.`
-      };
+      platformChanged = true;
     }
-    if (scope === "seat") {
+    if (scope === "seat" && !platformChanged) {
       return { ok: false, error: "That player is no longer seated or offered a platform." };
     }
   }
 
-  const qIdx = next.queue.findIndex((q) => q.user.id === targetUserId);
-  if (qIdx !== -1) {
-    const beforeVis = visibleQueueSignature(next);
-    const [removedEntry] = next.queue.splice(qIdx, 1);
-    const removedLabel = removedEntry ? formatUserMention(removedEntry.user) : `<@${targetUserId}>`;
-    const newLeader = reconcileLeaderOnDeparture(next, targetUserId);
-    const visualChanged = beforeVis !== visibleQueueSignature(next) || newLeader !== null;
-    bumpRevision(next, now, visualChanged);
-    return {
-      ok: true,
-      state: next,
-      visualChanged,
-      reply: newLeader
-        ? `Removed ${removedLabel} from the waitlist. Leadership passed to <@${newLeader}>.`
-        : `Removed ${removedLabel} from the waitlist.`
-    };
-  }
-  if (scope === "queue") {
-    return { ok: false, error: "That player is no longer in the waitlist." };
+  if (scope !== "seat") {
+    const qIdx = next.queue.findIndex((q) => q.user.id === targetUserId);
+    if (qIdx !== -1) {
+      const [removed] = next.queue.splice(qIdx, 1);
+      done.push(`Removed ${formatUserMention(removed!.user)} from the waitlist.`);
+    } else if (scope === "queue") {
+      return { ok: false, error: "That player is no longer in the waitlist." };
+    }
   }
 
-  return { ok: false, error: "That player is no longer in this room." };
+  if (done.length === 0) return { ok: false, error: "That player is no longer in this room." };
+  const visualChanged = platformChanged || beforeVis !== visibleQueueSignature(next);
+  bumpRevision(next, now, visualChanged);
+  return { ok: true, state: next, visualChanged, reply: done.join(" ") };
 }
 
 export function passLeader(
   state: RoomState,
   targetUserId: string,
-  actorId: string,
+  actorId: LeaderActor,
   isMod: boolean,
   now: number
 ): StateOutcome {
@@ -1078,18 +1087,43 @@ export function passLeader(
   if (isGuestUserId(targetUserId)) {
     return { ok: false, error: "Leadership can only be passed to a Discord server member." };
   }
-  if (!state.spots.some((s) => s.occupant?.id === targetUserId)) {
-    return { ok: false, error: "Leadership can only be passed to a currently seated member." };
-  }
   const next = cloneState(state);
-  next.leaderId = targetUserId;
-  next.leaderName = resolveLeaderName(next, targetUserId);
+  const target = findRoomUser(next, targetUserId);
+  if (!target) {
+    return { ok: false, error: "Leadership can only be passed to a player in this room." };
+  }
+  setLeader(next, target);
   bumpRevision(next, now, true);
   return {
     ok: true,
     state: next,
     visualChanged: true,
     reply: `Leadership passed to **${next.leaderName ?? targetUserId}**.`
+  };
+}
+
+export function stepDownLeader(
+  state: RoomState,
+  actor: LeaderActor,
+  isMod: boolean,
+  now: number
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue is already closed." };
+  }
+  if (!state.leaderId) return { ok: false, error: "There is no Party Leader right now." };
+  if (!canManageRoom(state, actor, isMod)) {
+    return { ok: false, error: "Only the Leader or a Mod can step down the Party Leader." };
+  }
+  const next = cloneState(state);
+  next.leaderId = null;
+  next.leaderName = null;
+  bumpRevision(next, now, true);
+  return {
+    ok: true,
+    state: next,
+    visualChanged: true,
+    reply: "Party Leader stepped down — anyone in this room can now claim it."
   };
 }
 
@@ -1102,18 +1136,25 @@ export function claimLeader(
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
   }
-  if (!isMod) {
+  const actor = normalizeUser(rawActor);
+  // A vacant Leader role is open to players in the room; taking it over needs a Mod
+  if (!isMod && state.leaderId) {
     return { ok: false, error: "Only Discord Admins / Mods can claim Party Leader." };
   }
-  const actor = normalizeUser(rawActor);
+  if (!isMod && !findRoomUser(state, actor.id)) {
+    return { ok: false, error: "Join this map queue first, then claim Party Leader." };
+  }
   const displayName = actor.ign || actor.name;
   if (state.leaderId === actor.id && state.leaderName === displayName) {
     return { ok: false, error: "You are already the Party Leader." };
   }
   const next = cloneState(state);
-  next.leaderId = actor.id;
-  next.leaderName = displayName;
-  bumpRevision(next, now, true);
+  setLeader(next, actor);
+  // Their room entry may be older than this live-checked actor
+  next.revision += 1;
+  next.visualRevision += 1;
+  next.updatedAt = now;
+  next.expiresAt = now + ROOM_TTL_MS;
   return {
     ok: true,
     state: next,
@@ -1125,7 +1166,7 @@ export function claimLeader(
 export function editChannel(
   state: RoomState,
   newCh: number,
-  actorId: string,
+  actorId: LeaderActor,
   isMod: boolean,
   now: number
 ): StateOutcome {
@@ -1156,7 +1197,7 @@ export function editChannel(
 export function editSpots(
   state: RoomState,
   newSpots: PresetSpot[],
-  actorId: string,
+  actorId: LeaderActor,
   isMod: boolean,
   now: number
 ): StateOutcome {
@@ -1229,7 +1270,7 @@ export function editSpots(
 
 export function closeRoom(
   state: RoomState,
-  actorId: string,
+  actorId: LeaderActor,
   isMod: boolean,
   now: number
 ): StateOutcome {
@@ -1263,58 +1304,38 @@ export function refreshUserInRoom(
   const next = cloneState(state);
   let changed = false;
   let visualChanged = false;
+  const differs = (u: UserRef): boolean =>
+    u.name !== actor.name ||
+    u.avatar !== actor.avatar ||
+    (u.ign ?? null) !== (actor.ign ?? null) ||
+    (u.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null) ||
+    Boolean(u.verified) !== Boolean(actor.verified) ||
+    u.verifiedWorld !== actor.verifiedWorld;
 
   for (const spot of next.spots) {
-    if (spot.occupant && spot.occupant.id === actor.id) {
-      if (
-        spot.occupant.name !== actor.name ||
-        spot.occupant.avatar !== actor.avatar ||
-        (spot.occupant.ign ?? null) !== (actor.ign ?? null) ||
-        (spot.occupant.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null) ||
-        Boolean(spot.occupant.verified) !== Boolean(actor.verified)
-      ) {
-        spot.occupant = actor;
-        changed = true;
-        visualChanged = true;
-      }
+    if (spot.occupant && spot.occupant.id === actor.id && differs(spot.occupant)) {
+      spot.occupant = actor;
+      changed = true;
+      visualChanged = true;
     }
-    if (spot.pendingOffer && spot.pendingOffer.user.id === actor.id) {
-      const pu = spot.pendingOffer.user;
-      if (
-        pu.name !== actor.name ||
-        pu.avatar !== actor.avatar ||
-        (pu.ign ?? null) !== (actor.ign ?? null) ||
-        (pu.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null) ||
-        Boolean(pu.verified) !== Boolean(actor.verified)
-      ) {
-        spot.pendingOffer.user = actor;
-        changed = true;
-        visualChanged = true;
-      }
+    if (spot.pendingOffer && spot.pendingOffer.user.id === actor.id && differs(spot.pendingOffer.user)) {
+      spot.pendingOffer.user = actor;
+      changed = true;
+      visualChanged = true;
     }
   }
 
   for (const entry of next.queue) {
-    if (entry.user.id === actor.id) {
-      if (
-        entry.user.name !== actor.name ||
-        entry.user.avatar !== actor.avatar ||
-        (entry.user.ign ?? null) !== (actor.ign ?? null) ||
-        (entry.user.maplePhotoUrl ?? null) !== (actor.maplePhotoUrl ?? null) ||
-        Boolean(entry.user.verified) !== Boolean(actor.verified)
-      ) {
-        entry.user = actor;
-        changed = true;
-      }
+    if (entry.user.id === actor.id && differs(entry.user)) {
+      entry.user = actor;
+      changed = true;
     }
   }
 
-  if (next.leaderId === actor.id) {
-    const newLeaderName = actor.ign || actor.name;
-    if (next.leaderName !== newLeaderName) {
-      next.leaderName = newLeaderName;
-      changed = true;
-    }
+  if (next.leaderId === actor.id && (!next.leader || differs(next.leader))) {
+    next.leader = actor;
+    next.leaderName = actor.ign || actor.name;
+    changed = true;
   }
 
   if (!changed) return null;

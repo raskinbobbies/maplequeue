@@ -6,7 +6,8 @@ import { createDiscordClient, DiscordApiError } from "../src/discord-api.ts";
 import { createRoom } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
 import { buildCustomId } from "../src/discord-security.ts";
-import type { Env } from "../src/types.ts";
+import type { Env, RoomState } from "../src/types.ts";
+import { createRoomNamespace } from "./shims/sqlite-state.ts";
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -308,44 +309,27 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       expect(unlinkedLeave.status).toBe(200);
       expect(sentCmds[0]?.type).toBe("leave");
 
-      // Separate Move / Assign, Remove Player, and Map Settings panels open focused ephemeral menus
-      const moveMenuRes = (await (
-        await worker.fetch(
-          await signedRequest(kp, {
-            id: "i-move-menu",
-            type: 3,
-            token: "t",
-            guild_id: "g1",
-            channel_id: "c1",
-            message: { id: "msg-77" },
-            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
-            data: { custom_id: "mq:room77:move_menu" }
-          }),
-          env
-        )
-      ).json()) as { type: number; data: { content: string; components?: unknown[] } };
-      expect(moveMenuRes.type).toBe(4);
-      expect(moveMenuRes.data.content).toContain("Move / Assign Player");
-      expect(JSON.stringify(moveMenuRes.data.components)).toContain("mq:room77:assign_user");
-
-      const removeMenuRes = (await (
-        await worker.fetch(
-          await signedRequest(kp, {
-            id: "i-remove-menu",
-            type: 3,
-            token: "t",
-            guild_id: "g1",
-            channel_id: "c1",
-            message: { id: "msg-77" },
-            member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
-            data: { custom_id: "mq:room77:remove_menu" }
-          }),
-          env
-        )
-      ).json()) as { type: number; data: { content: string; components?: unknown[] } };
-      expect(removeMenuRes.type).toBe(4);
-      expect(removeMenuRes.data.content).toContain("Remove Player");
-      expect(JSON.stringify(removeMenuRes.data.components)).toContain("mq:room77:rmseat");
+      // Old boards' move/remove buttons open the unified Manage Players list
+      for (const action of ["manage_players", "move_menu", "remove_menu"]) {
+        const res = (await (
+          await worker.fetch(
+            await signedRequest(kp, {
+              id: `i-${action}`,
+              type: 3,
+              token: "t",
+              guild_id: "g1",
+              channel_id: "c1",
+              message: { id: "msg-77" },
+              member: { user: { id: "u1", username: "BabyMilo" }, permissions: "0" },
+              data: { custom_id: `mq:room77:${action}` }
+            }),
+            env
+          )
+        ).json()) as { type: number; data: { content: string; components?: unknown[] } };
+        expect(res.type).toBe(4);
+        expect(res.data.content).toContain("Manage Players");
+        expect(JSON.stringify(res.data.components)).toContain("mq:room77:mp_pick");
+      }
 
       // Removed Maple Chat custom_id is cleanly rejected
       const removedMaple = (await (
@@ -1374,5 +1358,110 @@ describe("Discord ClassicRank verification", () => {
     await press("swap");
     expect(edits.at(-1)?.content).toContain("Verified Alpha (Windia)");
     expect(claims.get("alpha")?.ownerId).toBe("discord:42");
+  });
+});
+
+describe("Manage Players panel and + Add queueing against a real room", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function setup() {
+    const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const env = {
+      DISCORD_PUBLIC_KEY: bytesToHex(new Uint8Array((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer)),
+      DISCORD_BOT_TOKEN: "test-token",
+      DISCORD_APPLICATION_ID: "app1"
+    } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    for (const [userId, ign] of [["u1", "BabyMilo"], ["u2", "Aimie"]]) {
+      await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId, ign, world: "Windia", job: null, level: null, photoUrl: "https://classicrank.com/photos/1.png", updatedAt: 1 })
+      });
+    }
+    const room = () => env.MAP_ROOMS.get("web:abcd1234" as never);
+    const command = async (body: unknown) =>
+      (await room().fetch("https://room.internal/command", { method: "POST", body: JSON.stringify(body) })).json();
+    const state = async () =>
+      ((await (await room().fetch("https://room.internal/state")).json()) as { state: RoomState }).state;
+    await command({
+      type: "open_web", interactionId: "o", roomId: "w_abcd1234", webCode: "abcd1234", mapSlug: "custom",
+      mapName: "Map", shortName: "Map", ch: 1, world: "Windia",
+      spots: [{ label: "Top", x: 0.2, y: 0.2 }, { label: "Mid", x: 0.5, y: 0.5 }],
+      creator: { id: "u1", name: "BabyMilo", ign: "BabyMilo", avatar: null }
+    });
+    await command({ type: "join", interactionId: "j", roomId: "w_abcd1234", actor: { id: "u2", name: "Aimie", ign: "Aimie", avatar: null } });
+    let seq = 0;
+    const send = async (type: number, data: unknown, userId = "u1") =>
+      (await (
+        await worker.fetch(
+          await signedRequest(kp, {
+            id: `x${++seq}`, type, token: "t", guild_id: "g1", channel_id: "c1",
+            member: { user: { id: userId, username: userId }, permissions: "0" }, data
+          }),
+          env
+        )
+      ).json()) as { type: number; data: { content: string; components?: unknown[] } };
+    const press = (action: string, values?: string[], userId?: string) =>
+      send(3, { custom_id: `mq:w_abcd1234:${action}`, values }, userId);
+    const add = (ign: string, spot: string) =>
+      send(5, {
+        custom_id: "mq:w_abcd1234:addign_modal",
+        components: [
+          { type: 1, components: [{ type: 4, custom_id: "ign", value: ign }] },
+          { type: 1, components: [{ type: 4, custom_id: "spot", value: spot }] }
+        ]
+      });
+    return { press, add, state };
+  }
+
+  it("runs pick, queue, seat, step off, pass leader and remove from one panel", async () => {
+    const { press, state } = await setup();
+    expect((await press("manage_players", undefined, "u2")).data.content).toContain("Only the current Leader");
+    const list = await press("manage_players");
+    expect(JSON.stringify(list.data.components)).toContain("mq:w_abcd1234:mp_pick");
+    const alias = (await state()).publicAliases!["u2"]!;
+    const panel = await press("mp_pick", [alias]);
+    expect(panel.type).toBe(7);
+    expect(panel.data.content).toContain("Manage **Aimie**");
+
+    const seated = await press(`mp_seat:${alias}`, ["0"]);
+    expect(seated.type).toBe(7);
+    expect((await state()).spots[0]?.occupant?.id).toBe("u2");
+    expect((await state()).queue[0]?.user.id).toBe("u1");
+    await press(`mp_queue:${alias}`, ["1"]);
+    expect((await state()).queue.find((q) => q.user.id === "u2")?.preferredSpots).toEqual([1]);
+    await press(`mp_seat:${alias}`, ["1"]);
+    await press(`mp_off:${alias}`);
+    expect((await state()).spots[1]?.occupant).toBeNull();
+    const removed = await press(`mp_remove:${alias}`);
+    expect((await state()).queue.map((q) => q.user.id)).toEqual(["u1"]);
+    expect(JSON.stringify(removed.data.components)).toContain("mp_pick");
+    expect((await press("mp_back")).type).toBe(7);
+
+    expect((await press("step_down_leader")).data.content).toContain("stepped down");
+    expect((await state()).leaderId).toBeNull();
+    expect((await press("claim_leader")).data.content).toContain("now Party Leader");
+  });
+
+  it("parses + Add spot input into seating or a specific queue", async () => {
+    const { add, state } = await setup();
+    const entry = async (ign: string) =>
+      (await state()).queue.find((q) => q.user.ign === ign);
+    await add("GuestA", "q1");
+    expect((await entry("GuestA"))?.preferredSpots).toEqual([0]);
+    await add("GuestB", "queue 2");
+    expect((await entry("GuestB"))?.preferredSpots).toEqual([1]);
+    await add("GuestC", "any");
+    expect((await entry("GuestC"))?.preferredSpots).toBeUndefined();
+    await add("GuestD", "q mid");
+    expect((await entry("GuestD"))?.preferredSpots).toEqual([1]);
+    const taken = await add("GuestE", "top");
+    expect(taken.data.content).toContain("is taken, so they're queued for it");
+    expect((await entry("GuestE"))?.preferredSpots).toEqual([0]);
+    await add("GuestF", "2");
+    expect((await state()).spots[1]?.occupant?.ign).toBe("GuestF");
+    expect((await add("GuestG", "q9")).data.content).toContain("Unknown spot");
   });
 });

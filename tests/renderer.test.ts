@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildTacticalCardSvg, renderTacticalCardPng } from "../src/renderer.ts";
 import { clearAvatarCache, fetchRoomAvatars } from "../src/avatars.ts";
-import { createRoom, joinQueue, leaveRoom } from "../src/state.ts";
+import { createRoom, joinQueue, leaveRoom, passLeader } from "../src/state.ts";
 import { parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
 import type { RoomState, UserRef } from "../src/types.ts";
 import { MAP_SCHEMATICS, renderSchematicSvg } from "../src/schematics.ts";
@@ -94,6 +94,7 @@ describe("renderer and avatar fetcher", () => {
     expect(mapleSvg).toContain(TINY_PNG_URI);
 
     // Queue-only leader (all seats vacated) gets gold crown on waitlist #1
+    tallRoom = mustOk(passLeader(tallRoom, "100000000000000002", "100000000000000001", false, 1900));
     tallRoom = mustOk(leaveRoom(tallRoom, "100000000000000001", 2000));
     expect(tallRoom.leaderId).toBe("100000000000000002");
     const qLeaderSvg = buildTacticalCardSvg(tallRoom, avatars, {});

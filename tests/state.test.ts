@@ -11,6 +11,9 @@ import {
   editSpots,
   expirePendingOffers,
   expireRoom,
+  isRoomLeader,
+  moveToQueue,
+  stepDownLeader,
   joinQueue,
   leaveRoom,
   offerSpot,
@@ -160,23 +163,12 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
     expect(room.spots[1]?.occupant).toBeNull();
     expect(room.spots[3]?.occupant?.id).toBe("2");
 
-    // Leader leaves -> longest-seated (Earlier, seatedAt=2000) becomes Leader
+    // Leadership is independent of seats and the queue
     room = mustOk(leaveRoom(room, "1", 4000));
-    expect(room.leaderId).toBe("2");
-
-    // Mod removes all remaining seated players -> departed leaders lose management privileges
-    room = mustOk(removeUser(room, "2", "mod1", true, 4100));
-    expect(room.leaderId).toBe("3");
-    room = mustOk(removeUser(room, "3", "mod1", true, 4200));
-    expect(room.leaderId).toBeNull();
+    expect(room.leaderId).toBe("1");
+    room = mustOk(removeUser(room, "2", "1", false, 4100));
+    expect(room.leaderId).toBe("1");
     expect(canManageRoom(room, "3", false)).toBe(false);
-    expect(editChannel(room, 9, "3", false, 4300).ok).toBe(false);
-    expect(closeRoom(room, "3", false, 4300).ok).toBe(false);
-    expect(canManageRoom(room, "mod1", true)).toBe(true);
-
-    // Next person joining an empty room becomes Leader automatically
-    room = mustOk(joinQueue(room, u("9", "NewLead"), 4400));
-    expect(room.leaderId).toBe("9");
   });
 
   it("enforces permissions on remove, passLeader, editChannel, closeRoom, and blocks closed mutations", () => {
@@ -312,7 +304,8 @@ describe("room state machine (leader-only + 3m soft claim)", () => {
       )
     );
     room = mustOk(leaveRoom(room, "1", 1600));
-    expect(room.leaderId).toBeNull();
+    expect(room.leaderId).toBe("1");
+    room = mustOk(stepDownLeader(room, "1", false, 1650));
     // Joining a leaderless room that only has guests (seated AND first in queue) restores leadership & full manage/close permissions
     room = mustOk(joinQueue(room, u("1", "Lead"), 1700));
     expect(room.leaderId).toBe("1");
@@ -489,5 +482,65 @@ describe("spot notes", () => {
       const cleared = mustOk(edit(noted, pins(noted).map((s) => ({ ...s, note: blank }))));
       expect(cleared.spots[0]?.note).toBeNull();
     }
+  });
+});
+
+describe("independent Leader role", () => {
+  it("keeps the Leader off platforms and queue until they step down", () => {
+    let room = makeRoom(1000);
+    room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
+    const left = leaveRoom(room, "1", 1200);
+    room = mustOk(left);
+    if (left.ok) expect(left.reply).toContain("still Party Leader");
+    expect(room.leaderId).toBe("1");
+    expect(room.leader).toMatchObject({ id: "1", name: "BabyMilo" });
+    expect(canManageRoom(room, "1", false)).toBe(true);
+    expect(mustOk(editChannel(room, 9, "1", false, 1300)).ch).toBe(9);
+    expect(closeRoom(room, "1", false, 1300).ok).toBe(true);
+    // Seating someone else does not take the role
+    expect(mustOk(seatOrMoveUser(room, "2", 1, "1", false, 1350)).leaderId).toBe("1");
+    expect(mustOk(joinQueue(room, u("1", "BabyMilo"), 1360)).leaderId).toBe("1");
+
+    expect(stepDownLeader(room, "2", false, 1400).ok).toBe(false);
+    expect(claimLeader(room, u("2", "Aimie"), false, 1400).ok).toBe(false);
+    room = mustOk(stepDownLeader(room, "1", false, 1500));
+    expect(room.leaderId).toBeNull();
+    expect(room.leader).toBeNull();
+    expect(canManageRoom(room, "1", false)).toBe(false);
+    expect(claimLeader(room, u("77", "Outsider"), false, 1600).ok).toBe(false);
+    room = mustOk(claimLeader(room, u("2", "Aimie"), false, 1700));
+    expect(room.leader?.id).toBe("2");
+  });
+
+  it("matches a verified IGN across devices only when both sides are proven in this world", () => {
+    const proven = { ign: "Alpha", verified: true, verifiedWorld: "Windia" as const };
+    let room = makeRoom(1000);
+    room = mustOk(passLeader(mustOk(joinQueue(room, { ...u("2", "A"), ...proven }, 1100)), "2", "1", false, 1200));
+    room = mustOk(leaveRoom(room, "2", 1300));
+    expect(isRoomLeader(room, { id: "x", ...proven, ign: "ALPHA" })).toBe(true);
+    expect(isRoomLeader(room, { id: "x", ign: "Alpha" })).toBe(false);
+    expect(isRoomLeader(room, { id: "x", ign: "Alpha", verified: true })).toBe(false);
+    expect(isRoomLeader(room, { id: "x", ...proven, verifiedWorld: "Zenith" })).toBe(false);
+    const web = serializeRoomForWeb(room);
+    expect(web.leader?.id).toBe(web.leaderId);
+    expect(web.leader?.id).not.toBe("2");
+    expect(web.leader).not.toHaveProperty("verifiedWorld");
+  });
+
+  it("replaces an occupied spot from the waitlist and moves players back into it", () => {
+    let room = makeRoom(1000);
+    room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
+    room = mustOk(joinQueue(room, u("3", "Zed"), 1150));
+    room = mustOk(seatOrMoveUser(room, "3", 0, "1", false, 1200));
+    expect(room.spots[0]?.occupant?.id).toBe("3");
+    expect(room.queue.map((q) => q.user.id)).toEqual(["1", "2"]);
+    expect(room.leaderId).toBe("1");
+
+    expect(moveToQueue(room, "3", [1], "2", false, 1300).ok).toBe(false);
+    room = mustOk(moveToQueue(room, "3", [1], "1", false, 1300));
+    expect(room.spots[0]?.occupant).toBeNull();
+    expect(room.queue.at(-1)).toMatchObject({ user: { id: "3" }, preferredSpots: [1] });
+    room = mustOk(moveToQueue(room, "2", [2], "1", false, 1400));
+    expect(room.queue[1]).toMatchObject({ user: { id: "2" }, preferredSpots: [2] });
   });
 });

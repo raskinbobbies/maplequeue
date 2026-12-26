@@ -1,3 +1,5 @@
+import { stepDownLeader } from "../src/state.ts";
+import { buildQueuePreferencePayload } from "../src/format.ts";
 import { describe, expect, it } from "vitest";
 import {
   buildAddGuestModal,
@@ -8,10 +10,9 @@ import {
   buildIgnRequiredPayload,
   buildLauncherOpenModal,
   buildLauncherPayload,
-  buildManageAssignTargetPayload,
+  buildPlayerListPayload,
+  buildPlayerPanelPayload,
   buildManagePanelPayload,
-  buildMovePanelPayload,
-  buildRemovePanelPayload,
   countComponents,
   countTextChars,
   type DiscordComponent
@@ -138,18 +139,17 @@ describe("format and Discord limits", () => {
     expect(boardJson).not.toContain("<@1>");
     expect(boardJson).not.toContain("<@2>");
     expect(boardJson).not.toContain("Maple Chat");
-    expect(boardJson).toContain("👑 Claim Leader");
-    expect(boardJson).toContain("mq:r1:claim_leader");
-    expect(boardJson).toContain("mq:r1:move_menu");
-    expect(boardJson).toContain("mq:r1:remove_menu");
+    expect(boardJson).toContain("📌 Bump");
+    expect(boardJson).toContain("mq:r1:manage_players");
+    expect(boardJson).not.toContain("Claim Leader");
     expect(boardJson).toContain("Map Settings");
 
     // Manage panel shows Claim Leader button ONLY to Admins/Mods who are not already the leader
-    const leaderManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actorId: "1" }).components);
+    const leaderManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actor: "1" }).components);
     expect(leaderManage).not.toContain("👑 Claim Leader");
-    const nonModManage = JSON.stringify(buildManagePanelPayload(room, { isMod: false, actorId: "2" }).components);
+    const nonModManage = JSON.stringify(buildManagePanelPayload(room, { isMod: false, actor: "2" }).components);
     expect(nonModManage).not.toContain("👑 Claim Leader");
-    const adminManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actorId: "99" }).components);
+    const adminManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actor: "99" }).components);
     expect(adminManage).toContain("👑 Claim Leader");
 
     // IGN-required gate includes 1-click Link My IGN button
@@ -180,31 +180,22 @@ describe("format and Discord limits", () => {
       room = mustOk(joinQueue(room, u(`q${i}`, `Queued${i}`), 2000 + i));
     }
 
-    const movePanel = buildMovePanelPayload(room)!;
-    expect(movePanel.allowed_mentions).toEqual({ parse: [] });
-    expect(movePanel.components.length).toBe(1);
-    const assignSel = (movePanel.components[0]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
-    expect(assignSel.custom_id).toBe("mq:r9:assign_user");
-    expect(assignSel.options).toHaveLength(25);
-
-    const removePanel = buildRemovePanelPayload(room)!;
-    expect(removePanel.allowed_mentions).toEqual({ parse: [] });
-    expect(removePanel.components.length).toBe(2);
-    const rmSeat = (removePanel.components[0]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
-    const rmQ = (removePanel.components[1]?.components as Array<{ custom_id: string; options: unknown[] }>)[0]!;
-    expect(rmSeat.custom_id).toBe("mq:r9:rmseat");
-    expect(rmSeat.options).toHaveLength(8);
-    expect(rmQ.custom_id).toBe("mq:r9:rmq");
-    expect(rmQ.options).toHaveLength(25);
+    const list = buildPlayerListPayload(room)!;
+    expect(list.allowed_mentions).toEqual({ parse: [] });
+    const selects = list.components.map(
+      (row) => (row.components as Array<{ custom_id: string; options: unknown[] }>)[0]!
+    );
+    // 33 players spill into a second select so nobody is unreachable
+    expect(selects.map((sel) => sel.custom_id)).toEqual(["mq:r9:mp_pick", "mq:r9:mp_more"]);
+    expect(selects.map((sel) => sel.options.length)).toEqual([25, 8]);
 
     const panel = buildManagePanelPayload(room);
     expect(panel.allowed_mentions).toEqual({ parse: [] });
     expect(panel.components.length).toBe(2); // leadsel + map settings button row
 
-    // Step-2 Assign/Swap panel for a seated player offers swapping with the other 7 spots
-    const moveSub = buildManageAssignTargetPayload(room, "s1");
-    expect(moveSub).not.toBeNull();
-    expect(JSON.stringify(moveSub!.components)).toContain(`mq:r9:seat_to:${room.publicAliases!["s1"]}`);
+    // Step 2 for a seated player offers swapping with the other 7 spots
+    const sub = buildPlayerPanelPayload(room, "s1")!;
+    expect(JSON.stringify(sub.components)).toContain(`mq:r9:mp_seat:${room.publicAliases!["s1"]}`);
 
     const modal = buildEditChannelModal(room.roomId, room.ch);
     expect(modal.type).toBe(9);
@@ -241,7 +232,7 @@ describe("format and Discord limits", () => {
       )
     );
     const gBoardJson = JSON.stringify(buildBoardPayload(gRoom).components);
-    expect(gBoardJson).toContain("**Asianeu** _(in-game)_");
+    expect(gBoardJson).toContain("**Asianeu**");
     expect(gBoardJson).not.toContain("<@guest_asianeu>");
     const addModal = buildAddGuestModal(gRoom);
     expect(addModal.type).toBe(9);
@@ -349,12 +340,11 @@ describe("Discord select menus", () => {
     room = mustOk(offerSpot(room, 2, "web_secretleader", false, 1005, "web_secretoffered"));
 
     const panels = [
-      buildMovePanelPayload(room),
-      buildRemovePanelPayload(room),
-      buildManagePanelPayload(room, { actorId: "web_secretleader" }),
-      buildManageAssignTargetPayload(room, "web_secretqueued"),
-      buildManageAssignTargetPayload(room, "web_secretoffered"),
-      buildManageAssignTargetPayload(room, "123456789012")
+      buildPlayerListPayload(room),
+      buildManagePanelPayload(room, { actor: "web_secretleader" }),
+      buildPlayerPanelPayload(room, "web_secretqueued"),
+      buildPlayerPanelPayload(room, "web_secretoffered"),
+      buildPlayerPanelPayload(room, "123456789012")
     ];
     const selects = panels.flatMap((panel) =>
       JSON.stringify(panel!.components).match(/"(?:value|custom_id)":"[^"]*"/g)!
@@ -365,5 +355,89 @@ describe("Discord select menus", () => {
       expect(selects.join()).toContain(alias);
       expect(resolveRealRoomUserId(room, alias)).toBe(id);
     }
+  });
+});
+
+describe("unified board and Manage Players panel", () => {
+  const room8 = () =>
+    createRoom({
+      roomId: "r8",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "M".repeat(56),
+      shortName: "M",
+      ch: 40,
+      world: "Windia",
+      spots: parseCustomPlatforms("S1, S2, S3, S4, S5, S6, S7, S8"),
+      creator: u("100000000000000001", "Lead"),
+      now: 1000
+    });
+  const buttons = (state: ReturnType<typeof room8>) => {
+    const rows = (buildBoardPayload(state).components[0]!.components as Array<{ type: number; components: Array<{ label: string }> }>)
+      .filter((c) => c.type === 1);
+    return rows[1]!.components.map((b) => b.label);
+  };
+
+  it("shows four controls, swapping Bump for Claim Leader when the role is vacant", () => {
+    const room = room8();
+    expect(buttons(room)).toEqual(["+ Add", "Manage Players", "Map Settings", "📌 Bump"]);
+    expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[3]).toBe("👑 Claim Leader");
+    const settings = JSON.stringify(buildManagePanelPayload(room, { actor: "100000000000000001" }).components);
+    expect(settings).toContain("Step Down");
+    expect(settings).toContain("↓ Bump");
+  });
+
+  it("indents spot waiters, lists Any Spot waiters once and keeps the Leader in the header", () => {
+    let room = room8();
+    room = mustOk(joinQueue(room, u("100000000000000002", "Anyone"), 2000));
+    room = mustOk(joinQueue(room, u("100000000000000003", "Picky"), 3000, [1]));
+    room = mustOk(leaveRoom(room, "100000000000000001", 4000));
+    room.spots[1]!.note = "Priest / HS spot";
+    const json = JSON.stringify(buildBoardPayload(room).components);
+    expect(json).toContain("Leader: <@100000000000000001>");
+    expect(json).toContain("> ↳ `#2` <@100000000000000003> · <t:3:R>");
+    expect(json.match(/Any Spot Queue/g)).toHaveLength(1);
+    expect(json.match(/<@100000000000000002>/g)).toHaveLength(1);
+    expect(json).not.toContain("in-game");
+    const picker = JSON.stringify(buildQueuePreferencePayload(room, "x").components);
+    expect(picker).toContain("Open · Priest / HS spot");
+  });
+
+  it("stays within 40 components and 4000 characters on a crowded 8-spot board", () => {
+    let room = room8();
+    for (let i = 0; i < 8; i++) {
+      room.spots[i]!.note = "*".repeat(60);
+      room.spots[i]!.label = "L".repeat(24);
+    }
+    for (let i = 0; i < MAX_QUEUE; i++) {
+      const id = String(200000000000000000n + BigInt(i));
+      const prefs = i < 10 ? [] : [0, 1, 2, 3, 4, 5, 6];
+      room = mustOk(joinQueue(room, { ...u(id, "W"), ign: `Waiter${"x".repeat(6)}${i}`, verified: true }, 1_700_000_000_000, prefs));
+    }
+    const count = (v: unknown): [number, number] => {
+      if (Array.isArray(v)) return v.map(count).reduce((a, b) => [a[0] + b[0], a[1] + b[1]], [0, 0]);
+      if (!v || typeof v !== "object") return [0, 0];
+      const n = v as Record<string, unknown>;
+      const [c, t] = count([n.components, n.accessory]);
+      return [c + (typeof n.type === "number" ? 1 : 0), t + (typeof n.content === "string" ? n.content.length : 0)];
+    };
+    const [components, chars] = count(buildBoardPayload(room, { attachmentFilename: "m.png" }).components);
+    expect(components).toBeLessThanOrEqual(40);
+    expect(chars).toBeLessThanOrEqual(4000);
+  });
+
+  it("offers every action for a picked player", () => {
+    let room = room8();
+    room = mustOk(joinQueue(room, u("100000000000000002", "Waiter"), 2000));
+    const waiting = JSON.stringify(buildPlayerPanelPayload(room, "100000000000000002")!.components);
+    for (const text of ["mp_seat", "mp_queue", "mp_lead", "mp_remove", "mp_back", "1 · S1 (Lead)", "2 · S2 (Open)", "Any Spot", "Queue: 2 · S2"]) {
+      expect(waiting).toContain(text);
+    }
+    expect(waiting).not.toContain("mp_off");
+    expect(waiting).not.toContain("100000000000000002");
+    const leader = JSON.stringify(buildPlayerPanelPayload(room, "100000000000000001")!.components);
+    expect(leader).toContain("Step Off Spot");
+    expect(leader).not.toContain("mp_lead");
   });
 });
