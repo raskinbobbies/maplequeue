@@ -620,6 +620,12 @@ async function completeWebVerification(
   });
 }
 
+// Least-privilege bot permissions: View Channel (1<<10), Send Messages (1<<11),
+// Attach Files (1<<15), Read Message History (1<<16), Create Public Threads (1<<35),
+// Send Messages in Threads (1<<38). Sums to 309237746688.
+export const DISCORD_BOT_PERMISSIONS =
+  (1n << 10n) | (1n << 11n) | (1n << 15n) | (1n << 16n) | (1n << 35n) | (1n << 38n);
+
 export async function handleWebApiRequest(
   request: Request,
   url: URL,
@@ -628,6 +634,21 @@ export async function handleWebApiRequest(
 ): Promise<Response> {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders(request) });
+  }
+
+  // 0. Discord bot invite (OAuth2 authorize redirect)
+  if (request.method === "GET" && url.pathname === "/api/web/discord-invite") {
+    const appId = env.DISCORD_APPLICATION_ID?.trim() || "";
+    if (!/^\d{17,22}$/.test(appId)) {
+      return jsonWithCors(request, { ok: false, error: "Discord bot invite is not configured." }, 503);
+    }
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: `https://discord.com/oauth2/authorize?client_id=${appId}&scope=bot+applications.commands&permissions=${DISCORD_BOT_PERMISSIONS.toString()}`,
+        "Cache-Control": "no-store"
+      }
+    });
   }
 
   // 1. Presets metadata

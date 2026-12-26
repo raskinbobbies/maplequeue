@@ -394,6 +394,33 @@ describe("MapleLounge Web Queue API", () => {
   });
 });
 
+describe("MapleLounge Discord bot invite", () => {
+  const invite = (env: Partial<Env>) =>
+    worker.fetch(
+      new Request("https://queue.maplelounge.app/api/web/discord-invite"),
+      { MAP_ROOMS: { idFromName: (name: string) => name, get: () => ({ fetch: async () => Response.json({}) }) }, ...env } as unknown as Env,
+      { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
+    );
+
+  it("redirects to the bot OAuth2 invite with least-privilege permissions", async () => {
+    const res = await invite({ DISCORD_APPLICATION_ID: "123456789012345678" });
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe(
+      "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot+applications.commands&permissions=309237746688"
+    );
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("returns 503 when the application ID is missing or not a snowflake", async () => {
+    for (const DISCORD_APPLICATION_ID of ["", "   ", "not-a-snowflake", "1234567890123456"]) {
+      const res = await invite({ DISCORD_APPLICATION_ID });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ ok: false, error: "Discord bot invite is not configured." });
+    }
+    expect((await invite({})).status).toBe(503);
+  });
+});
+
 describe("MapleLounge ClassicRank endpoints", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
