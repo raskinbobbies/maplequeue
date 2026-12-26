@@ -1,6 +1,7 @@
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import type { RoomState, UserRef } from "./types.ts";
+import { MAX_VISUAL_SPOT_WAITERS } from "./types.ts";
 import { resolvePreset } from "./presets.ts";
 import { MAP_SCHEMATICS, renderSchematicSvg } from "./schematics.ts";
 import { selectVisibleWaiters, type RankedWaiter } from "./state.ts";
@@ -155,7 +156,11 @@ function drawPersonIcon(cx: number, cy: number, r: number): string {
     <ellipse cx="${cx.toFixed(1)}" cy="${bodyY}" rx="${rx}" ry="${ry}" fill="#ffffff" fill-opacity="0.88"/>`;
 }
 
+/** Avatar data URIs, each embedded once in <defs> however often the player appears. */
+type ImageRefs = Map<string, string>;
+
 function drawCircularAvatar(
+  images: ImageRefs,
   clipId: string,
   cx: number,
   cy: number,
@@ -177,12 +182,19 @@ function drawCircularAvatar(
   if (isSafeDataUri(avatarUri)) {
     const x = (cx - r).toFixed(1);
     const y = (cy - r).toFixed(1);
-    const d = (r * 2).toFixed(1);
+    const scale = ((r * 2) / 100).toFixed(4);
     const pixelAttr = user.maplePhotoUrl ? ' image-rendering="pixelated"' : "";
+    let imageDef = "";
+    let imageId = images.get(avatarUri);
+    if (!imageId) {
+      imageId = `av_${images.size}`;
+      images.set(avatarUri, imageId);
+      imageDef = `<image id="${imageId}" href="${avatarUri}" width="100" height="100"${pixelAttr} preserveAspectRatio="xMidYMid slice"/>`;
+    }
     return {
-      defs: `<clipPath id="${clipId}"><circle cx="${cxStr}" cy="${cyStr}" r="${rStr}"/></clipPath>`,
+      defs: `${imageDef}<clipPath id="${clipId}"><circle cx="${cxStr}" cy="${cyStr}" r="${rStr}"/></clipPath>`,
       body: `<circle cx="${cxStr}" cy="${cyStr}" r="${(r + 1.5).toFixed(1)}" fill="${ring}"/>
-        <image href="${avatarUri}" x="${x}" y="${y}" width="${d}" height="${d}"${pixelAttr} clip-path="url(#${clipId})" preserveAspectRatio="xMidYMid slice"/>
+        <g clip-path="url(#${clipId})"><use href="#${imageId}" transform="translate(${x} ${y}) scale(${scale})"/></g>
         <circle cx="${cxStr}" cy="${cyStr}" r="${rStr}" fill="none" stroke="${ring}" stroke-width="2"/>
         ${crown}`
     };
@@ -213,35 +225,54 @@ function overlapArea(a: Box, b: Box): number {
 }
 
 /**
- * Takes the first candidate that fits inside `bounds` without covering anything already
- * placed, trying progressively farther nudges; falls back to the least-overlapping one.
+ * Takes the first candidate (nudged vertically) that fits inside `bounds` without covering
+ * anything already placed, then the free position nearest `anchor` anywhere in `bounds`.
+ * `free` is false only when no such position exists; `box` is then the least-overlapping one.
  */
 function placeBox(
   w: number,
   h: number,
   candidates: ReadonlyArray<readonly [number, number]>,
+  anchor: readonly [number, number],
   taken: readonly Box[],
   bounds: Box
-): Box {
-  let best: Box | null = null;
+): { box: Box; free: boolean } {
+  const maxX = bounds.x + bounds.w - w;
+  const maxY = bounds.y + bounds.h - h;
+  const covered = (box: Box) => taken.reduce((sum, t) => sum + overlapArea(box, t), 0);
+  let best: Box = { x: bounds.x, y: bounds.y, w, h };
   let bestScore = Infinity;
-  for (const dy of [0, -12, 12, -24, 24, -36, 36, -52, 52, -70, 70]) {
+  for (const dy of [0, -12, 12, -24, 24, -36, 36]) {
     for (const [cx, cy] of candidates) {
-      const boxAt: Box = {
-        x: Math.max(bounds.x, Math.min(bounds.x + bounds.w - w, cx)),
-        y: Math.max(bounds.y, Math.min(bounds.y + bounds.h - h, cy + dy)),
+      const box: Box = {
+        x: Math.max(bounds.x, Math.min(maxX, cx)),
+        y: Math.max(bounds.y, Math.min(maxY, cy + dy)),
         w,
         h
       };
-      const score = taken.reduce((sum, t) => sum + overlapArea(boxAt, t), 0);
-      if (score === 0) return boxAt;
+      const score = covered(box);
+      if (score === 0) return { box, free: true };
       if (score < bestScore) {
-        best = boxAt;
+        best = box;
         bestScore = score;
       }
     }
   }
-  return best!;
+
+  let nearest: Box | null = null;
+  let nearestDistance = Infinity;
+  for (let y = bounds.y; y <= maxY; y += 3) {
+    for (let x = bounds.x; x <= maxX; x += 3) {
+      const distance = (x + w / 2 - anchor[0]) ** 2 + (y + h / 2 - anchor[1]) ** 2;
+      if (distance >= nearestDistance) continue;
+      const box = { x, y, w, h };
+      if (covered(box) === 0) {
+        nearest = box;
+        nearestDistance = distance;
+      }
+    }
+  }
+  return nearest ? { box: nearest, free: true } : { box: best, free: false };
 }
 
 function drawSpotBadge(cx: number, cy: number, r: number, index: number): string {
@@ -258,8 +289,8 @@ function drawVerifiedRing(user: UserRef, cx: number, cy: number, r: number): str
 const displayName = (user: UserRef, fallback: string): string =>
   toGlyphText(user.ign || user.name, 12, fallback);
 
-const MAX_SPOT_CHIPS = 2;
-const CHIP_W = 24;
+const CHIP_W = 26;
+const CHIP_R = 9;
 
 function drawSpots(
   state: RoomState,
@@ -267,12 +298,13 @@ function drawSpots(
   map: Box,
   bounds: Box,
   isTall: boolean
-): { defs: string; body: string } {
+): { defs: string; body: string; images: ImageRefs } {
   const defs: string[] = [];
   const pins: string[] = [];
   const labels: string[] = [];
   const { spotWaiters } = selectVisibleWaiters(state);
   const r = state.spots.length > 5 ? 14 : 18;
+  const images: ImageRefs = new Map();
 
   const anchors = state.spots.map((spot) => {
     const px = map.x + spot.x * map.w;
@@ -287,53 +319,78 @@ function drawSpots(
   // Avatars are fixed to their pins, so reserve them before any label is placed
   const taken: Box[] = anchors
     .filter((a) => a.user)
-    .map((a) => ({ x: a.cx - r - 2, y: a.cy - r - (a.isLead ? 12 : 2), w: r * 2 + 4, h: r * 2 + (a.isLead ? 14 : 4) }));
+    // Margin covers the verified ring and the spot number badge
+    .map((a) => ({ x: a.cx - r - 5, y: a.cy - r - (a.isLead ? 14 : 5), w: r * 2 + 10, h: r * 2 + (a.isLead ? 19 : 10) }));
 
   anchors.forEach(({ spot, px, py, cx, cy, user, isLead }, i) => {
     const isPending = !spot.occupant && Boolean(spot.pendingOffer);
     const tag = toGlyphText(spot.label, 12, `SPOT ${i + 1}`);
     const waiters = spotWaiters[i] ?? [];
-    const chips = waiters.slice(0, MAX_SPOT_CHIPS);
+    const chips = waiters.slice(0, MAX_VISUAL_SPOT_WAITERS);
     const extra = waiters.length - chips.length;
     const chipsW = chips.length * CHIP_W + (extra > 0 ? 24 : 0) + (chips.length ? 4 : 0);
+    // Chips stack crown, avatar and rank pill around their centre line
+    const chipTop = chips.some((c) => c.entry.user.id === state.leaderId) ? CHIP_R + 10 : CHIP_R + 4;
+    const chipsH = chips.length ? chipTop + 15 : 0;
 
     const ign = user ? displayName(user, `P${i + 1}`) : "";
     const main = !user ? `${tag} · OPEN` : isPending ? `OFFERED: ${ign}` : ign;
-    const mainScale = !user ? 0.8 : isPending ? 0.9 : 1.15;
-    const pillH = user ? 31 : 22;
-    const pillW = Math.ceil(Math.max(textWidth(main, mainScale), user ? textWidth(tag, 0.68) : 0)) + 31;
-    const w = pillW + chipsW;
 
-    let candidates: Array<readonly [number, number]>;
-    if (user) {
-      const right = [cx + r + 6, cy - pillH / 2] as const;
-      const left = [cx - r - 6 - w, cy - pillH / 2] as const;
-      const below = [cx - w / 2, cy + r + 4] as const;
-      const above = [cx - w / 2, cy - r - pillH - (isLead ? 13 : 4)] as const;
-      candidates = isTall ? [right, left, below, above] : [below, right, left, above];
-    } else {
-      candidates = [
-        [px - pillW / 2, py - pillH / 2],
-        [px - w / 2, py + 6],
-        [px - w / 2, py - pillH - 6],
-        [px + 8, py - pillH / 2],
-        [px - w - 8, py - pillH / 2]
-      ];
+    const layout = (compact: boolean) => {
+      const mainScale = compact ? 0.72 : !user ? 0.8 : isPending ? 0.9 : 1.15;
+      const twoLines = Boolean(user) && !compact;
+      const pillH = twoLines ? 31 : compact ? 20 : 22;
+      const pillW = Math.ceil(Math.max(textWidth(main, mainScale), twoLines ? textWidth(tag, 0.68) : 0)) + 31;
+      const w = pillW + chipsW;
+      const h = Math.max(pillH, chipsH);
+      let candidates: Array<readonly [number, number]>;
+      if (user) {
+        const right = [cx + r + 6, cy - h / 2] as const;
+        const left = [cx - r - 6 - w, cy - h / 2] as const;
+        const below = [cx - w / 2, cy + r + 6] as const;
+        const above = [cx - w / 2, cy - r - h - (isLead ? 15 : 6)] as const;
+        candidates = isTall ? [right, left, below, above] : [below, right, left, above];
+      } else {
+        candidates = [
+          [px - pillW / 2, py - h / 2],
+          [px - w / 2, py + 6],
+          [px - w / 2, py - h - 6],
+          [px + 8, py - h / 2],
+          [px - w - 8, py - h / 2]
+        ];
+      }
+      const placed = placeBox(w, h, candidates, user ? [cx, cy] : [px, py], taken, bounds);
+      return { ...placed, mainScale, twoLines, pillH, pillW };
+    };
+    let fit = layout(false);
+    if (!fit.free) {
+      const compact = layout(true);
+      if (compact.free) fit = compact;
     }
-    const at = placeBox(w, pillH, candidates, taken, bounds);
+    const { box: at, mainScale, twoLines, pillH, pillW } = fit;
+    const pillY = at.y + (at.h - pillH) / 2;
     taken.push(at);
 
     if (user) {
       const ring = isPending ? "#f0b232" : SPOT_COLORS[i % SPOT_COLORS.length]!;
-      const av = drawCircularAvatar(`tav-${i}`, cx, cy, r, user, avatars.get(user.id), ring, isLead);
+      const av = drawCircularAvatar(images, `tav-${i}`, cx, cy, r, user, avatars.get(user.id), ring, isLead);
       defs.push(av.defs);
+      // A label pushed away from its avatar keeps a leader line back to it
+      const nearX = Math.max(at.x, Math.min(at.x + at.w, cx));
+      const nearY = Math.max(at.y, Math.min(at.y + at.h, cy));
+      if (Math.hypot(nearX - cx, nearY - cy) > r + 20) {
+        pins.push(
+          `<line data-leader-line="${i}" x1="${cx.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${nearX.toFixed(1)}" y2="${nearY.toFixed(1)}" stroke="${ring}" stroke-width="1.2" stroke-opacity="0.7"/>`
+        );
+      }
       pins.push(av.body, drawVerifiedRing(user, cx, cy, r));
       if (isPending) {
         pins.push(
           `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r + 4}" fill="none" stroke="#f0b232" stroke-width="2" stroke-dasharray="4 3"/>`
         );
       }
-    } else if (px < at.x || px > at.x + w || py < at.y || py > at.y + pillH) {
+      pins.push(`<g data-avatar-badge="${i}">${drawSpotBadge(cx + r * 0.72, cy + r * 0.72, 8, i)}</g>`);
+    } else if (px < at.x || px > at.x + at.w || py < at.y || py > at.y + at.h) {
       // The label was nudged off its pin, so mark where the spot actually is
       pins.push(
         `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="${SPOT_COLORS[i % SPOT_COLORS.length]}"/>`
@@ -345,33 +402,34 @@ function drawSpots(
     const mainColor = !user ? "#c4f5da" : isPending || isLead ? "#ffd156" : "#ffffff";
     const kind = !user ? "open" : isPending ? "offer" : "occupied";
     labels.push(
-      `<g data-spot="${i}" data-state="${kind}" data-label="${main}" data-tag="${tag}">
-        <rect x="${at.x.toFixed(1)}" y="${at.y.toFixed(1)}" width="${pillW}" height="${pillH}" rx="${user ? 8 : 11}" fill="#0d0f16" fill-opacity="${user ? 0.92 : 0.78}" stroke="${stroke}" stroke-width="1.3"${user ? "" : ' stroke-dasharray="4 3"'}/>
-        ${drawSpotBadge(at.x + 13, at.y + pillH / 2, 9, i)}
-        ${drawVectorText(main, textX, at.y + (user ? 11 : pillH / 2), mainScale, mainColor, 2.1, "left")}
-        ${user ? drawVectorText(tag, textX, at.y + 24, 0.68, "#aab3c5", 1.9, "left") : ""}
+      `<g data-spot="${i}" data-state="${kind}" data-label="${main}" data-tag="${tag}" data-box="${[at.x, at.y, at.w, at.h].map((v) => v.toFixed(1)).join(" ")}">
+        <rect x="${at.x.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="${pillH}" rx="${twoLines ? 8 : 10}" fill="#0d0f16" fill-opacity="${user ? 0.92 : 0.78}" stroke="${stroke}" stroke-width="1.3"${user ? "" : ' stroke-dasharray="4 3"'}/>
+        ${drawSpotBadge(at.x + 13, pillY + pillH / 2, 9, i)}
+        ${drawVectorText(main, textX, pillY + (twoLines ? 11 : pillH / 2), mainScale, mainColor, 2.1, "left")}
+        ${twoLines ? drawVectorText(tag, textX, pillY + 24, 0.68, "#aab3c5", 1.9, "left") : ""}
       </g>`
     );
 
     let chipX = at.x + pillW + 4;
     for (const waiter of chips) {
       const acx = chipX + CHIP_W / 2;
-      const acy = at.y + pillH / 2 - 3;
+      const acy = at.y + (at.h - chipsH) / 2 + chipTop;
       const av = drawCircularAvatar(
+        images,
         `swav-${i}-${waiter.rank}`,
         acx,
         acy,
-        9,
+        CHIP_R,
         waiter.entry.user,
         avatars.get(waiter.entry.user.id),
         "#aab3c5",
-        false
+        waiter.entry.user.id === state.leaderId
       );
       defs.push(av.defs);
       const rankLabel = `#${waiter.rank}`;
       const rankW = textWidth(rankLabel, 0.6) + 4;
       labels.push(
-        `<g data-waiter-spot="${i}" data-rank="${waiter.rank}">${av.body}
+        `<g data-waiter-spot="${i}" data-rank="${waiter.rank}">${av.body}${drawVerifiedRing(waiter.entry.user, acx, acy, CHIP_R)}
           <rect x="${(acx - rankW / 2).toFixed(1)}" y="${(acy + 5).toFixed(1)}" width="${rankW.toFixed(1)}" height="10" rx="4" fill="#0d0f16" stroke="#59627a" stroke-width="0.8"/>
           ${drawVectorText(rankLabel, acx, acy + 10, 0.6, "#ffffff", 2.1)}</g>`
       );
@@ -379,19 +437,20 @@ function drawSpots(
     }
     if (extra > 0) {
       labels.push(
-        `<g data-waiter-spot="${i}" data-overflow="${extra}"><rect x="${chipX.toFixed(1)}" y="${(at.y + pillH / 2 - 9).toFixed(1)}" width="23" height="18" rx="9" fill="#2c3140" stroke="#59627a"/>
-          ${drawVectorText(`+${extra}`, chipX + 11.5, at.y + pillH / 2, 0.66, "#ffffff", 2)}</g>`
+        `<g data-waiter-spot="${i}" data-overflow="${extra}"><rect x="${chipX.toFixed(1)}" y="${(at.y + at.h / 2 - 9).toFixed(1)}" width="23" height="18" rx="9" fill="#2c3140" stroke="#59627a"/>
+          ${drawVectorText(`+${extra}`, chipX + 11.5, at.y + at.h / 2, 0.66, "#ffffff", 2)}</g>`
       );
     }
   });
 
-  return { defs: defs.join(""), body: pins.join("") + labels.join("") };
+  return { defs: defs.join(""), body: pins.join("") + labels.join(""), images };
 }
 
 function drawDock(
   state: RoomState,
   avatars: Map<string, string>,
-  box: Box
+  box: Box,
+  images: ImageRefs
 ): { defs: string; body: string } {
   const defs: string[] = [];
   const { dock, dockOverflow } = selectVisibleWaiters(state);
@@ -409,6 +468,7 @@ function drawDock(
     const ax = startX + idx * slotW + slotW / 2;
     const avCy = box.y + 20;
     const av = drawCircularAvatar(
+      images,
       `qav-${idx}`,
       ax,
       avCy,
@@ -433,7 +493,7 @@ function drawDock(
     );
   }
   if (dock.length === 0) {
-    const label = state.queue.length === 0 ? "NO WAITERS" : "READY";
+    const label = state.queue.length === 0 ? "NO WAITERS" : "SPOT WAITERS";
     parts.push(`<g data-label="${label}">${drawVectorText(label, startX + 8, cy, 0.85, "#69728a", 1.9, "left")}</g>`);
   }
 
@@ -465,16 +525,16 @@ export function buildTacticalCardSvg(
   const stage: Box = { x: PAD, y: PAD, w: CANVAS_W - PAD * 2, h: height - PAD * 2 - DOCK_H - 8 };
   const maxW = stage.w - 16;
   const maxH = stage.h - 24;
-  let mapW: number;
+  let mapW = maxW;
   let mapH = maxH;
   if (pngAsset) {
     const scale = Math.min(maxW / pngAsset.width, maxH / pngAsset.height);
     mapW = Math.round(pngAsset.width * scale);
     mapH = Math.round(pngAsset.height * scale);
-  } else {
-    // Vector geometry can widen a little, which gives labels on narrow shafts room to sit
-    const known = Object.hasOwn(MAP_SCHEMATICS, state.mapSlug);
-    mapW = known ? Math.round(Math.max(260, Math.min(maxW, maxH * aspect * 1.25))) : maxW;
+  } else if (Object.hasOwn(MAP_SCHEMATICS, state.mapSlug)) {
+    // Keep the preset's true proportions; custom blueprints use the whole stage
+    mapH = Math.min(maxH, Math.round(maxW / aspect));
+    mapW = Math.round(mapH * aspect);
   }
   const map: Box = {
     x: stage.x + Math.round((stage.w - mapW) / 2),
@@ -506,7 +566,7 @@ export function buildTacticalCardSvg(
         }))
       );
   const spots = drawSpots(state, avatars, map, { x: stage.x + 4, y: stage.y + 4, w: stage.w - 8, h: stage.h - 8 }, isTall);
-  const dock = drawDock(state, avatars, { x: PAD, y: height - PAD - DOCK_H, w: stage.w, h: DOCK_H });
+  const dock = drawDock(state, avatars, { x: PAD, y: height - PAD - DOCK_H, w: stage.w, h: DOCK_H }, spots.images);
   defs.push(spots.defs, dock.defs);
 
   const layers = [

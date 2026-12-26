@@ -41,8 +41,11 @@ export interface MapSchematic {
   ropes: ReadonlyArray<SchematicClimb>;
   ladders: ReadonlyArray<SchematicClimb>;
   portals: ReadonlyArray<Point>;
-  /** Tint one horizontal zone per spot on vertical shafts; zones follow edited pins. */
-  zoneBands?: boolean;
+  /**
+   * Tint one horizontal zone per spot on vertical shafts; zones follow edited pins.
+   * The value is the shaft's [top, bottom] wall extent, which the tints never leave.
+   */
+  zoneBands?: readonly [number, number];
 }
 
 export interface SchematicSpot {
@@ -172,7 +175,7 @@ export const MAP_SCHEMATICS: Readonly<Record<string, MapSchematic>> = {
     ropes: [climb(0.62, 0.13, 0.217), climb(0.62, 0.307, 0.385), climb(0.62, 0.492, 0.565), climb(0.62, 0.67, 0.75), climb(0.62, 0.857, 0.94)],
     ladders: [climb(0.39, 0.217, 0.295), climb(0.39, 0.399, 0.475), climb(0.39, 0.58, 0.655), climb(0.39, 0.764, 0.84)],
     portals: [[0.3, 0.13]],
-    zoneBands: true
+    zoneBands: [0.03, 0.945]
   },
   sleepy3: {
     theme: MOSS,
@@ -254,12 +257,13 @@ export const MAP_SCHEMATICS: Readonly<Record<string, MapSchematic>> = {
       deck(0.1, 0.22, 0.78),
       floor(0.09, 0.91, 0.91)
     ],
-    ropes: [],
+    ropes: [climb(0.37, 0.3, 0.48), climb(0.158, 0.48, 0.66), climb(0.405, 0.48, 0.72)],
     ladders: [climb(0.14, 0.26, 0.42), climb(0.26, 0.66, 0.89), climb(0.51, 0.72, 0.89), climb(0.8, 0.72, 0.89)],
     portals: [[0.86, 0.91]]
   }
 };
 
+const HEX_COLOR_RE = /^#[0-9a-f]{3,8}$/i;
 const n = (v: number): string => v.toFixed(1);
 
 function renderBlueprint(
@@ -332,12 +336,17 @@ export function renderSchematicSvg(
   const out: string[] = [];
 
   if (map.zoneBands && spots.length >= 2 && spots.every((s) => Math.abs(s.x - 0.5) < 0.25)) {
+    const [shaftTop, shaftBottom] = map.zoneBands;
+    const clamp = (v: number) => Math.max(shaftTop, Math.min(shaftBottom, v));
     const sorted = [...spots].sort((a, b) => a.y - b.y);
     sorted.forEach((s, k) => {
-      const top = k === 0 ? 0 : (sorted[k - 1]!.y + s.y) / 2;
-      const bottom = k === sorted.length - 1 ? 1 : (s.y + sorted[k + 1]!.y) / 2;
+      const top = clamp(k === 0 ? 0 : (sorted[k - 1]!.y + s.y) / 2);
+      const bottom = clamp(k === sorted.length - 1 ? 1 : (s.y + sorted[k + 1]!.y) / 2);
+      const height = (bottom - top) * mapH - 2;
+      if (height <= 0) return;
+      const fill = s.color && HEX_COLOR_RE.test(s.color) ? s.color : theme.accent;
       out.push(
-        `<rect data-part="band" x="${n(X(0.2))}" y="${n(Y(top) + 1)}" width="${n(mapW * 0.6)}" height="${n(Math.max(4, (bottom - top) * mapH - 2))}" rx="3" fill="${s.color ?? theme.accent}" fill-opacity="0.11"/>`
+        `<rect data-part="band" x="${n(X(0.2))}" y="${n(Y(top) + 1)}" width="${n(mapW * 0.6)}" height="${n(height)}" rx="3" fill="${fill}" fill-opacity="0.11"/>`
       );
     });
   }

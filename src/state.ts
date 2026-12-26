@@ -1,5 +1,5 @@
 import type { PresetSpot, QueueEntry, RoomState, UserRef, World } from "./types.ts";
-import { MAX_CHANNEL, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
+import { MAX_CHANNEL, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, MAX_VISUAL_SPOT_WAITERS, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
 import { isGuestUserId, sanitizeLabel, sanitizeNote, validateAvatarHash } from "./discord-security.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
@@ -129,7 +129,7 @@ function visibleQueueSignature(state: RoomState): string {
   return JSON.stringify([
     dock.map(key),
     dockOverflow,
-    spotWaiters.map((list) => [list.slice(0, 2).map(key), list.length])
+    spotWaiters.map((list) => [list.slice(0, MAX_VISUAL_SPOT_WAITERS).map(key), list.length])
   ]);
 }
 

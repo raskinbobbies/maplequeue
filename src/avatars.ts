@@ -1,4 +1,5 @@
 import type { RoomState, UserRef } from "./types.ts";
+import { MAX_VISUAL_SPOT_WAITERS } from "./types.ts";
 import { selectVisibleWaiters } from "./state.ts";
 import { validateAvatarHash } from "./discord-security.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
@@ -10,6 +11,9 @@ const CACHE_TTL_MS = 15 * 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 45 * 1000;
 const MAX_CACHE_ENTRIES = 128;
 const MAX_CONCURRENT_FETCHES = 5;
+// Shared per render: stays under the Workers Free 50-subrequest limit with room for Discord calls
+const MAX_FETCH_ATTEMPTS = 36;
+const FETCH_DEADLINE_MS = 4000;
 const USER_AGENT = "MapleLounge (+https://maplelounge.app)";
 
 interface CacheEntry {
@@ -142,22 +146,37 @@ function setCached(key: string, dataUri: string | null, now: number): void {
   }
 }
 
+interface FetchPass {
+  attemptsLeft: number;
+  deadline: number;
+  classicRankLimited: boolean;
+}
+
 async function fetchImageDataUri(
   url: string,
   cacheKey: string,
   fetchImpl: typeof fetch,
-  now: number
+  now: number,
+  pass: FetchPass,
+  isClassicRank = false
 ): Promise<string | null> {
   const cached = getCached(cacheKey, now);
   if (cached.hit) return cached.dataUri;
+
+  const remaining = pass.deadline - Date.now();
+  if (pass.attemptsLeft <= 0 || remaining <= 0 || (isClassicRank && pass.classicRankLimited)) {
+    return null;
+  }
+  pass.attemptsLeft--;
 
   try {
     const res = await fetchImpl(url, {
       method: "GET",
       redirect: "manual",
       headers: { "User-Agent": USER_AGENT },
-      signal: AbortSignal.timeout(AVATAR_TIMEOUT_MS)
+      signal: AbortSignal.timeout(Math.min(AVATAR_TIMEOUT_MS, remaining))
     });
+    if (isClassicRank && res.status === 429) pass.classicRankLimited = true;
     if ((res.status >= 300 && res.status < 400) || !res.ok) {
       await res.body?.cancel().catch(() => {});
       setCached(cacheKey, null, now);
@@ -178,7 +197,8 @@ async function fetchImageDataUri(
     return dataUri;
   } catch (err) {
     console.warn("Avatar fetch failed:", err instanceof Error ? err.message : String(err));
-    setCached(cacheKey, null, now);
+    // A request cut short by the pass deadline says nothing about the image itself
+    if (remaining >= AVATAR_TIMEOUT_MS) setCached(cacheKey, null, now);
     return null;
   }
 }
@@ -186,7 +206,8 @@ async function fetchImageDataUri(
 async function fetchSingleAvatar(
   user: UserRef,
   fetchImpl: typeof fetch,
-  now: number
+  now: number,
+  pass: FetchPass
 ): Promise<string | null> {
   // Prefer linked MapleStory Classic World character portrait from ClassicRank
   if (isAllowedClassicRankPhotoUrl(user.maplePhotoUrl)) {
@@ -194,7 +215,9 @@ async function fetchSingleAvatar(
       user.maplePhotoUrl,
       `maple:${user.maplePhotoUrl}`,
       fetchImpl,
-      now
+      now,
+      pass,
+      true
     );
     if (mapleUri) return mapleUri;
   }
@@ -202,7 +225,7 @@ async function fetchSingleAvatar(
   // Fallback to Discord avatar
   const discordUrl = buildAvatarUrl(user);
   if (!discordUrl) return null;
-  return fetchImageDataUri(discordUrl, `${user.id}:${user.avatar}`, fetchImpl, now);
+  return fetchImageDataUri(discordUrl, `${user.id}:${user.avatar}`, fetchImpl, now, pass);
 }
 
 export async function fetchRoomAvatars(
@@ -210,36 +233,35 @@ export async function fetchRoomAvatars(
   fetchImpl: typeof fetch = fetch,
   now: number = Date.now()
 ): Promise<Map<string, string>> {
-  const unique = new Map<string, UserRef>();
-  for (const spot of state.spots) {
-    if (spot.occupant && !unique.has(spot.occupant.id)) {
-      unique.set(spot.occupant.id, spot.occupant);
-    }
-    if (spot.pendingOffer && !unique.has(spot.pendingOffer.user.id)) {
-      unique.set(spot.pendingOffer.user.id, spot.pendingOffer.user);
-    }
-  }
   const { dock, spotWaiters } = selectVisibleWaiters(state);
-  for (const { entry } of [...dock, ...spotWaiters.flatMap((list) => list.slice(0, 2))]) {
-    if (!unique.has(entry.user.id)) {
-      unique.set(entry.user.id, entry.user);
-    }
-  }
-
-  const users = [...unique.values()];
+  // Highest priority first: whatever the budget cuts off is the least prominent on the card
+  const tiers: UserRef[][] = [
+    state.spots.flatMap((spot) => {
+      const user = spot.occupant ?? spot.pendingOffer?.user;
+      return user ? [user] : [];
+    }),
+    dock.map((w) => w.entry.user),
+    spotWaiters.flatMap((list) => list.slice(0, MAX_VISUAL_SPOT_WAITERS).map((w) => w.entry.user))
+  ];
+  const pass: FetchPass = {
+    attemptsLeft: MAX_FETCH_ATTEMPTS,
+    deadline: Date.now() + FETCH_DEADLINE_MS,
+    classicRankLimited: false
+  };
+  const seen = new Set<string>();
   const out = new Map<string, string>();
-  let cursor = 0;
 
-  async function worker(): Promise<void> {
-    while (cursor < users.length) {
-      const u = users[cursor++];
-      if (!u) break;
-      const uri = await fetchSingleAvatar(u, fetchImpl, now);
-      if (uri) out.set(u.id, uri);
-    }
+  for (const tier of tiers) {
+    const users = tier.filter((u) => !seen.has(u.id) && Boolean(seen.add(u.id)));
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < users.length) {
+        const u = users[cursor++]!;
+        const uri = await fetchSingleAvatar(u, fetchImpl, now, pass);
+        if (uri) out.set(u.id, uri);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_FETCHES, users.length) }, worker));
   }
-
-  const workerCount = Math.min(MAX_CONCURRENT_FETCHES, users.length);
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return out;
 }
