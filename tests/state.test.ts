@@ -940,6 +940,16 @@ describe("revocation, departures and takeover eligibility", () => {
     expect(room.queue.filter((q) => q.user.verified).map((q) => q.user.id)).toEqual(["web_two"]);
   });
 
+  it("never seats a second verified entry from a claimed offer", () => {
+    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    room = mustOk(joinQueue(room, proven("web_two", "Two"), T));
+    room = mustOk(offerSpot(room, 1, "1", false, T, "2"));
+    room = mustOk(claimSpot(room, 1, proven("2", "Two"), false, T + 1));
+    expect(room.spots[1]?.occupant?.id).toBe("2");
+    const entries = [...room.spots.map((s) => s.occupant), ...room.queue.map((q) => q.user)];
+    expect(entries.filter((u) => u?.verified).map((u) => u!.id)).toEqual(["web_two"]);
+  });
+
   it("never restores revoked proof when a claim expires or a session rejoins", () => {
     let room = mustOk(joinQueue(makeRoom(T), proven("2", "Two"), T));
     room.spots[0]!.occupant = null;

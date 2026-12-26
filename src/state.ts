@@ -887,7 +887,11 @@ export function claimSpot(
   const next = cloneState(state);
   const nextSpot = next.spots[spotIndex]!;
   // The claimer was just checked live, so proof stored on the offer is not carried over
-  const seatedUser = isOfferedUser ? actor : offer.user;
+  const claimant = isOfferedUser ? actor : offer.user;
+  // Another device may have taken this character's verified place since the offer was made
+  const seatedUser = findVerifiedTwin(next, claimant)
+    ? withProof(claimant, state.world, false)
+    : claimant;
   nextSpot.pendingOffer = null;
   nextSpot.occupant = seatedUser;
   nextSpot.seatedAt = now;
