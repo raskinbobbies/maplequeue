@@ -1477,7 +1477,7 @@ async function handleComponent(
     const spotIndex = value !== undefined && /^\d+$/.test(value) ? Number(value) : null;
     let cmd: RoomCommand;
     if (parsed.action === "mp_eta") {
-      if (spotIndex === null) return ephemeralReply("Invalid ETA selection.");
+      if (spotIndex === null) return ephemeralReply("Invalid leave time selection.");
       // The room resolves the player's seat in the same step as the write
       cmd = { type: "set_eta", ...base, minutes: spotIndex };
     } else if (parsed.action === "mp_seat") {

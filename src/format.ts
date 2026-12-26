@@ -341,7 +341,7 @@ function renderBoard(
           : "";
       const leaving =
         spot.leavingAt != null && state.status === "active"
-          ? ` · ETA <t:${Math.floor(spot.leavingAt / 1000)}:R>`
+          ? ` · leaving <t:${Math.floor(spot.leavingAt / 1000)}:R>`
           : "";
       occupiedBuffer.push(
         `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}` +
@@ -476,7 +476,7 @@ function renderBoard(
         {
           type: 2,
           style: 2, // Secondary
-          label: "⏰ Set ETA",
+          label: "⏰ Leaving in~",
           custom_id: buildCustomId(state.roomId, "eta_menu")
         },
         {
@@ -613,7 +613,7 @@ const MANAGE_ETA_OPTIONS = [
   { label: "1.5 hours", value: "90" },
   { label: "2 hours", value: "120" },
   { label: "3 hours", value: "180" },
-  { label: "Clear ETA", value: "0" }
+  { label: "Clear time", value: "0" }
 ];
 
 function etaButtonLabel(minutes: number): string {
@@ -640,7 +640,7 @@ export function buildEtaPanelPayload(
   if (!target) {
     return manager
       ? "No one is seated on a platform yet."
-      : "Only seated players (for their own spot) or the Leader/Mod can set a leaving ETA.";
+      : "Only seated players (for their own spot) or the Leader/Mod can set a leave time.";
   }
 
   const rows: DiscordComponent[] = [];
@@ -653,7 +653,7 @@ export function buildEtaPanelPayload(
           label: truncateCodePoints(`${s.index + 1} · ${s.label} (${s.occupant.ign || s.occupant.name})`, 100),
           value: String(s.index),
           description:
-            s.leavingAt != null ? formatLeavingIn(s.leavingAt, Date.now()) : "No ETA set",
+            s.leavingAt != null ? formatLeavingIn(s.leavingAt, Date.now()) : "No leave time set",
           default: s === target
         }))
       )
@@ -670,16 +670,16 @@ export function buildEtaPanelPayload(
     type: 1,
     components: [
       ...ETA_PRESET_MINUTES.map((m) => button(m, etaButtonLabel(m), 1)),
-      button(0, "Clear ETA", 2)
+      button(0, "Clear time", 2)
     ]
   });
 
   const current =
     target.leavingAt != null
-      ? `ETA <t:${Math.floor(target.leavingAt / 1000)}:R>`
-      : "No ETA set";
+      ? `Leaving <t:${Math.floor(target.leavingAt / 1000)}:R>`
+      : "No leave time set";
   return ephemeralPanel(
-    `**Leaving ETA — Spot ${target.index + 1} · ${target.label}** (${formatBoardUser(target.occupant)})\n${current}`,
+    `**Leaving in~ — Spot ${target.index + 1} · ${target.label}** (${formatBoardUser(target.occupant)})\n${current}`,
     rows
   );
 }
@@ -721,7 +721,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   );
 
   if (seated) {
-    rows.push(selectRow(buildCustomId(state.roomId, "mp_eta", arg), "Leaving in…", MANAGE_ETA_OPTIONS));
+    rows.push(selectRow(buildCustomId(state.roomId, "mp_eta", arg), "Leaving in~", MANAGE_ETA_OPTIONS));
   }
 
   const button = (action: string, label: string, style: number): DiscordComponent => ({
@@ -741,7 +741,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   });
 
   const leaving =
-    seated?.leavingAt != null ? ` · ETA <t:${Math.floor(seated.leavingAt / 1000)}:R>` : "";
+    seated?.leavingAt != null ? ` · leaving <t:${Math.floor(seated.leavingAt / 1000)}:R>` : "";
   const where = seated
     ? `currently on **${seated.index + 1} · ${seated.label}**${leaving}`
     : offered
@@ -1159,7 +1159,7 @@ export function buildDiscordHelpText(): string {
     "**Party Leader controls**",
     "• On the board: **↑ Offer #1**, **+ Add** (in-game guests), **Manage Players** (seat, queue, pass Leader, remove), **📌 Bump**.",
     "• **Map Settings:** edit channel (1–40) or spots, pass leadership or step down, bump or end the map.",
-    "• **⏰ Set ETA:** seated players can share when they're leaving (Leader/Mods can set it for anyone seated).",
+    "• **⏰ Leaving in~:** seated players can share when they're leaving (Leader/Mods can set it for anyone seated).",
     "• The Leader stays Leader even after leaving their spot or the queue.",
     "• **Leader AFK?** A seated player uses **Map Settings → Request Leadership** (60s unless the Leader keeps it).",
     "• **🌐 Open in Web:** drag-and-drop buddies, move pins, add one-line spot notes (like `Rec. Lv 55+`).",

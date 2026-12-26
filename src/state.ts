@@ -1664,7 +1664,7 @@ export function closeRoom(
   return { ok: true, state: next, visualChanged: false, reply: "Ended the map queue." };
 }
 
-export const ETA_FORBIDDEN_ERROR = "Only the seated player, Leader, or a Mod can set a leaving ETA.";
+export const ETA_FORBIDDEN_ERROR = "Only the seated player, Leader, or a Mod can set a leave time.";
 
 /** Short static countdown for places where Discord timestamps do not render. */
 export function formatLeavingIn(leavingAt: number, now: number): string {
@@ -1704,7 +1704,7 @@ export function setSpotEta(
   }
   const clear = minutes === null || minutes === 0;
   if (!clear && !(Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_ETA_MINUTES)) {
-    return { ok: false, error: `ETA must be 1–${MAX_ETA_MINUTES} minutes (or clear).` };
+    return { ok: false, error: `Leave time must be 1–${MAX_ETA_MINUTES} minutes (or clear).` };
   }
 
   const next = cloneState(state);
@@ -1717,8 +1717,8 @@ export function setSpotEta(
     state: next,
     visualChanged: false,
     reply: nextSpot.leavingAt
-      ? `Set leaving ETA for ${who}: leaving <t:${Math.floor(nextSpot.leavingAt / 1000)}:R>.`
-      : `Cleared leaving ETA for ${who}.`
+      ? `Set leave time for ${who}: leaving <t:${Math.floor(nextSpot.leavingAt / 1000)}:R>.`
+      : `Cleared leave time for ${who}.`
   };
 }
 

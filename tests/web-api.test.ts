@@ -1263,7 +1263,7 @@ describe("web leaving ETA", () => {
     const own = await act({ spotIndex: 1, minutes: 30 }, beta);
     expect(own.status).toBe(200);
     expect(own.body.state.spots[1].leavingAt).toBeGreaterThan(Date.now());
-    expect(own.body.reply).toBe(`Set leaving ETA for **${own.body.state.spots[1].label}** (**Beta**): leaving in ~30m.`);
+    expect(own.body.reply).toBe(`Set leave time for **${own.body.state.spots[1].label}** (**Beta**): leaving in ~30m.`);
     const denied = await act({ spotIndex: 0, minutes: 30 }, beta);
     expect(denied.status).toBe(403);
     expect(denied.body.reply).toContain("Only the seated player");
