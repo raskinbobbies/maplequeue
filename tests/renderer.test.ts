@@ -848,3 +848,85 @@ describe("tight mobile-first canvas", () => {
     });
   });
 });
+
+describe("spot waiter names", () => {
+  type Rect = [number, number, number, number];
+  const hit = (a: Rect, b: Rect) =>
+    a[0] < b[0] + b[2] - 0.2 && b[0] < a[0] + a[2] - 0.2 && a[1] < b[1] + b[3] - 0.2 && b[1] < a[1] + a[3] - 0.2;
+  const named = (n: number, ign = `WWWWWWWWWW${n}`): UserRef => ({ ...u(`80000000000000${1000 + n}`, ign), ign, verified: true });
+
+  const roomWithWaiters = (slug: string, count: number): RoomState => {
+    const preset = resolvePreset(slug)!;
+    const room = busyRoom(slug);
+    const spots =
+      count === preset.spots.length
+        ? preset.spots
+        : parseCustomPlatforms(Array.from({ length: count }, (_, i) => `Top ${i + 1}`).join(", "), preset);
+    room.spots = spots.map((p, index) => ({ ...p, index, occupant: named(10 + index), seatedAt: 1000, pendingOffer: null }));
+    // Three waiters per spot: two chips and a "+1"
+    room.queue = Array.from({ length: count * 3 }, (_, i) => ({ user: named(20 + i), joinedAt: i, preferredSpots: [i % count] }));
+    return room;
+  };
+
+  it.each(PRESET_SLUGS.flatMap((slug) => [4, 5, 8].map((count) => [slug, count] as const)))(
+    "keeps waiter chips and 12-character names clear on %s with %i spots",
+    (slug, count) => {
+      const svg = buildTacticalCardSvg(roomWithWaiters(slug, count), new Map(), {});
+      const map = svg.slice(svg.indexOf('id="map-spots"'), svg.indexOf('id="queue-dock"'));
+      const [sx, sy, sw, sh] = /<clipPath id="stageClip"><rect x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"/
+        .exec(svg)!
+        .slice(1)
+        .map(Number) as Rect;
+
+      const names = Array.from(
+        map.matchAll(/data-waiter-name="(\w{12})"><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/g),
+        (m) => m.slice(2).map(Number) as Rect
+      );
+      // Every chip is named; only the fullest 8-spot boards may fold one spot's chips into "+N"
+      const chips = map.match(/data-rank="/g)!.length;
+      expect(names).toHaveLength(chips);
+      expect(chips).toBeGreaterThanOrEqual(count === 8 ? count * 2 - 1 : count * 2);
+      const avatars = Array.from(svg.matchAll(/<clipPath id="swav-[\d-]+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g), (m) => {
+        const [cx, cy, r] = m.slice(1).map(Number) as [number, number, number];
+        return [cx - r, cy - r, r * 2, r * 2] as Rect;
+      });
+      const overflow = Array.from(
+        map.matchAll(/data-overflow="\d+"><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/g),
+        (m) => m.slice(1).map(Number) as Rect
+      );
+      const tav = Array.from(svg.matchAll(/<clipPath id="tav-\d+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g), (m) => {
+        const [cx, cy, r] = m.slice(1).map(Number) as [number, number, number];
+        return [cx - r, cy - r, r * 2, r * 2] as Rect;
+      });
+      const pills = Array.from(map.matchAll(/data-box="[^"]+">\s*<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/g), (m) =>
+        m.slice(1).map(Number) as Rect
+      );
+      expect(pills).toHaveLength(count);
+
+      const parts = [...names, ...avatars, ...overflow];
+      for (const [x, y, w, h] of parts) {
+        expect(x).toBeGreaterThanOrEqual(sx);
+        expect(y).toBeGreaterThanOrEqual(sy);
+        expect(x + w).toBeLessThanOrEqual(sx + sw);
+        expect(y + h).toBeLessThanOrEqual(sy + sh);
+        for (const other of [...pills, ...tav]) expect(hit([x, y, w, h], other)).toBe(false);
+      }
+      for (const group of [names, avatars]) {
+        group.forEach((a, i) => group.slice(i + 1).forEach((b) => expect(hit(a, b)).toBe(false)));
+      }
+      for (const o of overflow) for (const other of [...names, ...avatars]) expect(hit(o, other)).toBe(false);
+    }
+  );
+
+  it("names each chip with the IGN, falls back for non-ASCII names and renders at 2x", async () => {
+    const room = roomWithWaiters("rotting2", 4);
+    room.queue = [
+      { user: named(1, "SpotFan"), joinedAt: 1, preferredSpots: [0] },
+      { user: named(2, "ไทย"), joinedAt: 2, preferredSpots: [0] }
+    ];
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+    expect(svg).toContain('data-waiter-name="SPOTFAN"');
+    expect(svg).toContain('data-waiter-name="PLAYER"');
+    expect(readPngSize(await renderTacticalCardPng(room, new Map(), {}))).toEqual({ width: 960, height: 1040 });
+  });
+});
