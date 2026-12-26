@@ -1,3 +1,5 @@
+import { MAX_SPOT_NOTE } from "./types.ts";
+
 const MAX_TIMESTAMP_SKEW_SEC = 300;
 const HEX_RE = /^[0-9a-f]+$/i;
 const AVATAR_HASH_RE = /^(a_)?[0-9a-f]{16,64}$/i;
@@ -135,6 +137,17 @@ export function sanitizeLabel(input: string, maxLen: number): string {
     .replace(/\s+/g, " ")
     .trim();
   return truncateCodePoints(cleaned, maxLen).trim();
+}
+
+/** Single-line spot note: whitespace collapsed, control/bidi chars stripped, blank -> null. */
+export function sanitizeNote(input: unknown, maxLen: number = MAX_SPOT_NOTE): string | null {
+  if (typeof input !== "string") return null;
+  const cleaned = input
+    .replace(/\s+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  return truncateCodePoints(cleaned, maxLen).trim() || null;
 }
 
 export function validateAvatarHash(hash?: string | null): string | null {

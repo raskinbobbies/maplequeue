@@ -3,7 +3,7 @@ import { MAX_CHANNEL } from "./types.ts";
 import { MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import { MAP_PNG_ASSETS } from "./map-assets.ts";
 import { lookupClassicRankCharacter, IGN_RE } from "./classicrank.ts";
-import { sanitizeLabel } from "./discord-security.ts";
+import { sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
   canManageRoom,
   opaqueRoomUserId,
@@ -1319,7 +1319,10 @@ export async function handleWebApiRequest(
           spots: body.spots.map((s, idx) => ({
             label: sanitizeLabel(String(s.label ?? ""), 24) || `Spot ${idx + 1}`,
             x: Math.max(0.05, Math.min(0.95, Number(s.x))),
-            y: Math.max(0.05, Math.min(0.95, Number(s.y)))
+            y: Math.max(0.05, Math.min(0.95, Number(s.y))),
+            ...(typeof s.note === "string" || s.note === null
+              ? { note: sanitizeNote(s.note) }
+              : {})
           })),
           actorId: actor.id,
           isMod

@@ -1,6 +1,6 @@
 import type { PresetSpot, RoomState, UserRef, World } from "./types.ts";
 import { MAX_CHANNEL, MAX_QUEUE, MAX_SPOTS, MAX_VISUAL_QUEUE, OFFER_TTL_MS, ROOM_TTL_MS } from "./types.ts";
-import { isGuestUserId, sanitizeLabel, validateAvatarHash } from "./discord-security.ts";
+import { isGuestUserId, sanitizeLabel, sanitizeNote, validateAvatarHash } from "./discord-security.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
 
 export interface MutationResult {
@@ -281,6 +281,7 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
       label: s.label,
       x: s.x,
       y: s.y,
+      note: s.note ?? null,
       occupant: s.occupant ? sanitizeWebUser(state, s.occupant) : null,
       seatedAt: s.seatedAt,
       pendingOffer: s.pendingOffer
@@ -334,6 +335,7 @@ export function createRoom(input: CreateRoomInput): RoomState {
       label: sanitizeLabel(s.label, 24) || `Spot ${idx + 1}`,
       x: s.x,
       y: s.y,
+      note: sanitizeNote(s.note),
       occupant: idx === 0 ? creator : null,
       seatedAt: idx === 0 ? input.now : null,
       pendingOffer: null
@@ -1166,6 +1168,8 @@ export function editSpots(
       label: sanitizeLabel(s.label, 24) || `Spot ${idx + 1}`,
       x: Math.max(0.05, Math.min(0.95, Number(s.x.toFixed(3)))),
       y: Math.max(0.05, Math.min(0.95, Number(s.y.toFixed(3)))),
+      // Omitted note (pin-only saves, legacy callers) keeps the existing one
+      note: s.note === undefined ? (prev?.note ?? null) : sanitizeNote(s.note),
       occupant: prev?.occupant ?? null,
       seatedAt: prev?.seatedAt ?? null,
       pendingOffer: prev?.pendingOffer ?? null
@@ -1179,11 +1183,18 @@ export function editSpots(
       delete entry.preferredSpots;
     }
   }
-  bumpRevision(next, now, true);
+  // Notes are card text only, so they never force a minimap re-render
+  const visualChanged =
+    next.spots.length !== state.spots.length ||
+    next.spots.some((s, i) => {
+      const prev = state.spots[i]!;
+      return s.label !== prev.label || s.x !== prev.x || s.y !== prev.y;
+    });
+  bumpRevision(next, now, visualChanged);
   return {
     ok: true,
     state: next,
-    visualChanged: true,
+    visualChanged,
     reply: `Updated **${next.spots.length}** platform spots and pin positions.`
   };
 }
