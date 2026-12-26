@@ -303,6 +303,8 @@ function normalizeRoomState(raw: RoomState): RoomState {
   return normalized;
 }
 
+const MAX_WEB_OWNERS_PER_IGN = 5;
+
 export class MapRoomDO extends DurableObject<Env> {
   private syncInFlight = false;
   private syncDirty = false;
@@ -408,6 +410,14 @@ export class MapRoomDO extends DurableObject<Env> {
           verified_at INTEGER NOT NULL,
           PRIMARY KEY (ign_lower, world)
         );
+        CREATE TABLE IF NOT EXISTS verified_ign_owners (
+          ign_lower TEXT NOT NULL,
+          world TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          ign TEXT NOT NULL,
+          verified_at INTEGER NOT NULL,
+          PRIMARY KEY (ign_lower, world, owner_id)
+        );
         CREATE TABLE IF NOT EXISTS verify_challenges (
           owner_id TEXT NOT NULL,
           ign_lower TEXT NOT NULL,
@@ -419,6 +429,16 @@ export class MapRoomDO extends DurableObject<Env> {
           PRIMARY KEY (owner_id, ign_lower, world)
         );
       `);
+
+      // Move single-owner passes into the multi-owner table. Emptying the old table
+      // makes this run once, so a released owner can never come back.
+      ctx.storage.transactionSync(() => {
+        ctx.storage.sql.exec(
+          `INSERT OR IGNORE INTO verified_ign_owners (ign_lower, world, owner_id, ign, verified_at)
+           SELECT ign_lower, world, owner_id, ign, verified_at FROM verified_igns`
+        );
+        ctx.storage.sql.exec("DELETE FROM verified_igns");
+      });
 
       // Migrate PR 1 pending_edits schema (payload_json -> state_json + legacy_payload_json)
       // while preserving ALL historical pending rows (including older rooms' close retries)
@@ -1387,6 +1407,26 @@ export class MapRoomDO extends DurableObject<Env> {
     }
   }
 
+  /** Prune expired passes and return the live ones, newest first. */
+  private verifiedOwnerRows(
+    ignLower: string,
+    world: string
+  ): Array<{ ign: string; owner_id: string; verified_at: number }> {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM verified_ign_owners WHERE ign_lower = ? AND world = ? AND verified_at <= ?",
+      ignLower,
+      world,
+      Date.now() - VERIFIED_PASS_TTL_MS
+    );
+    return this.ctx.storage.sql
+      .exec<{ ign: string; owner_id: string; verified_at: number }>(
+        "SELECT ign, owner_id, verified_at FROM verified_ign_owners WHERE ign_lower = ? AND world = ? ORDER BY verified_at DESC, rowid DESC",
+        ignLower,
+        world
+      )
+      .toArray();
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/ws" && request.method === "GET") {
@@ -1567,29 +1607,16 @@ export class MapRoomDO extends DurableObject<Env> {
       const ign = (url.searchParams.get("ign") ?? "").trim();
       const world = (url.searchParams.get("world") ?? "Windia") === "Zenith" ? "Zenith" : "Windia";
       if (!ign) return Response.json({ record: null });
-      const rows = this.ctx.storage.sql
-        .exec<{ ign: string; world: string; owner_id: string; verified_at: number }>(
-          "SELECT ign, world, owner_id, verified_at FROM verified_igns WHERE ign_lower = ? AND world = ? LIMIT 1",
-          ign.toLowerCase(),
-          world
-        )
-        .toArray();
-      const r = rows[0];
-      if (r && r.verified_at + VERIFIED_PASS_TTL_MS <= Date.now()) {
-        this.ctx.storage.sql.exec(
-          "DELETE FROM verified_igns WHERE ign_lower = ? AND world = ?",
-          ign.toLowerCase(),
-          world
-        );
-        return Response.json({ record: null });
-      }
+      const rows = this.verifiedOwnerRows(ign.toLowerCase(), world);
+      const latest = rows[0];
       return Response.json({
-        record: r
+        record: latest
           ? {
-              ign: r.ign,
-              world: r.world === "Zenith" ? "Zenith" : "Windia",
-              ownerId: r.owner_id,
-              verifiedAt: r.verified_at
+              ign: latest.ign,
+              world,
+              ownerId: latest.owner_id,
+              ownerIds: rows.map((r) => r.owner_id),
+              verifiedAt: latest.verified_at
             }
           : null
       });
@@ -1607,37 +1634,52 @@ export class MapRoomDO extends DurableObject<Env> {
       const ownerId = String(b?.ownerId ?? "").trim();
       if (!ign || !ownerId) return new Response("Invalid verified IGN", { status: 400 });
       const ignLower = ign.toLowerCase();
-      const now = Date.now();
-      const existing = this.ctx.storage.sql
-        .exec<{ owner_id: string; verified_at: number }>(
-          "SELECT owner_id, verified_at FROM verified_igns WHERE ign_lower = ? AND world = ? LIMIT 1",
+      const verifiedAt = typeof b.verifiedAt === "number" ? b.verifiedAt : Date.now();
+      // Callers only claim after the player proved control of the character
+      this.ctx.storage.transactionSync(() => {
+        this.verifiedOwnerRows(ignLower, world);
+        if (b.force) {
+          this.ctx.storage.sql.exec(
+            "DELETE FROM verified_ign_owners WHERE ign_lower = ? AND world = ?",
+            ignLower,
+            world
+          );
+        } else if (ownerId.startsWith("discord:")) {
+          this.ctx.storage.sql.exec(
+            "DELETE FROM verified_ign_owners WHERE ign_lower = ? AND world = ? AND owner_id LIKE 'discord:%' AND owner_id != ?",
+            ignLower,
+            world,
+            ownerId
+          );
+        }
+        this.ctx.storage.sql.exec(
+          `INSERT INTO verified_ign_owners (ign_lower, world, owner_id, ign, verified_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(ign_lower, world, owner_id) DO UPDATE SET
+             ign = excluded.ign,
+             verified_at = excluded.verified_at`,
           ignLower,
-          world
-        )
-        .toArray()[0];
-      const existingActive =
-        existing && existing.verified_at + VERIFIED_PASS_TTL_MS > now;
-      if (existingActive && existing.owner_id !== ownerId && !b.force) {
-        return Response.json(
-          { ok: false, error: "IGN is already verified by another player." },
-          { status: 409 }
+          world,
+          ownerId,
+          ign,
+          verifiedAt
         );
-      }
-      const verifiedAt = typeof b.verifiedAt === "number" ? b.verifiedAt : now;
-      this.ctx.storage.sql.exec(
-        `INSERT INTO verified_igns (ign_lower, world, ign, owner_id, verified_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(ign_lower, world) DO UPDATE SET
-           ign = excluded.ign,
-           owner_id = excluded.owner_id,
-           verified_at = excluded.verified_at`,
-        ignLower,
-        world,
-        ign,
-        ownerId,
-        verifiedAt
-      );
-      return Response.json({ ok: true, record: { ign, world, ownerId, verifiedAt } });
+        if (ownerId.startsWith("web:")) {
+          const others = this.verifiedOwnerRows(ignLower, world).filter(
+            (r) => r.owner_id.startsWith("web:") && r.owner_id !== ownerId
+          );
+          for (const evicted of others.slice(MAX_WEB_OWNERS_PER_IGN - 1)) {
+            this.ctx.storage.sql.exec(
+              "DELETE FROM verified_ign_owners WHERE ign_lower = ? AND world = ? AND owner_id = ?",
+              ignLower,
+              world,
+              evicted.owner_id
+            );
+          }
+        }
+      });
+      const ownerIds = this.verifiedOwnerRows(ignLower, world).map((r) => r.owner_id);
+      return Response.json({ ok: true, record: { ign, world, ownerId, ownerIds, verifiedAt } });
     }
     if (url.pathname === "/verified-ign" && request.method === "DELETE") {
       const ign = (url.searchParams.get("ign") ?? "").trim();
@@ -1647,7 +1689,7 @@ export class MapRoomDO extends DurableObject<Env> {
       const all = url.searchParams.get("all") === "1";
       if (all && ownerId) {
         this.ctx.storage.sql.exec(
-          "DELETE FROM verified_igns WHERE owner_id = ?",
+          "DELETE FROM verified_ign_owners WHERE owner_id = ?",
           ownerId
         );
         return Response.json({ ok: true });
@@ -1655,13 +1697,13 @@ export class MapRoomDO extends DurableObject<Env> {
       if (!ign) return new Response("Missing ign", { status: 400 });
       if (force) {
         this.ctx.storage.sql.exec(
-          "DELETE FROM verified_igns WHERE ign_lower = ? AND world = ?",
+          "DELETE FROM verified_ign_owners WHERE ign_lower = ? AND world = ?",
           ign.toLowerCase(),
           world
         );
       } else if (ownerId) {
         this.ctx.storage.sql.exec(
-          "DELETE FROM verified_igns WHERE ign_lower = ? AND world = ? AND owner_id = ?",
+          "DELETE FROM verified_ign_owners WHERE ign_lower = ? AND world = ? AND owner_id = ?",
           ign.toLowerCase(),
           world,
           ownerId

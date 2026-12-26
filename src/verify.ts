@@ -21,8 +21,19 @@ export type VerifyImageMime = "image/png" | "image/jpeg" | "image/webp";
 export interface VerifiedIgnRecord {
   ign: string;
   world: World;
+  /** Most recent owner; prefer isVerifiedOwner() for ownership checks. */
   ownerId: string;
+  /** Every account or browser that has proven it controls this character. */
+  ownerIds: string[];
   verifiedAt: number;
+}
+
+export function isVerifiedOwner(
+  rec: VerifiedIgnRecord | null | undefined,
+  ownerId: string
+): boolean {
+  if (!rec) return false;
+  return Array.isArray(rec.ownerIds) ? rec.ownerIds.includes(ownerId) : rec.ownerId === ownerId;
 }
 
 export interface VerifyChallenge {

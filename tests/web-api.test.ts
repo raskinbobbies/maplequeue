@@ -617,7 +617,12 @@ describe("MapleLounge ClassicRank whisper verification API", () => {
     expect(instant.body).toMatchObject({ status: "verified", via: "classicrank", ign: "Alpha" });
     expect(instant.body.verifiedToken).toBeTruthy();
 
-    expect((await post("start", { ...who, ownerId: "web:someoneelse" })).status).toBe(409);
+    // An IGN verified elsewhere can still be proven by whisper
+    upstream.start = () => Response.json({ data: record() }, { status: 201 });
+    expect(await post("start", { ...who, ownerId: "web:someoneelse" })).toMatchObject({
+      status: 200,
+      body: { status: "pending", code }
+    });
   });
 
   it("rejects web callers posing as a Discord owner and reports a missing Scanner", async () => {

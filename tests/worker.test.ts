@@ -1230,7 +1230,7 @@ describe("Discord ClassicRank verification", () => {
       Response.json({ data: { status: "verified", name: "Alpha", world: "windia", ref: "discord:99" } });
     await press("check");
     await press("swap");
-    expect(edits.at(-1)?.content).toContain("doesn't match your linked character");
+    expect(edits.at(-1)?.content).toContain("doesn't belong to your check");
     expect(claims.size).toBe(0);
     expect(calls.some((c) => c.endsWith("/swap"))).toBe(false);
   });

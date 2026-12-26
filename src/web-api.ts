@@ -23,6 +23,7 @@ import {
   serializeRoomForWeb
 } from "./state.ts";
 import {
+  isVerifiedOwner,
   signVerifiedIgnToken,
   VERIFIED_PASS_TTL_MS,
   verifyVerifiedIgnToken,
@@ -362,7 +363,7 @@ async function resolveWebIgnOwnership(
   const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
   if (
     tok &&
-    tok.ownerId === rec.ownerId &&
+    isVerifiedOwner(rec, tok.ownerId) &&
     tok.world === rec.world &&
     tok.ign.toLowerCase() === rec.ign.toLowerCase()
   ) {
@@ -766,7 +767,7 @@ export async function handleWebApiRequest(
     const ownedByCaller = Boolean(
       rec &&
         tok &&
-        tok.ownerId === rec.ownerId &&
+        isVerifiedOwner(rec, tok.ownerId) &&
         tok.world === rec.world &&
         tok.ign.toLowerCase() === rec.ign.toLowerCase()
     );
@@ -801,14 +802,6 @@ export async function handleWebApiRequest(
       return verifyFailure(request, { ok: false, reason: "unavailable" }, world);
     }
     const lookedUp = lookup.ok ? lookup.character.ign : ign;
-    const existing = await lookupVerifiedIgn(env, lookedUp, world);
-    if (existing && existing.ownerId !== ownerId) {
-      return jsonWithCors(
-        request,
-        { ok: false, error: `${lookedUp} (${world}) is already ✓ Verified by another player.` },
-        409
-      );
-    }
     const ref = newVerifyRef();
     const started = await startClassicRankVerify({ world, name: lookedUp, ref }, env.CLASSICRANK_API_KEY);
     if (!started.ok) {

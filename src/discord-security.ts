@@ -224,8 +224,13 @@ export function parseCustomId(raw?: string): ParsedCustomId | null {
   const arg = parts[3];
   if (!roomId || !action || !/^[a-z0-9_-]{1,24}$/i.test(roomId)) return null;
 
-  // Verification buttons: mq:verify:check|swap:<ClassicRank code>
+  // Verification buttons: mq:verify:check|swap:<ClassicRank code>, mq:verify:claim:<w|z>_<IGN>
   if (roomId === "verify") {
+    if (action === "claim") {
+      return parts.length === 4 && arg && /^[wz]_[A-Za-z0-9]{2,13}$/.test(arg)
+        ? { roomId, action, arg }
+        : null;
+    }
     if ((action !== "check" && action !== "swap") || !arg || !VERIFY_CODE_RE.test(arg)) return null;
     return { roomId, action, arg };
   }

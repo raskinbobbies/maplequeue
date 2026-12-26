@@ -123,6 +123,12 @@ describe("discord-security", () => {
     expect(parseCustomId("mq:verify:check:../x")).toBeNull();
     expect(parseCustomId("mq:verify:check:LOUNGE")).toBeNull();
     expect(parseCustomId("mq:verify:join")).toBeNull();
+    for (const arg of ["w_raskinrobbi", "z_Ab"]) {
+      expect(parseCustomId(`mq:verify:claim:${arg}`)).toEqual({ roomId: "verify", action: "claim", arg });
+    }
+    for (const arg of ["", "w_a", "x_raskinrobbi", "w_has space", "w_fourteenchars1", "w_ab:cd", "LOUNGE-ABC123"]) {
+      expect(parseCustomId(`mq:verify:claim:${arg}`)).toBeNull();
+    }
     expect(parseCustomId("mq:1234567890:check:LOUNGE-ABC123")).toBeNull();
   });
 });

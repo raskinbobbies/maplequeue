@@ -1,10 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { clearClassicRankCache } from "../src/classicrank.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   detectImageMime,
   evaluateVisionPayload,
   generateVerifyCode,
   isAllowedDiscordAttachmentUrl,
   parseBase64DataUrl,
+  isVerifiedOwner,
   signVerifiedIgnToken,
   verifyScreenshotWithGemini,
   verifyVerifiedIgnToken
@@ -17,6 +19,8 @@ const TINY_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 const TINY_PNG_URI = `data:image/png;base64,${TINY_PNG_B64}`;
 const TINY_PNG_BYTES = Uint8Array.from(atob(TINY_PNG_B64), (c) => c.charCodeAt(0));
+
+import { createRoomNamespace } from "./shims/sqlite-state.ts";
 
 describe("speech-bubble IGN verification & 1-to-1 lock", () => {
   it("validates codes, image MIME types, Discord attachment hosts, vision rules, and HMAC tokens", async () => {
@@ -334,5 +338,206 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe("verified IGN co-ownership across Web and Discord", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearClassicRankCache();
+  });
+
+  const code = "LOUNGE-ABC123";
+  type Reply = { content: string; components?: unknown[] };
+
+  async function setup() {
+    const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const env = {
+      DISCORD_PUBLIC_KEY: hex((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer),
+      DISCORD_BOT_TOKEN: "test-token",
+      DISCORD_APPLICATION_ID: "app1",
+      CLASSICRANK_API_KEY: "cr-key"
+    } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+
+    const state = { discordVerified: [] as unknown[], ref: "", whispered: false };
+    const edits: Reply[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/webhooks/")) {
+        edits.push(JSON.parse(String(init?.body)) as Reply);
+        return Response.json({ id: "m1" });
+      }
+      if (url.includes("/api/v1/characters/")) {
+        return Response.json({ data: { world: "windia", name: "Alpha", photo: "https://classicrank.com/photos/1.png" } });
+      }
+      if (url.includes("/verify/discord/")) return Response.json({ data: state.discordVerified });
+      if (url.endsWith("/verify")) state.ref = (JSON.parse(String(init?.body)) as { ref: string }).ref;
+      return Response.json({
+        data: {
+          status: state.whispered ? "verified" : "pending",
+          code,
+          name: "Alpha",
+          world: "windia",
+          ref: state.ref,
+          scanner: "Scanner"
+        }
+      });
+    }) as unknown as typeof fetch;
+
+    const bg: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => bg.push(p) } as unknown as ExecutionContext;
+    const send = async (type: number, data: unknown) => {
+      const body = JSON.stringify({
+        id: `i${Math.random()}`,
+        type,
+        token: "tok",
+        guild_id: "g1",
+        channel_id: "c1",
+        member: { user: { id: "42", username: "Tester" }, permissions: "0" },
+        data
+      });
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = await crypto.subtle.sign("Ed25519", kp.privateKey, new TextEncoder().encode(timestamp + body));
+      await worker.fetch(
+        new Request("https://queue.maplelounge.app/interactions", {
+          method: "POST",
+          headers: { "X-Signature-Ed25519": hex(signature), "X-Signature-Timestamp": timestamp },
+          body
+        }),
+        env,
+        ctx
+      );
+      await Promise.all(bg.splice(0));
+      return edits.at(-1)!;
+    };
+    const slash = (name: string, options: unknown[] = []) =>
+      send(2, { name: "map", options: [{ name, type: 1, options }] });
+    const link = () => slash("ign", [{ name: "name", type: 3, value: "Alpha" }]);
+    const modal = () =>
+      send(5, {
+        custom_id: "mq:launcher:ign_modal",
+        components: [
+          { type: 1, components: [{ type: 4, custom_id: "ign", value: "Alpha" }] },
+          { type: 1, components: [{ type: 4, custom_id: "world", value: "Windia" }] }
+        ]
+      });
+    const press = (custom_id: string) => send(3, { custom_id });
+
+    const web = async (path: string, body: unknown) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/verify/${path}`, {
+          method: "POST",
+          body: JSON.stringify(body)
+        }),
+        env
+      );
+      return (await res.json()) as Record<string, string>;
+    };
+    /** Verify Alpha on the web by whisper and return the signed pass. */
+    const webVerify = async (ownerId: string) => {
+      const who = { ownerId, ign: "Alpha", world: "Windia" };
+      state.whispered = false;
+      const started = await web("start", who);
+      expect(started.status).toBe("pending");
+      state.whispered = true;
+      const done = await web("poll", { ...who, code, checkToken: started.checkToken });
+      state.whispered = false;
+      expect(done.status).toBe("verified");
+      return done.verifiedToken!;
+    };
+    const owners = async () => {
+      const res = await env.MAP_ROOMS.get("global:web_directory" as never).fetch(
+        "https://room.internal/verified-ign?ign=alpha&world=Windia"
+      );
+      const data = (await res.json()) as { record: { ownerIds: string[] } | null };
+      return data.record?.ownerIds.sort() ?? [];
+    };
+    const profile = async () => {
+      const res = await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile?userId=42");
+      return ((await res.json()) as { profile: { verified?: boolean } | null }).profile;
+    };
+    return { env, state, slash, link, modal, press, web, webVerify, owners, profile };
+  }
+
+  it("auto-verifies Discord on a web-verified IGN, and each side releases independently", async () => {
+    const { state, link, slash, web, webVerify, owners, profile } = await setup();
+    const token = await webVerify("web:one");
+    state.discordVerified = [{ name: "Alpha", world: "windia" }];
+    expect((await link()).content).toContain("✓ Auto-verified via ClassicRank!");
+    expect((await profile())?.verified).toBe(true);
+    expect(await owners()).toEqual(["discord:42", "web:one"]);
+
+    await web("release", { verifiedToken: token });
+    expect(await owners()).toEqual(["discord:42"]);
+    await webVerify("web:one");
+    await slash("deletedata");
+    expect(await owners()).toEqual(["web:one"]);
+  });
+
+  it("lets a second browser verify a Discord-verified IGN, while strangers stay blocked", async () => {
+    const { env, state, link, webVerify, owners } = await setup();
+    state.discordVerified = [{ name: "Alpha", world: "windia" }];
+    await link();
+    const token = await webVerify("web:two");
+    expect(await owners()).toEqual(["discord:42", "web:two"]);
+    const status = await worker.fetch(
+      new Request("https://queue.maplelounge.app/api/web/verify/status?ign=Alpha&world=Windia", {
+        headers: { Authorization: `Bearer ${token}` }
+      }),
+      env
+    );
+    expect(await status.json()).toMatchObject({ verified: true, ownedByCaller: true });
+
+    const open = async (verifiedToken?: string) =>
+      (
+        await worker.fetch(
+          new Request("https://queue.maplelounge.app/api/web/rooms", {
+            method: "POST",
+            body: JSON.stringify({
+              mapSlug: "rotting2",
+              ch: 1,
+              world: "Windia",
+              creator: { id: "web_x", ign: "Alpha", verifiedToken }
+            })
+          }),
+          env
+        )
+      ).status;
+    expect(await open()).toBe(403);
+    expect(await open(token)).toBe(201);
+  });
+
+  it.each(["slash", "modal"] as const)(
+    "offers Verify & Link from %s, then links through the whisper check",
+    async (via) => {
+      const { link, modal, press, webVerify, owners, profile, state } = await setup();
+      await webVerify("web:one");
+
+      const blocked = await (via === "slash" ? link() : modal());
+      expect(blocked.content).toContain("✓ Verified");
+      expect(JSON.stringify(blocked.components)).toContain("mq:verify:claim:w_Alpha");
+      expect(await profile()).toBeNull();
+
+      const pending = await press("mq:verify:claim:w_Alpha");
+      expect(JSON.stringify(pending.components)).toContain(`mq:verify:check:${code}`);
+      expect((await press(`mq:verify:swap:${code}`)).content).toContain("in-game whisper");
+      expect(await profile()).toBeNull();
+
+      state.whispered = true;
+      expect((await press(`mq:verify:check:${code}`)).content).toContain("Verified Alpha (Windia)");
+      expect((await profile())?.verified).toBe(true);
+      expect(await owners()).toEqual(["discord:42", "web:one"]);
+    }
+  );
+
+  it("treats any listed owner as an owner and falls back to ownerId", () => {
+    const rec = { ign: "Alpha", world: "Windia" as const, ownerId: "web:b", ownerIds: ["web:b", "discord:1"], verifiedAt: 0 };
+    expect(isVerifiedOwner(rec, "discord:1")).toBe(true);
+    expect(isVerifiedOwner(rec, "discord:2")).toBe(false);
+    expect(isVerifiedOwner({ ...rec, ownerIds: undefined as never }, "web:b")).toBe(true);
+    expect(isVerifiedOwner(null, "web:b")).toBe(false);
   });
 });

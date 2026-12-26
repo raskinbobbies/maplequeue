@@ -51,6 +51,7 @@ import {
   type ClassicRankVerification,
   type ClassicRankVerifyFailure
 } from "./classicrank.ts";
+import { isVerifiedOwner } from "./verify.ts";
 import {
   EDITOR_TOKEN_TTL_MS,
   editorHeaders,
@@ -77,11 +78,12 @@ import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export { MapRoomDO } from "./room-do.ts";
 
-function ephemeralReply(content: string): Response {
+function ephemeralReply(content: string, components?: unknown[]): Response {
   return Response.json({
     type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
     data: {
       content,
+      ...(components ? { components } : {}),
       flags: DISCORD_EPHEMERAL,
       allowed_mentions: { parse: [] }
     }
@@ -317,7 +319,7 @@ async function handleIgnUpdate(
   baseActor: UserRef,
   rawIgn: string,
   world: World
-): Promise<string> {
+): Promise<VerifyReply & { blocked?: boolean }> {
   const trimmed = rawIgn.trim();
   const roomStub = getRoomStub(env, guildId, channelId);
   const discordOwnerId = `discord:${baseActor.id}`;
@@ -333,38 +335,19 @@ async function handleIgnUpdate(
       interactionId: `${interactionId}:refresh`,
       actor: baseActor
     }).catch(() => {});
-    return "Unlinked your MapleStory IGN. Link an IGN again anytime before joining queues or managing parties.";
+    return {
+      content: "Unlinked your MapleStory IGN. Link an IGN again anytime before joining queues or managing parties."
+    };
   }
 
   const lookup = await lookupClassicRankCharacter(trimmed, world, fetch, env.CLASSICRANK_API_KEY);
   if (!lookup.ok) {
-    switch (lookup.reason) {
-      case "invalid_ign":
-        return "IGN must be 2–13 letters or numbers (no spaces or symbols).";
-      case "not_found":
-        return `Could not find **${sanitizeLabel(trimmed, 16)}** on **${world}** in ClassicRank. Check spelling/world and try again.`;
-      case "no_photo":
-        return `Found **${sanitizeLabel(trimmed, 16)}** on **${world}**, but ClassicRank doesn't have a character portrait for them yet.`;
-      case "rate_limited":
-        return "ClassicRank is temporarily rate-limiting lookups. Please try again in a minute.";
-      default:
-        return "Could not reach ClassicRank right now. Please try again shortly.";
-    }
+    return { content: lookupFailureText(lookup.reason, trimmed, world) };
   }
 
   const c = lookup.character;
   const verifiedRec = await lookupVerifiedIgn(env, c.ign, c.world);
-  if (verifiedRec && verifiedRec.ownerId !== discordOwnerId) {
-    return `**${c.ign}** (${c.world}) is already **✓ Verified** by another player and cannot be claimed.`;
-  }
-  const alreadyOwnedVerified = Boolean(verifiedRec && verifiedRec.ownerId === discordOwnerId);
-
-  if (
-    prevProfile?.verified &&
-    (prevProfile.ign.toLowerCase() !== c.ign.toLowerCase() || prevProfile.world !== c.world)
-  ) {
-    await releaseVerifiedIgn(env, prevProfile.ign, prevProfile.world, discordOwnerId);
-  }
+  const alreadyOwnedVerified = isVerifiedOwner(verifiedRec, discordOwnerId);
 
   let verifiedAt = alreadyOwnedVerified ? verifiedRec!.verifiedAt : null;
   let autoVerified = false;
@@ -380,6 +363,18 @@ async function handleIgnUpdate(
     }
   }
   const verified = alreadyOwnedVerified || autoVerified;
+
+  // Never link an unproven profile to a verified character
+  if (verifiedRec && !verified) {
+    return blockedLinkReply(env, c.ign, c.world);
+  }
+
+  if (
+    prevProfile?.verified &&
+    (prevProfile.ign.toLowerCase() !== c.ign.toLowerCase() || prevProfile.world !== c.world)
+  ) {
+    await releaseVerifiedIgn(env, prevProfile.ign, prevProfile.world, discordOwnerId);
+  }
 
   await saveUserProfile(env, guildId, {
     userId: baseActor.id,
@@ -414,7 +409,53 @@ async function handleIgnUpdate(
     : alreadyOwnedVerified
       ? " Your **✓ Verified** badge is active!"
       : "\nWant a **✓ Verified** badge and 1-to-1 IGN lock? Run `/map verify` (a quick in-game whisper).";
-  return `Linked **${c.ign}**${meta} · ${c.world}! Your MapleStory character avatar will now show on map boards.${verifyTip}`;
+  return {
+    content: `Linked **${c.ign}**${meta} · ${c.world}! Your MapleStory character avatar will now show on map boards.${verifyTip}`
+  };
+}
+
+function lookupFailureText(
+  reason: Extract<Awaited<ReturnType<typeof lookupClassicRankCharacter>>, { ok: false }>["reason"],
+  ign: string,
+  world: World
+): string {
+  switch (reason) {
+    case "invalid_ign":
+      return "IGN must be 2–13 letters or numbers (no spaces or symbols).";
+    case "not_found":
+      return `Could not find **${sanitizeLabel(ign, 16)}** on **${world}** in ClassicRank. Check spelling/world and try again.`;
+    case "no_photo":
+      return `Found **${sanitizeLabel(ign, 16)}** on **${world}**, but ClassicRank doesn't have a character portrait for them yet.`;
+    case "rate_limited":
+      return "ClassicRank is temporarily rate-limiting lookups. Please try again in a minute.";
+    default:
+      return "Could not reach ClassicRank right now. Please try again shortly.";
+  }
+}
+
+function blockedLinkReply(env: Env, ign: string, world: World): VerifyReply & { blocked: boolean } {
+  const taken = `**${ign}** (${world}) is already **✓ Verified** on another device or account.`;
+  if (!env.CLASSICRANK_API_KEY?.trim()) {
+    return { content: `${taken} It cannot be linked here right now.`, blocked: true };
+  }
+  const label = `✓ Verify & Link ${ign}`;
+  return {
+    content: `${taken} If it's your character, press **${label}** to prove it with a quick in-game whisper.`,
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 3,
+            label,
+            custom_id: buildCustomId("verify", "claim", `${world === "Zenith" ? "z" : "w"}_${ign}`)
+          }
+        ]
+      }
+    ],
+    blocked: true
+  };
 }
 
 interface VerifyReply {
@@ -463,7 +504,15 @@ async function completeDiscordVerification(
   actor: UserRef,
   profile: UserProfile
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  const claimed = await claimVerifiedIgn(env, profile.ign, profile.world, `discord:${actor.id}`);
+  const ownerId = `discord:${actor.id}`;
+  const prev = await fetchUserProfile(env, guildId, actor.id);
+  if (
+    prev?.verified &&
+    (prev.ign.toLowerCase() !== profile.ign.toLowerCase() || prev.world !== profile.world)
+  ) {
+    await releaseVerifiedIgn(env, prev.ign, prev.world, ownerId);
+  }
+  const claimed = await claimVerifiedIgn(env, profile.ign, profile.world, ownerId);
   if (!claimed.ok) return claimed;
   await saveUserProfile(env, guildId, {
     ...profile,
@@ -514,6 +563,70 @@ async function startDiscordVerification(
   };
 }
 
+/** Link the proven character to this Discord user and mark it verified. */
+async function linkProvenCharacter(
+  env: Env,
+  guildId: string,
+  channelId: string,
+  interactionId: string,
+  actor: UserRef,
+  ign: string,
+  world: World
+): Promise<VerifyReply> {
+  let profile = await fetchUserProfile(env, guildId, actor.id);
+  if (profile?.ign?.toLowerCase() !== ign.toLowerCase() || profile.world !== world) {
+    const lookup = await lookupClassicRankCharacter(ign, world, fetch, env.CLASSICRANK_API_KEY);
+    // Keep the buttons so the same check can be retried
+    if (!lookup.ok) return { content: lookupFailureText(lookup.reason, ign, world) };
+    const c = lookup.character;
+    profile = {
+      userId: actor.id,
+      ign: c.ign,
+      world: c.world,
+      job: c.job,
+      level: c.level,
+      photoUrl: c.photoUrl,
+      updatedAt: Date.now()
+    };
+  }
+  const done = await completeDiscordVerification(env, guildId, channelId, interactionId, actor, profile);
+  return {
+    content: done.ok
+      ? `**✓ Verified ${profile.ign} (${profile.world})!** Your IGN is now locked to your account and displays a **✓** badge on boards.`
+      : done.error,
+    components: []
+  };
+}
+
+/** "Verify & Link" on a character that is verified elsewhere; `arg` is <w|z>_<IGN>. */
+async function handleClaimButton(
+  env: Env,
+  guildId: string,
+  channelId: string,
+  interactionId: string,
+  actor: UserRef,
+  arg: string
+): Promise<VerifyReply> {
+  const world: World = arg.startsWith("z_") ? "Zenith" : "Windia";
+  const ign = arg.slice(2);
+  // Omitted components keep the button for a retry
+  const unavailable = { content: "Could not reach ClassicRank right now. Press the button again shortly." };
+  if (!env.CLASSICRANK_API_KEY?.trim()) return unavailable;
+  const started = await startClassicRankVerify(
+    { world, name: ign, ref: `discord:${actor.id}`, discordId: actor.id },
+    env.CLASSICRANK_API_KEY
+  );
+  if (!started.ok) {
+    return started.reason === "no_scanner" ? { content: noScannerText(world) } : unavailable;
+  }
+  const data = started.data;
+  if (data.status === "pending") {
+    return verifyPendingReply(data.name ?? ign, world, data, data.code!);
+  }
+  if (data.status !== "verified") return { content: "That check expired. Press the button again." };
+  return linkProvenCharacter(env, guildId, channelId, interactionId, actor, data.name ?? ign, world);
+}
+
 async function handleVerifyButton(
   env: Env,
   guildId: string,
@@ -524,59 +637,55 @@ async function handleVerifyButton(
   code: string,
   shown: string | undefined
 ): Promise<VerifyReply> {
+  if (action === "claim") {
+    return handleClaimButton(env, guildId, channelId, interactionId, actor, code);
+  }
   const retry = "Could not reach ClassicRank right now. Press the button again shortly.";
   const expired: VerifyReply = {
-    content: "Verification code expired. Run `/map verify` to get a fresh code.",
+    content: "Verification code expired. Run `/map verify` or link your IGN again to get a fresh code.",
     components: []
   };
-  const profile = await fetchUserProfile(env, guildId, actor.id);
-  if (!profile?.ign) {
-    return { content: "Link your IGN with `/map ign`, then run `/map verify`.", components: [] };
-  }
-  const failed = (failure: ClassicRankVerifyFailure): VerifyReply => {
+  const failed = (failure: ClassicRankVerifyFailure, world?: World): VerifyReply => {
     if (failure.reason === "not_found") return expired;
-    const notice = failure.reason === "no_scanner" ? noScannerText(profile.world) : retry;
+    const notice = failure.reason === "no_scanner" && world ? noScannerText(world) : retry;
     return keepInstructions(shown, notice, code);
   };
   const polled = await pollClassicRankVerify(code, env.CLASSICRANK_API_KEY);
   if (!polled.ok) return failed(polled);
   const { data } = polled;
+  const ign = data.name;
   if (
     data.ref !== `discord:${actor.id}` ||
-    data.name?.toLowerCase() !== profile.ign.toLowerCase() ||
-    data.world !== profile.world.toLowerCase()
+    !ign ||
+    !IGN_RE.test(ign) ||
+    (data.world !== "windia" && data.world !== "zenith")
   ) {
     return {
-      content: "That code doesn't match your linked character. Run `/map verify` to start a new check.",
+      content: "That code doesn't belong to your check. Run `/map verify` to start a new one.",
       components: []
     };
   }
+  const world: World = data.world === "zenith" ? "Zenith" : "Windia";
 
   // A swap can find that the check finished or expired meanwhile
   let current = data;
   if (action === "swap" && data.status === "pending") {
     const swapped = await swapClassicRankVerify(code, env.CLASSICRANK_API_KEY);
-    if (!swapped.ok) return failed(swapped);
+    if (!swapped.ok) return failed(swapped, world);
     current = swapped.data;
   }
 
   if (current.status === "expired") return expired;
   if (current.status === "verified") {
-    const done = await completeDiscordVerification(env, guildId, channelId, interactionId, actor, profile);
-    return {
-      content: done.ok
-        ? `**✓ Verified ${profile.ign} (${profile.world})!** Your IGN is now locked to your account and displays a **✓** badge on boards.`
-        : done.error,
-      components: []
-    };
+    return linkProvenCharacter(env, guildId, channelId, interactionId, actor, ign, world);
   }
   if (action === "swap") {
-    return verifyPendingReply(profile.ign, profile.world, current, current.code ?? code);
+    return verifyPendingReply(ign, world, current, current.code ?? code);
   }
   const notice = sanitizeNote(data.heard?.message ?? data.note, 300) ?? "No whisper received yet.";
   // Without a scanner name the instructions cannot be rebuilt
   return data.scanner
-    ? verifyPendingReply(profile.ign, profile.world, data, code, notice)
+    ? verifyPendingReply(ign, world, data, code, notice)
     : keepInstructions(shown, notice, code);
 }
 
@@ -692,14 +801,9 @@ async function handleSlashCommand(
     }
     const ownerId = `discord:${actor.id}`;
     const existingVerified = await lookupVerifiedIgn(env, profile.ign, profile.world);
-    if (existingVerified && existingVerified.ownerId === ownerId) {
+    if (isVerifiedOwner(existingVerified, ownerId)) {
       return ephemeralReply(
         `**${profile.ign}** (${profile.world}) is already **✓ Verified** and locked to your Discord account!`
-      );
-    }
-    if (existingVerified && existingVerified.ownerId !== ownerId) {
-      return ephemeralReply(
-        `**${profile.ign}** (${profile.world}) is already **✓ Verified** by another player.`
       );
     }
 
@@ -730,9 +834,11 @@ async function handleSlashCommand(
       const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
       ctx.waitUntil(
         (async () => {
-          let replyText = "Something went wrong while linking your IGN. Please try again.";
+          let reply: VerifyReply = {
+            content: "Something went wrong while linking your IGN. Please try again."
+          };
           try {
-            replyText = await handleIgnUpdate(
+            reply = await handleIgnUpdate(
               env,
               guildId,
               channelId,
@@ -745,7 +851,7 @@ async function handleSlashCommand(
             console.error("Deferred /map ign failed:", err);
           }
           try {
-            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+            await discord.editInteractionOriginal(appId, interaction.token, reply.content, reply.components);
           } catch (err) {
             console.error("Failed to edit deferred /map ign reply:", err);
           }
@@ -754,9 +860,8 @@ async function handleSlashCommand(
       return deferredEphemeralReply();
     }
 
-    return ephemeralReply(
-      await handleIgnUpdate(env, guildId, channelId, interaction.id, actor, rawName, world)
-    );
+    const reply = await handleIgnUpdate(env, guildId, channelId, interaction.id, actor, rawName, world);
+    return ephemeralReply(reply.content, reply.components);
   }
 
   if (sub.name === "panel") {
@@ -1082,7 +1187,10 @@ async function handleComponent(
       ctx,
       () => handleVerifyButton(env, guildId, channelId, interaction.id, actor, parsed.action, code, shown),
       true,
-      keepInstructions(shown, "Verification failed unexpectedly. Please try again.", code)
+      // A claim button carries no code to repeat back
+      parsed.action === "claim"
+        ? { content: "Verification failed unexpectedly. Please try again." }
+        : keepInstructions(shown, "Verification failed unexpectedly. Please try again.", code)
     );
   }
 
@@ -1518,7 +1626,7 @@ async function handleModalSubmit(
     const autoJoinRoomId = parsed.arg;
     const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
 
-    const linkAndMaybeJoin = async (): Promise<string> => {
+    const linkAndMaybeJoin = async (): Promise<VerifyReply> => {
       const linkReply = await handleIgnUpdate(
         env,
         guildId,
@@ -1528,7 +1636,8 @@ async function handleModalSubmit(
         rawIgn,
         world
       );
-      if (!autoJoinRoomId || !rawIgn) return linkReply;
+      // A blocked link must not auto-join with a previously linked IGN
+      if (!autoJoinRoomId || !rawIgn || linkReply.blocked) return linkReply;
       const linked = await requireLinkedActor(actor, env, guildId);
       if (!linked) return linkReply;
       const roomStub = getRoomStubForId(env, guildId, channelId, autoJoinRoomId);
@@ -1539,7 +1648,7 @@ async function handleModalSubmit(
         actor: linked
       }).catch(() => null);
       if (joinRes?.ok) {
-        return `${linkReply}\n${joinRes.reply}`;
+        return { ...linkReply, content: `${linkReply.content}\n${joinRes.reply}` };
       }
       return linkReply;
     };
@@ -1548,14 +1657,16 @@ async function handleModalSubmit(
       const discord = createDiscordClient(env.DISCORD_BOT_TOKEN);
       ctx.waitUntil(
         (async () => {
-          let replyText = "Something went wrong while linking your IGN. Please try again.";
+          let reply: VerifyReply = {
+            content: "Something went wrong while linking your IGN. Please try again."
+          };
           try {
-            replyText = await linkAndMaybeJoin();
+            reply = await linkAndMaybeJoin();
           } catch (err) {
             console.error("Deferred IGN modal failed:", err);
           }
           try {
-            await discord.editInteractionOriginal(appId, interaction.token, replyText);
+            await discord.editInteractionOriginal(appId, interaction.token, reply.content, reply.components);
           } catch (err) {
             console.error("Failed to edit deferred IGN modal reply:", err);
           }
@@ -1564,7 +1675,8 @@ async function handleModalSubmit(
       return deferredEphemeralReply();
     }
 
-    return ephemeralReply(await linkAndMaybeJoin());
+    const reply = await linkAndMaybeJoin();
+    return ephemeralReply(reply.content, reply.components);
   }
 
   // All non-IGN modals require a linked IGN
