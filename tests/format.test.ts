@@ -112,7 +112,7 @@ describe("format and Discord limits", () => {
       keepAttachmentId: "att-99",
       keepAttachmentFilename: "map-r42.png"
     });
-    expect(kept.attachments).toEqual([{ id: "att-99" }]);
+    expect(kept.attachments).toEqual([{ id: "att-99", filename: "map-r42.png" }]);
     const containerChildren = (kept.components[0]?.components ?? []) as Array<{ type: number }>;
     expect(containerChildren.some((c) => c.type === 12)).toBe(true);
   });

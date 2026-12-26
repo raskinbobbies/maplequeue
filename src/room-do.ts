@@ -360,7 +360,16 @@ const MAX_SYNC_ATTEMPTS = 5;
 const BACKOFF_MS = [2000, 5000, 15000, 30000, 60000, 300000];
 const DISCORD_THREAD_ARCHIVED_CODE = 50083;
 const MAX_MESSAGE_ATTACHMENT_ROWS = 32;
+/** 403 means the channel lacks Attach Files, so retrying on every edit would only spam 403s. */
 const IMAGE_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
+/** Any other rejected upload is likely transient and must not blank the map for long. */
+const IMAGE_TRANSIENT_COOLDOWN_MS = 30 * 1000;
+
+function imageCooldownMs(err: unknown): number {
+  return err instanceof DiscordApiError && err.status === 403
+    ? IMAGE_RETRY_COOLDOWN_MS
+    : IMAGE_TRANSIENT_COOLDOWN_MS;
+}
 
 function isRecoverableImage4xx(err: unknown): boolean {
   return (
@@ -373,9 +382,12 @@ function isRecoverableImage4xx(err: unknown): boolean {
   );
 }
 
-function logImageFallback(err: unknown): void {
+function logImageFallback(
+  err: unknown,
+  context = "Discord image upload rejected; falling back to text-only"
+): void {
   if (!(err instanceof DiscordApiError)) return;
-  console.error("Discord image upload rejected; falling back to text-only:", {
+  console.error(`${context}:`, {
     status: err.status,
     discordCode: err.discordCode,
     body: err.body.slice(0, 300)
@@ -414,6 +426,8 @@ export class MapRoomDO extends DurableObject<Env> {
   private syncInFlight = false;
   private syncDirty = false;
   private stickyBumpRequested = false;
+  /** One-shot: lets a single Bump render through the image cooldown. */
+  private bumpImageRetryRequested = false;
   /** In memory only: an evicted DO starts at 0 and simply checks again. */
   private lastBoardActivityAt = 0;
   private syncPromise: Promise<void> | null = null;
@@ -1232,21 +1246,43 @@ export class MapRoomDO extends DurableObject<Env> {
     payload: DiscordMessagePayload,
     file: FileUpload | undefined,
     hasImagePayload: boolean
-  ): Promise<{ result: DiscordMessageResult; fellBackToTextOnly: boolean }> {
+  ): Promise<{
+    result: DiscordMessageResult;
+    /** The PNG that ended up on the message, if this edit uploaded one. */
+    uploadedFile?: FileUpload;
+    /** Set when the edit fell back to text-only. */
+    imageCooldown?: number;
+  }> {
+    let imageError: unknown;
     try {
       const result = await this.editWithArchivedRecovery(entry, payload, file);
-      return { result, fellBackToTextOnly: false };
+      return { result, uploadedFile: file };
     } catch (err) {
-      // If a non-404/429 4xx occurred with a file or kept attachment (e.g. lost Attach Files or stale attachment ID),
-      // retry once with text-only + attachments: [] so queue state is never dropped.
-      if (hasImagePayload && isRecoverableImage4xx(err)) {
-        logImageFallback(err);
-        const textOnly = buildBoardPayload(snapshot, { clearAttachments: true });
-        const result = await this.editWithArchivedRecovery(entry, textOnly);
-        return { result, fellBackToTextOnly: true };
-      }
-      throw err;
+      if (!hasImagePayload || !isRecoverableImage4xx(err)) throw err;
+      imageError = err;
     }
+
+    // A rejected kept attachment (stale ID) says nothing about uploads, so try a fresh PNG first
+    if (!file && snapshot.status === "active") {
+      logImageFallback(imageError, "keep-attachment PATCH rejected; retrying with fresh PNG");
+      const freshFile = await this.tryRenderBoardImage(snapshot);
+      if (freshFile) {
+        try {
+          const fresh = buildBoardPayload(snapshot, { attachmentFilename: freshFile.filename });
+          const result = await this.editWithArchivedRecovery(entry, fresh, freshFile);
+          return { result, uploadedFile: freshFile };
+        } catch (err) {
+          if (!isRecoverableImage4xx(err)) throw err;
+          imageError = err;
+        }
+      }
+    }
+
+    // Text-only + attachments: [] so queue state is never dropped
+    logImageFallback(imageError);
+    const textOnly = buildBoardPayload(snapshot, { clearAttachments: true });
+    const result = await this.editWithArchivedRecovery(entry, textOnly);
+    return { result, imageCooldown: imageCooldownMs(imageError) };
   }
 
   private async runSyncLoop(): Promise<void> {
@@ -1454,7 +1490,7 @@ export class MapRoomDO extends DurableObject<Env> {
 
             // Render when reposting fresh board, or when visual state advanced (or missing attachment)
             // Bump is an explicit ask for a fresh board, so it retries the image during the cooldown
-            const bumped = isCurrentActiveBoard && this.stickyBumpRequested;
+            const bumped = isCurrentActiveBoard && this.bumpImageRetryRequested;
             const canRender = snapshot.status === "active" && (!imageOnCooldown || bumped);
             const visualStale =
               snapshot.visualRevision > lastRenderedRev || !keepId || !keepFilename;
@@ -1482,6 +1518,9 @@ export class MapRoomDO extends DurableObject<Env> {
               }
             }
 
+            // Consumed only once this revision is really being sent, not on a superseded skip
+            if (bumped) this.bumpImageRetryRequested = false;
+
             if (shouldStickyRepost) {
               const postNonce = `${entry.room_id}-b${entry.revision}`;
               const postPayload: DiscordMessagePayload = {
@@ -1494,6 +1533,7 @@ export class MapRoomDO extends DurableObject<Env> {
               try {
                 let posted: DiscordMessageResult;
                 let fellBackToTextOnly = false;
+                let imageCooldown = 0;
                 try {
                   posted = await this.postBoardWithAmbiguousRetry(entry.channel_id, postPayload, file);
                 } catch (err) {
@@ -1506,6 +1546,7 @@ export class MapRoomDO extends DurableObject<Env> {
                     };
                     posted = await this.postBoardWithAmbiguousRetry(entry.channel_id, textOnly);
                     fellBackToTextOnly = true;
+                    imageCooldown = imageCooldownMs(err);
                   } else {
                     throw err;
                   }
@@ -1517,9 +1558,7 @@ export class MapRoomDO extends DurableObject<Env> {
                 const nextAttId = uploadedOk ? posted.attachmentId : null;
                 const nextAttFilename = uploadedOk ? (posted.attachmentFilename ?? file!.filename) : null;
                 const nextRenderedRev = uploadedOk ? snapshot.visualRevision : 0;
-                const nextImageRetryAfter = fellBackToTextOnly
-                  ? finishedAt + IMAGE_RETRY_COOLDOWN_MS
-                  : 0;
+                const nextImageRetryAfter = fellBackToTextOnly ? finishedAt + imageCooldown : 0;
 
                 this.ctx.storage.transactionSync(() => {
                   this.ctx.storage.sql.exec(
@@ -1558,6 +1597,8 @@ export class MapRoomDO extends DurableObject<Env> {
                 continue;
               } catch (err) {
                 if (err instanceof DiscordApiError && err.status === 429) {
+                  // The bump was only delayed, so it keeps its image retry
+                  if (bumped) this.bumpImageRetryRequested = true;
                   const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
                   this.ctx.storage.transactionSync(() => {
                     this.setBlockedUntil(retryAt);
@@ -1581,10 +1622,8 @@ export class MapRoomDO extends DurableObject<Env> {
             if (file) {
               payload = buildBoardPayload(snapshot, { attachmentFilename: file.filename });
               hasImagePayload = true;
-            } else if (needsRender) {
-              payload = buildBoardPayload(snapshot, { clearAttachments: true });
-              clearedImage = true;
             } else if (
+              // Also covers a failed render: an outdated map beats wiping the one on the card
               keepId &&
               keepFilename &&
               (snapshot.status === "active" || snapshot.visualRevision === lastRenderedRev)
@@ -1600,7 +1639,11 @@ export class MapRoomDO extends DurableObject<Env> {
             }
 
             try {
-              const { result: edited, fellBackToTextOnly } = await this.editWithImageFallback(
+              const {
+                result: edited,
+                uploadedFile,
+                imageCooldown
+              } = await this.editWithImageFallback(
                 entry,
                 snapshot,
                 payload,
@@ -1615,27 +1658,23 @@ export class MapRoomDO extends DurableObject<Env> {
                   entry.revision
                 );
 
-                const uploadedOk = Boolean(file) && !fellBackToTextOnly && Boolean(edited.attachmentId);
-                let nextAttId = keepId;
-                let nextAttFilename = keepFilename;
+                // Discord's response is the truth: it may rotate the ID or silently drop the image,
+                // and a null here makes the next edit upload a fresh one
+                let nextAttId: string | null = null;
+                let nextAttFilename: string | null = null;
                 let nextRenderedRev = lastRenderedRev;
                 let nextImageRetryAfter = imageRetryAfter;
 
-                if (fellBackToTextOnly) {
-                  nextAttId = null;
-                  nextAttFilename = null;
-                  nextImageRetryAfter = finishedAt + IMAGE_RETRY_COOLDOWN_MS;
-                } else if (clearedImage) {
-                  nextAttId = null;
-                  nextAttFilename = null;
-                } else if (uploadedOk) {
+                if (imageCooldown !== undefined) {
+                  nextImageRetryAfter = finishedAt + imageCooldown;
+                } else if (!clearedImage && edited.attachmentId) {
                   nextAttId = edited.attachmentId;
-                  nextAttFilename = edited.attachmentFilename ?? file!.filename;
-                  nextRenderedRev = Math.max(lastRenderedRev, snapshot.visualRevision);
-                  nextImageRetryAfter = 0;
-                } else if (file && !edited.attachmentId) {
-                  nextAttId = null;
-                  nextAttFilename = null;
+                  nextAttFilename =
+                    edited.attachmentFilename ?? uploadedFile?.filename ?? keepFilename;
+                  if (uploadedFile) {
+                    nextRenderedRev = Math.max(lastRenderedRev, snapshot.visualRevision);
+                    nextImageRetryAfter = 0;
+                  }
                 }
 
                 this.saveMessageAttachment(
@@ -2525,12 +2564,14 @@ export class MapRoomDO extends DurableObject<Env> {
 
     let posted: DiscordMessageResult;
     let postedWithImage = Boolean(file);
+    let imageCooldown = IMAGE_RETRY_COOLDOWN_MS;
     try {
       posted = await this.postBoardWithAmbiguousRetry(activeView.channelId, payload, file);
     } catch (err) {
       // Share the same non-404/429 4xx image fallback predicate as PATCH (covers 400, 403, 413, etc.)
       if (file && isRecoverableImage4xx(err)) {
         logImageFallback(err);
+        imageCooldown = imageCooldownMs(err);
         try {
           const textPayload = buildBoardPayload(activeView);
           textPayload.nonce = cmd.interactionId;
@@ -2558,7 +2599,7 @@ export class MapRoomDO extends DurableObject<Env> {
     const finishedAt = Date.now();
     const initialImageRetryAfter =
       cmd.canAttachFiles === false || (file && !postedWithImage)
-        ? finishedAt + IMAGE_RETRY_COOLDOWN_MS
+        ? finishedAt + imageCooldown
         : 0;
     activeView.messageId = posted.id;
     activeView.lastAttachmentId = postedWithImage ? posted.attachmentId : null;
@@ -2628,11 +2669,13 @@ export class MapRoomDO extends DurableObject<Env> {
 
     let posted: DiscordMessageResult;
     let postedWithImage = Boolean(file);
+    let imageCooldown = IMAGE_RETRY_COOLDOWN_MS;
     try {
       posted = await this.postBoardWithAmbiguousRetry(cmd.channelId, payload, file);
     } catch (err) {
       if (file && isRecoverableImage4xx(err)) {
         logImageFallback(err);
+        imageCooldown = imageCooldownMs(err);
         try {
           const textPayload = buildBoardPayload(previewState);
           textPayload.nonce = cmd.interactionId;
@@ -2670,7 +2713,7 @@ export class MapRoomDO extends DurableObject<Env> {
 
     const initialImageRetryAfter =
       cmd.canAttachFiles === false || (file && !postedWithImage)
-        ? finishedAt + IMAGE_RETRY_COOLDOWN_MS
+        ? finishedAt + imageCooldown
         : 0;
     this.lastBoardActivityAt = finishedAt;
     const mutatedDuringPost = latest.revision !== existing.revision;
@@ -2835,6 +2878,7 @@ export class MapRoomDO extends DurableObject<Env> {
       }
       const res: RoomCommandResponse = { ok: true, reply: "Moved the live board to the bottom." };
       this.stickyBumpRequested = true;
+      this.bumpImageRetryRequested = true;
       this.ctx.storage.transactionSync(() => {
         this.enqueueBoardEdit(current, now);
         this.recordSeen(cmd.interactionId, res, now);

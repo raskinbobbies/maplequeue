@@ -575,7 +575,7 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       await mock.flushBackground();
       expect(patches).toHaveLength(1);
       expect(patches[0]?.multipart).toBe(false);
-      expect(patches[0]?.payload.attachments).toEqual([{ id: latestAttId }]);
+      expect(patches[0]?.payload.attachments).toEqual([{ id: latestAttId, filename: latestFilename }]);
       expect(JSON.stringify(patches[0]?.payload.components)).toContain(`attachment://${latestFilename}`);
 
       // Simulate 403 Missing Attach Files on visual update -> retries once text-only with attachments: []!
@@ -834,7 +834,9 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
         (p) => p.msgId === "board-1" && JSON.stringify(p.payload.components).includes("queue has ended")
       );
       expect(board1Close).toBeDefined();
-      expect(board1Close?.payload.attachments).toEqual([{ id: "gal-updated-board-1" }]);
+      expect(board1Close?.payload.attachments).toEqual([
+        { id: "gal-updated-board-1", filename: "map-r2.png" }
+      ]);
 
       // Archived thread 50083 recovery on close + HTTP 413 POST fallback to text-only
       trigger50083Once = true;
@@ -1513,5 +1515,169 @@ describe("MapRoomDO sticky check throttle", () => {
     await join("u2");
     expect(calls).toMatchObject({ gets: 1, posts: 2 });
     expect(mock.getState()?.status).toBe("active");
+  });
+});
+
+describe("MapRoomDO board image resilience", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function setup() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    type Patch = { multipart: boolean; attachments: Array<{ id: string | number; filename?: string }> };
+    const patches: Patch[] = [];
+    const posts: boolean[] = [];
+    // Error statuses for the next PATCHes, in order (0 = succeed)
+    const fail = { patch: [] as number[], post: 0 };
+    // What Discord reports for a kept attachment: undefined echoes it, null means it was stripped
+    const keep: { reply?: string | null } = {};
+    let seq = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes("/messages?limit=1")) return Response.json([{ id: "board-1" }]);
+        if (init?.method === "POST") {
+          posts.push(init.body instanceof FormData);
+          if (fail.post) return new Response("{}", { status: fail.post });
+          return galleryMessageResponse("board-1", `gal-${++seq}`, "map-r1.png");
+        }
+        if (init?.method === "PATCH") {
+          const multipart = init.body instanceof FormData;
+          const { attachments } = JSON.parse(readRequestBodyText(init.body)) as Pick<Patch, "attachments">;
+          patches.push({ multipart, attachments });
+          const status = fail.patch.shift();
+          if (status) return new Response("{}", { status });
+          const sent = attachments[0];
+          const id = !sent ? null : multipart ? `gal-${++seq}` : keep.reply === undefined ? String(sent.id) : keep.reply;
+          return id
+            ? galleryMessageResponse("board-1", id, sent!.filename!)
+            : Response.json({ id: "board-1", attachments: [], components: [] });
+        }
+        return new Response(null, { status: 204 });
+      })
+    );
+    const mock = makeMockDOState();
+    const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
+    const preset = resolvePreset("sleepy3")!;
+    await sendCmd(roomDo, {
+      type: "open", interactionId: "o", roomId: "r1", guildId: "g1", channelId: "c1",
+      mapSlug: preset.slug, mapName: preset.name, shortName: preset.shortName, ch: 1, world: "Windia",
+      spots: preset.spots, creator: { id: "u1", name: "Lead", avatar: null }
+    });
+    let n = 0;
+    const run = async (cmd: Record<string, unknown>) => {
+      patches.length = 0;
+      expect((await sendCmd(roomDo, { interactionId: `i${++n}`, roomId: "r1", ...cmd })).ok).toBe(true);
+      await mock.flushBackground();
+    };
+    /** Text-only change: the map card stays the same. */
+    const editCh = () => run({ type: "edit_ch", newCh: 2 + (n % 5), actorId: "u1", isMod: false });
+    /** Changes the map card. */
+    const join = () => run({ type: "join", actor: { id: `v${n}`, name: `P${n}`, avatar: null } });
+    const bump = () => run({ type: "bump", actorId: "u1", isMod: false });
+    const att = () => mock.getAttachment("board-1")!;
+    const render = vi.spyOn(
+      roomDo as unknown as { tryRenderBoardImage: (s: RoomState) => Promise<unknown> },
+      "tryRenderBoardImage"
+    );
+    return { patches, posts, fail, keep, mock, editCh, join, bump, att, render };
+  }
+
+  it("uploads a fresh PNG when a kept attachment is rejected, with no cooldown", async () => {
+    const { patches, fail, mock, editCh, att } = await setup();
+    fail.patch = [400];
+    await editCh();
+    expect(patches.map((p) => p.multipart)).toEqual([false, true]);
+    expect(att()).toMatchObject({ attachment_id: "gal-2", image_retry_after: 0 });
+    expect(mock.getState()?.lastAttachmentId).toBe("gal-2");
+    expect(att().rendered_visual_revision).toBe(mock.getState()?.visualRevision);
+    expect(console.error).toHaveBeenCalledWith(
+      "keep-attachment PATCH rejected; retrying with fresh PNG:",
+      expect.objectContaining({ status: 400 })
+    );
+  });
+
+  it("goes text-only when the fresh PNG is rejected too, or cannot be rendered", async () => {
+    const rejected = await setup();
+    rejected.fail.patch = [400, 413];
+    await rejected.editCh();
+    expect(rejected.patches.map((p) => p.multipart)).toEqual([false, true, false]);
+    expect(rejected.patches[2]?.attachments).toEqual([]);
+    expect(rejected.att()).toMatchObject({ attachment_id: null, image_retry_after: Date.now() + 30_000 });
+
+    const unrendered = await setup();
+    unrendered.fail.patch = [400];
+    unrendered.render.mockResolvedValueOnce(undefined);
+    await unrendered.editCh();
+    expect(unrendered.patches.map((p) => p.multipart)).toEqual([false, false]);
+    expect(unrendered.patches[1]?.attachments).toEqual([]);
+  });
+
+  it("keeps the existing image when a render fails during a visual edit", async () => {
+    const { patches, mock, join, att, render } = await setup();
+    const before = att();
+    render.mockResolvedValueOnce(undefined);
+    await join();
+    expect(mock.getState()!.visualRevision).toBeGreaterThan(before.rendered_visual_revision);
+    expect(patches).toEqual([
+      { multipart: false, attachments: [{ id: "gal-1", filename: before.attachment_filename }] }
+    ]);
+    expect(att()).toMatchObject({
+      attachment_id: "gal-1",
+      rendered_visual_revision: before.rendered_visual_revision
+    });
+    await join();
+    expect(patches[0]?.multipart).toBe(true);
+  });
+
+  it("stores a rotated attachment ID, and re-uploads after Discord strips the image", async () => {
+    const { patches, keep, mock, editCh, att } = await setup();
+    keep.reply = "gal-rotated";
+    await editCh();
+    expect(att().attachment_id).toBe("gal-rotated");
+    expect(mock.getState()?.lastAttachmentId).toBe("gal-rotated");
+
+    keep.reply = null;
+    await editCh();
+    expect(att()).toMatchObject({ attachment_id: null, attachment_filename: null, image_retry_after: 0 });
+    await editCh();
+    expect(patches.map((p) => p.multipart)).toEqual([true]);
+    expect(att().attachment_id).toBeTruthy();
+  });
+
+  it.each([
+    { status: 403, cooldown: 10 * 60_000, recovers: false },
+    { status: 400, cooldown: 30_000, recovers: true },
+    { status: 413, cooldown: 30_000, recovers: true }
+  ])("cools down after a $status upload", async ({ status, cooldown, recovers }) => {
+    const { patches, fail, join, att } = await setup();
+    fail.patch = [status];
+    await join();
+    expect(att().image_retry_after).toBe(Date.now() + cooldown);
+    vi.advanceTimersByTime(31_000);
+    await join();
+    expect(patches.map((p) => p.multipart)).toEqual([recovers]);
+  });
+
+  it("spends a Bump's cooldown bypass once, even when the repost fails", async () => {
+    const { patches, posts, fail, join, bump } = await setup();
+    fail.patch = [403];
+    await join();
+
+    posts.length = 0;
+    fail.post = 500;
+    fail.patch = [403];
+    await bump();
+    expect(posts[0]).toBe(true);
+
+    fail.post = 0;
+    posts.length = 0;
+    await join();
+    expect([...posts, ...patches.map((p) => p.multipart)]).not.toContain(true);
   });
 });
