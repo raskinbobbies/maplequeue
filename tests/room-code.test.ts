@@ -20,7 +20,7 @@ function scriptCodes(...codes: string[]) {
     const next = codes[0]?.replace(/^dc/, "");
     if (!next || bytes.length !== next.length) return real(bytes) as unknown as T;
     codes.shift();
-    bytes.set(Array.from(next, (c) => "abcdefghjkmnpqrstuvwxyz".indexOf(c)));
+    bytes.set(Array.from(next, (c) => "bcdfghjkmnpqrstvwxyz".indexOf(c)));
     return array;
   });
 }
@@ -61,17 +61,17 @@ function setup() {
 }
 
 describe("room codes", () => {
-  it("generates 6 unambiguous letters, with dc reserved for Discord", () => {
+  it("generates 6 unambiguous consonants, with dc reserved for Discord", () => {
     for (let i = 0; i < 500; i++) {
       const web = generateWebRoomCode();
-      expect(web).toMatch(/^[abcdefghjkmnpqrstuvwxyz]{6}$/);
+      expect(web).toMatch(/^[bcdfghjkmnpqrstvwxyz]{6}$/);
       expect(web.startsWith("dc")).toBe(false);
-      expect(generateDiscordRoomCode()).toMatch(/^dc[abcdefghjkmnpqrstuvwxyz]{4}$/);
+      expect(generateDiscordRoomCode()).toMatch(/^dc[bcdfghjkmnpqrstvwxyz]{4}$/);
     }
-    // The first draw spells "dcaaaa", so it has to be thrown away
+    // The first draw spells "dcbbbb", so it has to be thrown away
     let draws = 0;
     vi.spyOn(crypto, "getRandomValues").mockImplementation(<T extends ArrayBufferView | null>(array: T): T => {
-      (array as unknown as Uint8Array).set(draws++ === 0 ? [3, 2, 0, 0, 0, 0] : [9, 10, 12, 14, 20, 13]);
+      (array as unknown as Uint8Array).set(draws++ === 0 ? [2, 1, 0, 0, 0, 0] : [7, 8, 10, 12, 17, 11]);
       return array;
     });
     expect(generateWebRoomCode()).toBe("kmprxq");
@@ -117,7 +117,7 @@ describe("room codes", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const board = await openBoard("c1");
     expect(board.status).toBe("active");
-    expect(board.webCode).toMatch(/^dc[abcdefghjkmnpqrstuvwxyz]{8}$/);
+    expect(board.webCode).toMatch(/^dc[bcdfghjkmnpqrstvwxyz]{8}$/);
     expect(log).toHaveBeenCalled();
   });
 
@@ -156,6 +156,16 @@ describe("room codes", () => {
     });
     expect((await state("web:kmprxq")).status).toBe("closed");
     expect((await createWeb()).body.code).toBe("nnnnnn");
+  });
+
+  it("still accepts 6-10 character codes holding vowels and digits", async () => {
+    const { command, map, api } = setup();
+    for (const code of ["aeioux", "dc5xe3pf37"]) {
+      expect(extractWebRoomCode(code.toUpperCase())).toBe(code);
+      expect(extractWebRoomCode(`https://maplelounge.app/queue/${code}`)).toBe(code);
+    }
+    await command("web:aeioux", { type: "open_web", interactionId: "o", roomId: "w_aeioux", webCode: "aeioux", ...map });
+    expect((await api("/aeioux")).status).toBe(200);
   });
 
   it("still parses, loads and joins legacy 8-10 character codes", async () => {
