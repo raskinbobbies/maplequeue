@@ -1377,3 +1377,114 @@ describe("MapRoomDO Leader takeover alarm", () => {
     expect(after.state.pendingLeaderClaim).toBeNull();
   });
 });
+
+describe("MapRoomDO sticky check throttle", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function setup() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const calls = { gets: 0, posts: 0, patches: 0, notFound: 0, deletes: [] as string[] };
+    // A null `latest` stands for a channel read that tells us nothing
+    const channel = { latest: "" as string | null, boardDeleted: false };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/messages?limit=1")) {
+          calls.gets += 1;
+          return Response.json(channel.latest === null ? [] : [{ id: channel.latest }]);
+        }
+        if (init?.method === "POST" && url.endsWith("/messages")) {
+          if (typeof JSON.parse(readRequestBodyText(init.body)).content === "string") {
+            channel.latest = "ping";
+            return Response.json({ id: "ping" });
+          }
+          calls.posts += 1;
+          channel.latest = `board-${calls.posts}`;
+          channel.boardDeleted = false;
+          return galleryMessageResponse(channel.latest, `gal-${calls.posts}`, "map-r1.png");
+        }
+        if (init?.method === "PATCH") {
+          if (channel.boardDeleted) {
+            calls.notFound += 1;
+            return new Response("{}", { status: 404 });
+          }
+          calls.patches += 1;
+          return galleryMessageResponse(url.split("/").pop()!, "gal-p", "map-r2.png");
+        }
+        if (init?.method === "DELETE") calls.deletes.push(url.split("/").pop()!);
+        return new Response(null, { status: 204 });
+      })
+    );
+    const mock = makeMockDOState();
+    const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
+    const preset = resolvePreset("sleepy3")!;
+    const leader = { id: "123456789012345678", name: "BabyMilo", avatar: null };
+    await sendCmd(roomDo, {
+      type: "open", interactionId: "o", roomId: "r1", guildId: "g1", channelId: "c1",
+      mapSlug: preset.slug, mapName: preset.name, shortName: preset.shortName, ch: 1, world: "Windia",
+      spots: preset.spots, creator: leader
+    });
+    let seq = 0;
+    const run = async (cmd: Record<string, unknown>) => {
+      expect((await sendCmd(roomDo, { interactionId: `i${++seq}`, roomId: "r1", ...cmd })).ok).toBe(true);
+      await mock.flushBackground();
+    };
+    const join = (id: string) => run({ type: "join", actor: { id, name: id, avatar: null } });
+    return { calls, channel, mock, run, join, leader };
+  }
+
+  it("patches in place without a channel read within 12s, then checks again after idle chat", async () => {
+    const { calls, channel, join } = await setup();
+    await join("u2");
+    await join("u3");
+    expect(calls).toMatchObject({ gets: 0, patches: 2, posts: 1 });
+
+    channel.latest = "chatter";
+    vi.advanceTimersByTime(13_000);
+    await join("u4");
+    expect(calls).toMatchObject({ gets: 1, posts: 2, deletes: ["board-1"] });
+  });
+
+  it("does not let throttled edits extend the window", async () => {
+    const { calls, channel, join } = await setup();
+    channel.latest = "chatter";
+    vi.advanceTimersByTime(8_000);
+    await join("u2");
+    expect(calls).toMatchObject({ gets: 0, patches: 1, posts: 1 });
+    vi.advanceTimersByTime(8_000);
+    await join("u3");
+    expect(calls).toMatchObject({ gets: 1, posts: 2 });
+  });
+
+  it("closes the room after one retry when a deleted board's channel cannot be read", async () => {
+    const { calls, channel, mock, join } = await setup();
+    channel.boardDeleted = true;
+    channel.latest = null;
+    await join("u2");
+    expect(calls).toMatchObject({ gets: 1, notFound: 2, posts: 1 });
+    expect(mock.getPending()).toHaveLength(0);
+    expect(mock.getState()?.status).not.toBe("active");
+  });
+
+  it("still reposts at once on bump and on a promotion ping", async () => {
+    const { calls, run, join, leader } = await setup();
+    await run({ type: "bump", actorId: leader.id, actor: leader, isMod: false });
+    expect(calls).toMatchObject({ gets: 0, posts: 2 });
+    await join("223456789012345678");
+    await run({ type: "fill", spotIndex: 1, targetUserId: "223456789012345678", actor: leader, isMod: false });
+    expect(calls).toMatchObject({ gets: 0, posts: 3 });
+  });
+
+  it("reposts, not closes, a board deleted inside the throttle window", async () => {
+    const { calls, channel, mock, join } = await setup();
+    channel.boardDeleted = true;
+    channel.latest = "chatter";
+    await join("u2");
+    expect(calls).toMatchObject({ gets: 1, posts: 2 });
+    expect(mock.getState()?.status).toBe("active");
+  });
+});

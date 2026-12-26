@@ -1685,3 +1685,49 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     expect((await add("GuestG", "q9")).data.content).toContain("Unknown spot");
   });
 });
+
+describe("panel buttons when the room read fails", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("asks an unlinked user for an IGN and reports the error to a linked one", async () => {
+    const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const env = {
+      DISCORD_PUBLIC_KEY: bytesToHex(new Uint8Array((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer)),
+      DISCORD_BOT_TOKEN: "secret",
+      DISCORD_APPLICATION_ID: "app1"
+    } as unknown as Env;
+    const rooms = createRoomNamespace(env);
+    env.MAP_ROOMS = {
+      idFromName: (name: string) => name,
+      get: (name: string) => ({
+        fetch: async (url: string, init?: RequestInit) => {
+          if (new URL(url).pathname === "/state") throw new Error("room unreachable");
+          return rooms.get(name as never).fetch(url, init);
+        }
+      })
+    } as unknown as DurableObjectNamespace;
+    await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
+      method: "PUT",
+      body: JSON.stringify({ userId: "42", ign: "Alpha", world: "Windia", job: null, level: null, photoUrl: "https://classicrank.com/photos/1.png", verified: false, updatedAt: 1 })
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const press = async (userId: string, customId: string) => {
+      const res = await worker.fetch(
+        await signedRequest(kp, {
+          id: `${userId}-${customId}`, type: 3, token: "t", guild_id: "g1", channel_id: "c1",
+          member: { user: { id: userId, username: userId }, permissions: "0" },
+          data: { custom_id: customId }
+        }),
+        env
+      );
+      return ((await res.json()) as { data: { content: string } }).data.content;
+    };
+    for (const customId of [buildCustomId("room77", "manage"), buildCustomId("room77", "eta_set", "0_5_42")]) {
+      expect(await press("7", customId)).toContain("IGN");
+      expect(logged).not.toHaveBeenCalled();
+      expect(await press("42", customId)).toContain("Something went wrong");
+      expect(logged).toHaveBeenCalledTimes(1);
+      logged.mockClear();
+    }
+  });
+});

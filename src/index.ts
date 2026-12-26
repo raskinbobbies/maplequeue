@@ -775,6 +775,13 @@ async function respondVerify(
   });
 }
 
+/** Component actions whose first step is reading the live room state. */
+const STATE_PANEL_ACTIONS = new Set([
+  "open_web", "manage_players", "move_menu", "remove_menu", "mp_back", "move_back", "manage",
+  "manage_back", "eta_menu", "eta_pick", "eta_set", "editch", "editspots", "editspots_text", "addign",
+  "mp_pick", "mp_more", "assign_user"
+]);
+
 async function fetchRoomState(stub: DurableObjectStub): Promise<RoomState | null> {
   const res = await stub.fetch("https://room.internal/state");
   if (!res.ok) throw new Error(`Room state fetch failed: ${res.status}`);
@@ -1255,6 +1262,14 @@ async function handleComponent(
     return ephemeralReply(res.reply);
   }
 
+  // Read the room while the identity check runs; it is only looked at once that passes
+  const earlyState =
+    parsed.roomId !== "launcher" && STATE_PANEL_ACTIONS.has(parsed.action)
+      ? fetchRoomState(stub)
+      : null;
+  earlyState?.catch(() => {});
+  const panelState = () => earlyState ?? fetchRoomState(stub);
+
   // Require a linked ClassicRank IGN for all other actions (opening maps, joining, managing, claiming)
   const linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
   if (!linkedActor) {
@@ -1264,7 +1279,7 @@ async function handleComponent(
   }
 
   if (parsed.roomId !== "launcher" && parsed.action === "open_web") {
-    const state = await fetchRoomState(stub);
+    const state = await panelState();
     if (
       !state ||
       state.status !== "active" ||
@@ -1321,7 +1336,7 @@ async function handleComponent(
   // Old posted boards and ephemerals still send the move/remove ids
   const opensPlayerList = ["manage_players", "move_menu", "remove_menu"].includes(parsed.action);
   if (opensPlayerList || parsed.action === "mp_back" || parsed.action === "move_back") {
-    const state = await fetchRoomState(stub);
+    const state = await panelState();
     if (
       !state ||
       state.status !== "active" ||
@@ -1337,7 +1352,7 @@ async function handleComponent(
   }
 
   if (parsed.action === "manage" || parsed.action === "manage_back") {
-    const state = await fetchRoomState(stub);
+    const state = await panelState();
     if (
       !state ||
       state.status !== "active" ||
@@ -1363,7 +1378,7 @@ async function handleComponent(
     const fromBoard = parsed.action === "eta_menu";
     const isActive = (s: RoomState | null): s is RoomState =>
       Boolean(s && s.status === "active" && s.roomId === parsed.roomId);
-    let state = await fetchRoomState(stub);
+    let state = await panelState();
     // Only the board button carries the board's message id; panel clicks come from the ephemeral
     if (
       !isActive(state) ||
@@ -1446,7 +1461,7 @@ async function handleComponent(
   };
 
   if (parsed.action === "mp_pick" || parsed.action === "mp_more" || parsed.action === "assign_user") {
-    const state = await fetchRoomState(stub);
+    const state = await panelState();
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
@@ -1564,7 +1579,7 @@ async function handleComponent(
   }
 
   if (parsed.action === "editch") {
-    const state = await fetchRoomState(stub);
+    const state = await panelState();
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
@@ -1576,7 +1591,7 @@ async function handleComponent(
   }
 
   if (parsed.action === "editspots") {
-    const state = await fetchRoomState(stub);
+    const state = await panelState();
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
@@ -1625,7 +1640,7 @@ async function handleComponent(
   }
 
   if (parsed.action === "editspots_text") {
-    const state = await fetchRoomState(stub);
+    const state = await panelState();
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
@@ -1636,7 +1651,7 @@ async function handleComponent(
   }
 
   if (parsed.action === "addign") {
-    const state = await fetchRoomState(stub);
+    const state = await panelState();
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }

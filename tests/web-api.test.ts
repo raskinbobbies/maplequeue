@@ -1594,3 +1594,128 @@ describe("web AFK Leader takeover and pass by IGN", () => {
     expect((await rejoin()).status).toBe(403);
   });
 });
+
+describe("web request Durable Object hops", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function setup() {
+    const env = { DISCORD_BOT_TOKEN: "secret" } as unknown as Env;
+    const rooms = createRoomNamespace(env);
+    const hops: string[] = [];
+    env.MAP_ROOMS = {
+      idFromName: (name: string) => name,
+      get: (name: string) => ({
+        fetch: (url: string, init?: RequestInit) => {
+          hops.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
+          return rooms.get(name as never).fetch(url, init);
+        }
+      })
+    } as unknown as DurableObjectNamespace;
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    const api = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms${path}`, {
+          method: body ? "POST" : "GET",
+          headers,
+          ...(body ? { body: JSON.stringify(body) } : {})
+        }),
+        env
+      );
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const count = (hop: string) => hops.filter((h) => h === hop).length;
+    return { env, hops, api, count };
+  }
+
+  const pass = () =>
+    signVerifiedIgnToken(
+      { ign: "Alpha", world: "Windia", ownerId: "web:one", verifiedAt: Date.now(), exp: Date.now() + 60_000 },
+      "secret"
+    );
+
+  it("skips the directory lookup for web rooms and signed room tokens", async () => {
+    const { env, hops, api, count } = await setup();
+    // A random code can start with "dc", which takes the directory path
+    vi.spyOn(crypto, "getRandomValues").mockImplementationOnce((bytes) => {
+      (bytes as Uint8Array).fill(0);
+      return bytes;
+    });
+    const opened = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha" } });
+    const code = opened.body.code as string;
+    expect(code).toBe("aaaaaaaa");
+    hops.length = 0;
+    expect((await api(`/${code}`)).status).toBe(200);
+    const session = { Authorization: `Bearer ${opened.body.sessionToken}` };
+    expect((await api(`/${code}/action`, { action: "edit_ch", newCh: 2 }, session)).status).toBe(200);
+    expect(count("GET /directory")).toBe(0);
+    expect((await api("/nosuchroom")).status).toBe(404);
+    expect(count("GET /directory")).toBe(0);
+
+    // A Discord-board code needs the directory only when no signed token names its room
+    const signed = await signWebToken(
+      { code: "dcabcdefghij", doName: "g1:c1", r: "r1", u: "42", name: "Alpha", m: 0, exp: Date.now() + 60_000 },
+      env.DISCORD_BOT_TOKEN
+    );
+    await api("/dcabcdefghij", undefined, { Authorization: `Bearer ${signed}` });
+    expect(count("GET /directory")).toBe(0);
+    expect((await api("/dcabcdefghij")).status).toBe(404);
+    expect(count("GET /directory")).toBe(1);
+    hops.length = 0;
+    expect((await api("/DCABCDEFGHIJ")).status).toBe(404);
+    expect(hops).toEqual(["GET /directory"]);
+  });
+
+  it("answers 404, not a crash, to a non-string pass on a missing room", async () => {
+    const { api } = await setup();
+    expect((await api("/nosuchroom/action", { action: "join", verifiedToken: {} })).status).toBe(404);
+  });
+
+  it("retries a failed ownership read instead of remembering it as unclaimed", async () => {
+    const { env, api, count } = await setup();
+    for (const owner of ["web:one", "web:two"]) await claimVerifiedIgn(env, "Alpha", "Windia", owner);
+    const opened = await api("", {
+      mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha", verifiedToken: await pass() }
+    });
+    const get = env.MAP_ROOMS.get.bind(env.MAP_ROOMS);
+    let failures = 1;
+    env.MAP_ROOMS.get = ((name: never) => {
+      const stub = get(name);
+      return {
+        fetch: (url: string, init?: RequestInit) =>
+          url.includes("/verified-ign") && failures-- > 0
+            ? stub.fetch(url, init).then(() => new Response("busy", { status: 503 }))
+            : stub.fetch(url, init)
+      };
+    }) as unknown as DurableObjectNamespace["get"];
+    const before = count("GET /verified-ign");
+
+    // A second device with no session: only the live ownership read can let it manage
+    const edit = await api(`/${opened.body.code}/action`, { action: "edit_ch", newCh: 2 }, {
+      "X-Verified-Token": await pass()
+    });
+    expect(edit.status).toBe(200);
+    expect(count("GET /verified-ign") - before).toBe(2);
+  });
+
+  it("reads a verified character's ownership once per request", async () => {
+    const { env, hops, api, count } = await setup();
+    await claimVerifiedIgn(env, "Alpha", "Windia", "web:one");
+    const verifiedToken = await pass();
+    const opened = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha", verifiedToken } });
+    const code = opened.body.code as string;
+    const headers = { Authorization: `Bearer ${opened.body.sessionToken}`, "X-Verified-Token": verifiedToken };
+    for (const request of [
+      () => api(`/${code}/action`, { action: "edit_ch", newCh: 2 }, headers),
+      () => api(`/${code}`, undefined, headers),
+      // No pass: only the session's `v: 1` asks for the live check
+      () => api(`/${code}/action`, { action: "edit_ch", newCh: 3 }, { Authorization: headers.Authorization })
+    ]) {
+      hops.length = 0;
+      expect((await request()).status).toBe(200);
+      expect(count("GET /verified-ign")).toBe(1);
+    }
+  });
+});

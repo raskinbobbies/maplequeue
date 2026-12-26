@@ -365,22 +365,65 @@ export function getDirectoryStub(env: Env): DurableObjectStub {
   return env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName("global:web_directory"));
 }
 
+/** `ok: false` means the read failed, which says nothing about whether the IGN is claimed. */
+async function readVerifiedIgn(
+  env: Env,
+  ign: string,
+  world: World
+): Promise<{ ok: true; record: VerifiedIgnRecord | null } | { ok: false }> {
+  if (!ign) return { ok: true, record: null };
+  try {
+    const res = await getDirectoryStub(env).fetch(
+      `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`
+    );
+    if (!res.ok) return { ok: false };
+    const data = (await res.json()) as { record?: VerifiedIgnRecord | null };
+    return { ok: true, record: data.record ?? null };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export async function lookupVerifiedIgn(
   env: Env,
   ign: string,
   world: World
 ): Promise<VerifiedIgnRecord | null> {
-  if (!ign) return null;
-  try {
-    const res = await getDirectoryStub(env).fetch(
-      `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as { record?: VerifiedIgnRecord | null };
-    return data.record ?? null;
-  } catch {
-    return null;
-  }
+  const read = await readVerifiedIgn(env, ign, world);
+  return read.ok ? read.record : null;
+}
+
+type IgnLookup = (ign: string, world: World) => Promise<VerifiedIgnRecord | null>;
+
+/**
+ * One successful ownership read per character per request; a failed one is retried by the next
+ * caller. Never shared between requests, so it cannot go stale.
+ */
+function createIgnLookup(env: Env): IgnLookup {
+  const reads = new Map<string, Promise<VerifiedIgnRecord | null>>();
+  return (ign, world) => {
+    const key = `${world}:${ign.trim().toLowerCase()}`;
+    let read = reads.get(key);
+    if (!read) {
+      read = readVerifiedIgn(env, ign, world).then((res) => {
+        if (res.ok) return res.record;
+        reads.delete(key);
+        return null;
+      });
+      reads.set(key, read);
+    }
+    return read;
+  };
+}
+
+/** Starts a pass's ownership read before the room's world is known, so it can run beside `/state`. */
+async function prefetchPassOwnership(
+  env: Env,
+  lookupIgn: IgnLookup,
+  verifiedToken: string | null | undefined
+): Promise<void> {
+  const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
+  if (tok) await lookupIgn(tok.ign, tok.world);
 }
 
 export async function claimVerifiedIgn(
@@ -451,7 +494,8 @@ function ownerIdForUser(userId: string): string {
 export async function resolveLeaderTarget(
   env: Env,
   state: RoomState,
-  input: { userId: string } | { ign: string }
+  input: { userId: string } | { ign: string },
+  lookupIgn: IgnLookup = createIgnLookup(env)
 ): Promise<LeaderTarget> {
   const known = listKnownPlayers(state);
   const isPlaceholder = (u: UserRef): boolean => isGuestUserId(u.id) || isIgnUserId(u.id);
@@ -463,7 +507,7 @@ export async function resolveLeaderTarget(
     if (!match) return { targetUserId: userId };
     if (!isPlaceholder(match)) {
       if (!match.ign) return { targetUserId: userId };
-      const rec = await lookupVerifiedIgn(env, match.ign, state.world);
+      const rec = await lookupIgn(match.ign, state.world);
       return {
         targetUser: withProof(match, state.world, isVerifiedOwner(rec, ownerIdForUser(userId)))
       };
@@ -480,7 +524,7 @@ export async function resolveLeaderTarget(
     photo = seen?.maplePhotoUrl ?? (lookup.ok ? lookup.character.photoUrl : null);
   }
 
-  const rec = await lookupVerifiedIgn(env, canonical, state.world);
+  const rec = await lookupIgn(canonical, state.world);
   const lower = canonical.toLowerCase();
   const roomUsers = [
     ...state.spots.flatMap((s) => (s.occupant ? [s.occupant] : [])),
@@ -528,11 +572,12 @@ export async function resolveLeaderTarget(
 async function resolveLiveVerifiedIgn(
   env: Env,
   world: World,
-  verifiedToken: string | null | undefined
+  verifiedToken: string | null | undefined,
+  lookupIgn: IgnLookup
 ): Promise<string | null> {
   const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
   if (!tok || tok.world !== world) return null;
-  const rec = await lookupVerifiedIgn(env, tok.ign, world);
+  const rec = await lookupIgn(tok.ign, world);
   return rec && isVerifiedOwner(rec, tok.ownerId) && rec.world === world ? rec.ign : null;
 }
 
@@ -581,9 +626,10 @@ async function resolveWebIgnOwnership(
   env: Env,
   ign: string,
   world: World,
-  verifiedToken?: string | null
+  verifiedToken?: string | null,
+  lookupIgn: IgnLookup = createIgnLookup(env)
 ): Promise<{ ok: true; verified: boolean } | { ok: false; error: string }> {
-  const rec = await lookupVerifiedIgn(env, ign, world);
+  const rec = await lookupIgn(ign, world);
   if (!rec) return { ok: true, verified: false };
   const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
   if (
@@ -1417,13 +1463,14 @@ export async function handleWebApiRequest(
   const code = roomMatch[1]!;
   const subAction = roomMatch[2] ?? "";
 
-  const dirEntry = await lookupDirectoryEntry(env, code);
   const rawToken = extractBearerToken(request, url);
   const tokenPayload = await verifyWebToken(rawToken, env.DISCORD_BOT_TOKEN);
+  // Only a Discord-board code without a signed token needs the directory to find its room
   const doName =
-    dirEntry?.doName ??
-    (tokenPayload && tokenPayload.code === code ? tokenPayload.doName : null) ??
-    (!code.startsWith("dc") ? `web:${code}` : null);
+    (tokenPayload && tokenPayload.code === code ? tokenPayload.doName : null) ||
+    (!code.toLowerCase().startsWith("dc")
+      ? `web:${code}`
+      : (await lookupDirectoryEntry(env, code))?.doName);
 
   if (!doName) {
     return jsonWithCors(request, { ok: false, error: "Room not found or expired." }, 404);
@@ -1448,7 +1495,12 @@ export async function handleWebApiRequest(
       candidateUserId && candidateRoomId
         ? `https://room.internal/state?ensureAliasFor=${encodeURIComponent(candidateUserId)}&roomId=${encodeURIComponent(candidateRoomId)}`
         : "https://room.internal/state";
-    const stateRes = await stub.fetch(stateUrl);
+    const lookupIgn = createIgnLookup(env);
+    const passToken = request.headers.get("X-Verified-Token");
+    const [stateRes] = await Promise.all([
+      stub.fetch(stateUrl),
+      prefetchPassOwnership(env, lookupIgn, passToken)
+    ]);
     if (!stateRes.ok) {
       return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
     }
@@ -1462,7 +1514,7 @@ export async function handleWebApiRequest(
         : null;
     const callerId = validGetTok ? validGetTok.u : null;
     const isMod = validGetTok ? validGetTok.m === 1 : false;
-    const liveIgn = await resolveLiveVerifiedIgn(env, state.world, request.headers.get("X-Verified-Token"));
+    const liveIgn = await resolveLiveVerifiedIgn(env, state.world, passToken, lookupIgn);
     if (validGetTok) {
       const sessionActor: UserRef = {
         id: validGetTok.u,
@@ -1522,7 +1574,14 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: "Invalid JSON body." }, 400);
     }
 
-    const stateRes = await stub.fetch("https://room.internal/state");
+    const lookupIgn = createIgnLookup(env);
+    const rawPass: unknown =
+      body.actor?.verifiedToken ?? body.verifiedToken ?? request.headers.get("X-Verified-Token");
+    const verifiedToken = typeof rawPass === "string" ? rawPass : null;
+    const [stateRes] = await Promise.all([
+      stub.fetch("https://room.internal/state"),
+      prefetchPassOwnership(env, lookupIgn, verifiedToken)
+    ]);
     if (!stateRes.ok) {
       return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
     }
@@ -1536,9 +1595,7 @@ export async function handleWebApiRequest(
       ? tokenPayload
       : null;
 
-    const verifiedToken =
-      body.actor?.verifiedToken ?? body.verifiedToken ?? request.headers.get("X-Verified-Token");
-    const liveIgn = await resolveLiveVerifiedIgn(env, state.world, verifiedToken);
+    const liveIgn = await resolveLiveVerifiedIgn(env, state.world, verifiedToken, lookupIgn);
     const liveClaim = liveIgn
       ? { ign: liveIgn, verified: true, verifiedWorld: state.world }
       : null;
@@ -1575,12 +1632,12 @@ export async function handleWebApiRequest(
           !verifiedToken &&
           submittedIgn.toLowerCase() === (validTok.ign ?? validTok.name).toLowerCase() &&
           isVerifiedOwner(
-            await lookupVerifiedIgn(env, submittedIgn, state.world),
+            await lookupIgn(submittedIgn, state.world),
             ownerIdForUser(validTok.u)
           );
         const ownership = stillOwns
           ? ({ ok: true, verified: true } as const)
-          : await resolveWebIgnOwnership(env, submittedIgn, state.world, verifiedToken);
+          : await resolveWebIgnOwnership(env, submittedIgn, state.world, verifiedToken, lookupIgn);
         if (!ownership.ok) {
           return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
         }
@@ -1612,7 +1669,7 @@ export async function handleWebApiRequest(
         validTok.v === 1 &&
         !actor.verified &&
         actor.ign &&
-        isVerifiedOwner(await lookupVerifiedIgn(env, actor.ign, state.world), ownerIdForUser(actor.id))
+        isVerifiedOwner(await lookupIgn(actor.ign, state.world), ownerIdForUser(actor.id))
       ) {
         actor = { ...actor, verified: true, verifiedWorld: state.world };
       }
@@ -1650,7 +1707,8 @@ export async function handleWebApiRequest(
         env,
         rawIgn,
         state.world,
-        verifiedToken
+        verifiedToken,
+        lookupIgn
       );
       if (!ownership.ok) {
         return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
@@ -1874,7 +1932,8 @@ export async function handleWebApiRequest(
         const target = await resolveLeaderTarget(
           env,
           state,
-          targetIgn !== undefined ? { ign: targetIgn } : { userId: body.targetUserId! }
+          targetIgn !== undefined ? { ign: targetIgn } : { userId: body.targetUserId! },
+          lookupIgn
         );
         if ("error" in target) {
           return jsonWithCors(request, { ok: false, error: target.error }, 400);
