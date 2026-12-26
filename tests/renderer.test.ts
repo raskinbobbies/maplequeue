@@ -588,3 +588,59 @@ describe("avatar fetch budget", () => {
     }
   });
 });
+
+describe("crowded avatars on a narrow shaft", () => {
+  it("nudges Rotting Shaft II avatars apart so avatars, badges and labels never overlap", () => {
+    const preset = resolvePreset("rotting2")!;
+    const spots = parseCustomPlatforms("Top 1, Top 2, Top 3, Top 4, Top 5, Top 6, Mid, Bot", preset);
+    const named = (n: number): UserRef => ({ ...u(`60000000000000000${n}`, `WWWWWWWWWWW${n}`), verified: true });
+    const room = createRoom({
+      roomId: "r-narrow",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: preset.slug,
+      mapName: preset.name,
+      shortName: preset.shortName,
+      ch: 1,
+      world: "Windia",
+      spots,
+      creator: named(1),
+      now: 1000
+    });
+    room.spots.forEach((s, i) => (s.occupant = named(i + 1)));
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+
+    type Rect = [number, number, number, number];
+    const square = (cx: number, cy: number, r: number): Rect => [cx - r, cy - r, r * 2, r * 2];
+    const circles = (re: RegExp) =>
+      Array.from(svg.matchAll(re), (m) => square(Number(m[1]), Number(m[2]), Number(m[3])));
+    const avatars = circles(/<clipPath id="tav-\d+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g);
+    const badges = circles(/<g data-avatar-badge="\d+"><circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g);
+    const labels = Array.from(svg.matchAll(/data-box="([^"]+)"/g), (m) => m[1]!.split(" ").map(Number) as Rect);
+    expect([avatars.length, badges.length, labels.length]).toEqual([8, 8, 8]);
+
+    const hit = (a: Rect, b: Rect) =>
+      a[0] < b[0] + b[2] - 0.2 && b[0] < a[0] + a[2] - 0.2 && a[1] < b[1] + b[3] - 0.2 && b[1] < a[1] + a[3] - 0.2;
+    for (let i = 0; i < 8; i++) {
+      for (let j = 0; j < 8; j++) {
+        expect(hit(labels[i]!, avatars[j]!)).toBe(false);
+        expect(hit(labels[i]!, badges[j]!)).toBe(false);
+        if (i === j) continue;
+        expect(hit(avatars[i]!, avatars[j]!)).toBe(false);
+        expect(hit(badges[i]!, badges[j]!)).toBe(false);
+        expect(hit(badges[i]!, avatars[j]!)).toBe(false);
+        expect(hit(labels[i]!, labels[j]!)).toBe(false);
+      }
+    }
+    expect(svg).toContain("data-avatar-anchor=");
+  });
+
+  it("keeps zone bands when a pin is dragged off-center and ignores 5 and 7 digit hex tints", () => {
+    const svg = renderSchematicSvg("rotting2", 0, 0, 100, 1000, [
+      { x: 0.25, y: 0.2, color: "#12345" },
+      { x: 0.5, y: 0.8, color: "#1234567" }
+    ]);
+    expect(svg.match(/data-part="band"/g)).toHaveLength(2);
+    expect(svg).not.toContain("#12345");
+  });
+});

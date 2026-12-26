@@ -263,7 +263,7 @@ export const MAP_SCHEMATICS: Readonly<Record<string, MapSchematic>> = {
   }
 };
 
-const HEX_COLOR_RE = /^#[0-9a-f]{3,8}$/i;
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
 const n = (v: number): string => v.toFixed(1);
 
 function renderBlueprint(
@@ -335,7 +335,7 @@ export function renderSchematicSvg(
   const Y = (v: number) => mapY + v * mapH;
   const out: string[] = [];
 
-  if (map.zoneBands && spots.length >= 2 && spots.every((s) => Math.abs(s.x - 0.5) < 0.25)) {
+  if (map.zoneBands && spots.length >= 2) {
     const [shaftTop, shaftBottom] = map.zoneBands;
     const clamp = (v: number) => Math.max(shaftTop, Math.min(shaftBottom, v));
     const sorted = [...spots].sort((a, b) => a.y - b.y);

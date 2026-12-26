@@ -316,11 +316,35 @@ function drawSpots(
     return { spot, px, py, cx, cy, user, isLead };
   });
 
-  // Avatars are fixed to their pins, so reserve them before any label is placed
-  const taken: Box[] = anchors
-    .filter((a) => a.user)
-    // Margin covers the verified ring and the spot number badge
-    .map((a) => ({ x: a.cx - r - 5, y: a.cy - r - (a.isLead ? 14 : 5), w: r * 2 + 10, h: r * 2 + (a.isLead ? 19 : 10) }));
+  // Avatars sit on their pins unless that would hide another one; place them all before any label
+  const taken: Box[] = [];
+  for (const a of anchors) {
+    if (!a.user) continue;
+    // Footprint covers the verified ring, spot number badge and leader crown
+    const top = r + (a.isLead ? 14 : 5);
+    const w = r * 2 + 10;
+    const h = top + r + 5;
+    let box: Box = {
+      x: Math.max(bounds.x, Math.min(bounds.x + bounds.w - w, a.cx - r - 5)),
+      y: Math.max(bounds.y, Math.min(bounds.y + bounds.h - h, a.cy - top)),
+      w,
+      h
+    };
+    if (taken.some((t) => overlapArea(box, t) > 0)) {
+      box = placeBox(w, h, [], [box.x + w / 2, box.y + h / 2], taken, bounds).box;
+    }
+    taken.push(box);
+    const cx = box.x + r + 5;
+    const cy = box.y + top;
+    if (Math.hypot(cx - a.cx, cy - a.cy) > 6) {
+      const color = SPOT_COLORS[a.spot.index % SPOT_COLORS.length]!;
+      pins.push(
+        `<g data-avatar-anchor="${a.spot.index}"><line x1="${a.px.toFixed(1)}" y1="${a.py.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="${color}" stroke-width="1.2" stroke-opacity="0.8"/><circle cx="${a.px.toFixed(1)}" cy="${a.py.toFixed(1)}" r="3" fill="${color}"/></g>`
+      );
+    }
+    a.cx = cx;
+    a.cy = cy;
+  }
 
   anchors.forEach(({ spot, px, py, cx, cy, user, isLead }, i) => {
     const isPending = !spot.occupant && Boolean(spot.pendingOffer);
