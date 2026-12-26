@@ -383,7 +383,7 @@ describe("unified board and Manage Players panel", () => {
 
   it("shows five controls, swapping Bump for Claim Leader when the role is vacant", () => {
     const room = room8();
-    expect(buttons(room)).toEqual(["+ Add", "Manage Players", "⏰ Set ETA", "Map Settings", "📌 Bump"]);
+    expect(buttons(room)).toEqual(["+ Add", "Manage Players", "⏰ Leaving in~", "Map Settings", "📌 Bump"]);
     expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[4]).toBe("👑 Claim Leader");
     const settings = JSON.stringify(buildManagePanelPayload(room, { actor: "100000000000000001" }).components);
     expect(settings).toContain("Step Down");
@@ -464,7 +464,7 @@ describe("leaving ETA on Discord", () => {
   it("shows the countdown on the card and a short ETA in the queue picker", () => {
     const room = mustOk(setSpotEta(make(), 0, 25, "100000000000000001", false, NOW));
     const card = JSON.stringify(buildBoardPayload(room).components);
-    expect(card).toContain(`<t:${NOW / 1000}:R> · ETA <t:${NOW / 1000 + 1500}:R>`);
+    expect(card).toContain(`<t:${NOW / 1000}:R> · leaving <t:${NOW / 1000 + 1500}:R>`);
     const picker = (now: number) =>
       JSON.stringify(buildQueuePreferencePayload(room, "x", [], undefined, now).components);
     expect(picker(NOW)).toContain("Occupied by Lead · leaving in ~25m");

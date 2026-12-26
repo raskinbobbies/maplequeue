@@ -602,7 +602,7 @@ describe("leaving ETA", () => {
     for (const actor of ["2", "99"]) {
       expect(setSpotEta(room, 0, 30, actor, false, T)).toEqual({
         ok: false,
-        error: "Only the seated player, Leader, or a Mod can set a leaving ETA."
+        error: "Only the seated player, Leader, or a Mod can set a leave time."
       });
     }
   });

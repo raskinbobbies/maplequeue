@@ -1980,7 +1980,7 @@ export async function handleWebApiRequest(
         ) {
           return jsonWithCors(
             request,
-            { ok: false, error: `ETA must be 1–${MAX_ETA_MINUTES} minutes (or clear).` },
+            { ok: false, error: `Leave time must be 1–${MAX_ETA_MINUTES} minutes (or clear).` },
             400
           );
         }
