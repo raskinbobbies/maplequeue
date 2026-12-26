@@ -1413,8 +1413,60 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
           { type: 1, components: [{ type: 4, custom_id: "spot", value: spot }] }
         ]
       });
-    return { press, add, state };
+    return { press, add, state, command };
   }
+
+  it("rejects stale ETA buttons and selectors without touching the new occupant", async () => {
+    const { press, state, command } = await setup();
+    const me = (await state()).publicAliases!["u1"]!;
+    const alias = (await state()).publicAliases!["u2"]!;
+    // u2 replaces u1 on Top after the panel was rendered
+    await press(`mp_seat:${alias}`, ["0"]);
+    await command({ type: "set_eta", interactionId: "e1", roomId: "w_abcd1234", spotIndex: 0, minutes: 60, actorId: "u2" });
+    const before = (await state()).spots[0]!.leavingAt;
+
+    const stale = await press(`eta_set:0_15_${me}`);
+    expect(stale.data.content).toContain("no longer on that spot");
+    expect((await state()).spots[0]?.leavingAt).toBe(before);
+
+    // u1 is waitlisted now, so their Manage Players selector is stale too
+    const gone = await press(`mp_eta:${me}`, ["15"]);
+    expect(gone.data.content).toContain("no longer seated");
+    expect((await state()).spots[0]?.leavingAt).toBe(before);
+
+    // The selector follows its player to a new spot
+    await press(`mp_seat:${alias}`, ["1"]);
+    await press(`mp_eta:${alias}`, ["15"]);
+    expect((await state()).spots[0]?.leavingAt).toBeNull();
+    expect((await state()).spots[1]?.leavingAt).toBeLessThan(before!);
+  });
+
+  it("sets and clears a leaving ETA from the board panel and Manage Players", async () => {
+    const { press, state } = await setup();
+    expect((await press("eta_menu", undefined, "u2")).data.content).toContain("Only seated players");
+    const own = await press("eta_menu");
+    expect(own.type).toBe(4);
+    expect(own.data.content).toContain("Leaving ETA — Spot 1 · Top");
+
+    const me = (await state()).publicAliases!["u1"]!;
+    expect(JSON.stringify(own.data.components)).toContain(`eta_set:0_30_${me}`);
+    const set = await press(`eta_set:0_30_${me}`);
+    expect(set.type).toBe(7);
+    expect(set.data.content).toContain("Set leaving ETA for **Top** (**BabyMilo**)");
+    expect((await state()).spots[0]?.leavingAt).toBeGreaterThan(Date.now());
+    expect((await press(`eta_set:0_0_${me}`, undefined, "u2")).data.content).toContain("Only the seated player");
+
+    const alias = (await state()).publicAliases!["u2"]!;
+    expect((await press(`mp_eta:${alias}`, ["15"])).data.content).toContain("no longer seated");
+    await press(`mp_seat:${alias}`, ["1"]);
+    expect((await press("eta_pick", ["1"])).data.content).toContain("Spot 2 · Mid");
+    const managed = await press(`mp_eta:${alias}`, ["90"]);
+    expect(managed.type).toBe(7);
+    expect(managed.data.content).toContain("Set leaving ETA for **Mid** (**Aimie**)");
+    expect((await press(`mp_eta:${alias}`, ["0"], "u2")).data.content).toContain("Only the current Leader");
+    await press(`mp_eta:${alias}`, ["0"]);
+    expect((await state()).spots[1]?.leavingAt).toBeNull();
+  });
 
   it("runs pick, queue, seat, step off, pass leader and remove from one panel", async () => {
     const { press, state } = await setup();

@@ -1219,3 +1219,86 @@ describe("verified-IGN Leadership across Discord and Web", () => {
     expect(denied.body.canManage).toBe(false);
   });
 });
+
+describe("web leaving ETA", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("authorises the occupant, Leader and verified cross-device Leader, and validates input", async () => {
+    const env = { DISCORD_BOT_TOKEN: "secret" } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    for (const owner of ["web:one", "web:two"]) await claimVerifiedIgn(env, "Alpha", "Windia", owner);
+    const pass = (ownerId: string) =>
+      signVerifiedIgnToken(
+        { ign: "Alpha", world: "Windia", ownerId, verifiedAt: Date.now(), exp: Date.now() + 60_000 },
+        "secret"
+      );
+    const api = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms${path}`, {
+          method: body ? "POST" : "GET",
+          headers,
+          ...(body ? { body: JSON.stringify(body) } : {})
+        }),
+        env
+      );
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const opened = await api("", {
+      mapSlug: "pd3",
+      ch: 1,
+      world: "Windia",
+      creator: { ign: "Alpha", verifiedToken: await pass("web:one") }
+    });
+    const code = opened.body.code as string;
+    expect(opened.body.state.spots[0].leavingAt).toBeNull();
+    const leader = { Authorization: `Bearer ${opened.body.sessionToken}` };
+    const joined = await api(`/${code}/action`, { action: "join", actor: { id: "web_beta", ign: "Beta" } });
+    const beta = { Authorization: `Bearer ${joined.body.sessionToken}` };
+    const act = (body: object, headers: Record<string, string> = {}) =>
+      api(`/${code}/action`, { action: "set_eta", ...body }, headers);
+    await api(`/${code}/action`, { action: "seat_move", targetUserId: joined.body.userId, spotIndex: 1 }, leader);
+
+    const own = await act({ spotIndex: 1, minutes: 30 }, beta);
+    expect(own.status).toBe(200);
+    expect(own.body.state.spots[1].leavingAt).toBeGreaterThan(Date.now());
+    expect(own.body.reply).toBe(`Set leaving ETA for **${own.body.state.spots[1].label}** (**Beta**): leaving in ~30m.`);
+    const denied = await act({ spotIndex: 0, minutes: 30 }, beta);
+    expect(denied.status).toBe(403);
+    expect(denied.body.reply).toContain("Only the seated player");
+    expect((await act({ spotIndex: 1, minutes: 45 }, leader)).status).toBe(200);
+
+    const second = { "X-Verified-Token": await pass("web:two") };
+    const remote = await act({ spotIndex: 1, minutes: null }, second);
+    expect(remote.body).toMatchObject({ ok: true, userId: null });
+    expect(remote.body.state.spots[1].leavingAt).toBeNull();
+    expect((await act({ spotIndex: 1, minutes: 5 })).status).toBe(401);
+    expect((await act({ spotIndex: 1, minutes: 5 }, { "X-Verified-Token": "junk" })).status).toBe(403);
+
+    for (const minutes of [-1, 721, 1.5, "NaN", undefined]) {
+      expect((await act({ spotIndex: 1, minutes }, leader)).status).toBe(400);
+    }
+    for (const spotIndex of [undefined, 1.5, -1, 99, 2]) {
+      expect((await act({ spotIndex, minutes: 5 }, leader)).status).toBe(400);
+    }
+    const short = await act({ spotIndex: 1, minutes: 1 }, leader);
+    expect(short.body.reply).toContain("leaving in ~1m");
+
+    // A panel drawn before a swap still names Beta on spot 1
+    const betaId = joined.body.userId as string;
+    const fresh = await act({ spotIndex: 1, minutes: 30, expectedOccupantId: betaId }, leader);
+    expect(fresh.status).toBe(200);
+    await api(`/${code}/action`, { action: "seat_move", targetUserId: betaId, spotIndex: 0 }, leader);
+    const before = (await api(`/${code}`)).body.state.spots;
+    const stale = await act({ spotIndex: 1, minutes: 5, expectedOccupantId: betaId }, leader);
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ ok: false, error: expect.stringContaining("no longer on that spot") });
+    expect((await api(`/${code}`)).body.state.spots).toEqual(before);
+    for (const expectedOccupantId of ["  ", 5]) {
+      expect((await act({ spotIndex: 1, minutes: 5, expectedOccupantId }, leader)).status).toBe(400);
+    }
+
+    await act({ spotIndex: 1, minutes: 720 }, leader);
+    expect((await act({ spotIndex: 1, minutes: 0 }, leader)).body.state.spots[1].leavingAt).toBeNull();
+  });
+});

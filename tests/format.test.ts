@@ -5,6 +5,7 @@ import {
   buildAddGuestModal,
   buildBoardPayload,
   buildDiscordHelpText,
+  buildEtaPanelPayload,
   buildEditChannelModal,
   buildEditSpotsModal,
   buildIgnRequiredPayload,
@@ -24,7 +25,8 @@ import {
   leaveRoom,
   offerSpot,
   resolveRealRoomUserId,
-  seatOrMoveUser
+  seatOrMoveUser,
+  setSpotEta
 } from "../src/state.ts";
 import { autocompletePresets, MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
 import { DISCORD_IS_COMPONENTS_V2, MAX_QUEUE, type RoomState, type UserRef } from "../src/types.ts";
@@ -379,10 +381,10 @@ describe("unified board and Manage Players panel", () => {
     return rows[1]!.components.map((b) => b.label);
   };
 
-  it("shows four controls, swapping Bump for Claim Leader when the role is vacant", () => {
+  it("shows five controls, swapping Bump for Claim Leader when the role is vacant", () => {
     const room = room8();
-    expect(buttons(room)).toEqual(["+ Add", "Manage Players", "Map Settings", "📌 Bump"]);
-    expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[3]).toBe("👑 Claim Leader");
+    expect(buttons(room)).toEqual(["+ Add", "Manage Players", "⏰ Set ETA", "Map Settings", "📌 Bump"]);
+    expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[4]).toBe("👑 Claim Leader");
     const settings = JSON.stringify(buildManagePanelPayload(room, { actor: "100000000000000001" }).components);
     expect(settings).toContain("Step Down");
     expect(settings).toContain("↓ Bump");
@@ -441,3 +443,98 @@ describe("unified board and Manage Players panel", () => {
     expect(leader).not.toContain("mp_lead");
   });
 });
+
+describe("leaving ETA on Discord", () => {
+  const NOW = 1_700_000_000_000;
+  const make = () =>
+    createRoom({
+      roomId: "r8",
+      guildId: "g1",
+      channelId: "c1",
+      mapSlug: "custom",
+      mapName: "M".repeat(56),
+      shortName: "M",
+      ch: 40,
+      world: "Windia",
+      spots: parseCustomPlatforms("S1, S2, S3, S4, S5, S6, S7, S8"),
+      creator: u("100000000000000001", "Lead"),
+      now: NOW
+    });
+
+  it("shows the countdown on the card and a short ETA in the queue picker", () => {
+    const room = mustOk(setSpotEta(make(), 0, 25, "100000000000000001", false, NOW));
+    const card = JSON.stringify(buildBoardPayload(room).components);
+    expect(card).toContain(`<t:${NOW / 1000}:R> · ETA <t:${NOW / 1000 + 1500}:R>`);
+    const picker = (now: number) =>
+      JSON.stringify(buildQueuePreferencePayload(room, "x", [], undefined, now).components);
+    expect(picker(NOW)).toContain("Occupied by Lead · leaving in ~25m");
+    expect(picker(NOW + 25 * 60_000 - 1000)).toContain("leaving in ~1m");
+    expect(picker(NOW + 25 * 60_000)).toContain("leaving soon");
+  });
+
+  it("gates the panel to the occupant or a manager", () => {
+    let room = make();
+    expect(buildEtaPanelPayload(room, "999", false)).toContain("Only seated players");
+    const own = buildEtaPanelPayload(room, "100000000000000001", false);
+    if (typeof own === "string") throw new Error(own);
+    expect(own.components).toHaveLength(1);
+    const json = JSON.stringify(own.components);
+    const lead = resolveRealRoomUserId(room, /eta_set:0_15_(p_[0-9a-f]+)/.exec(json)![1]!);
+    expect(lead).toBe("100000000000000001");
+    for (const arg of ["0_15_", "0_30_", "0_60_", "0_120_", "0_0_"]) expect(json).toContain(`mq:r8:eta_set:${arg}p_`);
+
+    room = mustOk(addGuestPlayer(room, { id: "guest_bob", name: "Bob", avatar: null, ign: "Bob" }, 1, "100000000000000001", false, NOW));
+    const manager = buildEtaPanelPayload(room, "999", true, 1);
+    if (typeof manager === "string") throw new Error(manager);
+    expect(manager.components).toHaveLength(2);
+    expect(manager.content).toContain("Spot 2 · S2** (**Bob**)");
+    expect(JSON.stringify(manager.components)).toContain("mq:r8:eta_pick");
+    room.spots.forEach((s) => (s.occupant = null));
+    expect(buildEtaPanelPayload(room, "999", true)).toBe("No one is seated on a platform yet.");
+  });
+
+  it("adds an ETA selector to Manage Players for seated players only", () => {
+    let room = make();
+    room = mustOk(joinQueue(room, u("100000000000000002", "Waiter"), NOW));
+    const seated = buildPlayerPanelPayload(room, "100000000000000001")!;
+    expect(seated.components).toHaveLength(4);
+    expect(JSON.stringify(seated.components)).toContain("mp_eta");
+    expect(JSON.stringify(buildPlayerPanelPayload(room, "100000000000000002")!.components)).not.toContain("mp_eta");
+  });
+
+  it("stays within 40 components and 4000 characters for every 8-spot occupancy pattern", () => {
+    let base = make();
+    for (let i = 0; i < MAX_QUEUE; i++) {
+      base = mustOk(joinQueue(base, u(String(200000000000000000n + BigInt(i)), `W${i}`), NOW, i < 10 ? [] : [i % 8]));
+    }
+    const lead = base.spots[0]!.occupant!;
+    for (const spot of base.spots) {
+      spot.label = "L".repeat(24);
+      spot.note = "*".repeat(60);
+    }
+    for (const queue of [base.queue, []]) {
+      // Each spot is open, occupied or offered
+      for (let mask = 0; mask < 3 ** 8; mask++) {
+        const spots = base.spots.map((s, i) => {
+          const kind = Math.floor(mask / 3 ** i) % 3;
+          return {
+            ...s,
+            occupant: kind === 1 ? { ...lead, ign: "Abcdefghijklm", verified: true } : null,
+            seatedAt: kind === 1 ? NOW : null,
+            leavingAt: kind === 1 ? NOW + 60_000 : null,
+            pendingOffer: kind === 2 ? { user: lead, offeredAt: NOW, expiresAt: NOW + 1000 } : null
+          };
+        });
+        const payload = buildBoardPayload({ ...base, spots, queue }, { attachmentFilename: "m.png" });
+        expect(countComponents(payload.components)).toBeLessThanOrEqual(40);
+        expect(countTextChars(payload.components.flatMap(textOnly))).toBeLessThanOrEqual(4000);
+      }
+    }
+  }, 60_000);
+});
+
+/** Text displays only: Discord's 4000 cap excludes button labels. */
+function textOnly(c: DiscordComponent): DiscordComponent[] {
+  if (c.type === 10) return [c];
+  return ((c.components as DiscordComponent[] | undefined) ?? []).flatMap(textOnly);
+}

@@ -35,6 +35,8 @@ import {
   seatOrMoveUser,
   serializeRoomForWeb,
   updateQueuePreference,
+  setSpotEta,
+  type LeaderActor,
   type StateOutcome
 } from "./state.ts";
 import { isAllowedClassicRankPhotoUrl } from "./classicrank.ts";
@@ -245,6 +247,23 @@ export type RoomCommand =
       /** Live-checked identity, for cross-device Leader matching. */
       actor?: UserRef;
       isMod: boolean;
+    }
+  | {
+      type: "set_eta";
+      interactionId: string;
+      roomId: string;
+      /** Required unless targetUserId is given. */
+      spotIndex?: number;
+      /** Manage Players (Leader/Mod only): wherever this player is seated right now. */
+      targetUserId?: string;
+      /** Rejects the write if someone else now holds the spot. */
+      expectedOccupantId?: string;
+      /** 1–720, or null / 0 to clear. */
+      minutes: number | null;
+      actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: LeaderActor;
+      isMod?: boolean;
     }
   | {
       type: "refresh_user";
@@ -2570,6 +2589,28 @@ export class MapRoomDO extends DurableObject<Env> {
       case "join":
         outcome = joinQueue(current, cmd.actor, now, cmd.preferredSpots);
         break;
+      case "set_eta": {
+        const actor = cmd.actor ?? cmd.actorId;
+        const isMod = cmd.isMod ?? false;
+        let spotIndex = cmd.spotIndex ?? -1;
+        if (cmd.targetUserId) {
+          if (!canManageRoom(current, actor, isMod)) {
+            outcome = { ok: false, error: "Only the current Leader or a Mod can manage players." };
+            break;
+          }
+          const seat = current.spots.find((s) => s.occupant?.id === cmd.targetUserId);
+          if (!seat) {
+            outcome = { ok: false, error: "That player is no longer seated." };
+            break;
+          }
+          spotIndex = seat.index;
+        }
+        const expected = cmd.expectedOccupantId
+          ? resolveRealRoomUserId(current, cmd.expectedOccupantId)
+          : undefined;
+        outcome = setSpotEta(current, spotIndex, cmd.minutes, actor, isMod, now, expected);
+        break;
+      }
       case "set_pref":
         outcome = updateQueuePreference(current, cmd.actorId, cmd.preferredSpots, now);
         break;

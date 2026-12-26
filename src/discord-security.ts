@@ -191,7 +191,8 @@ const ACTIONS_WITH_SLUG = new Set([
   "mp_queue",
   "mp_off",
   "mp_lead",
-  "mp_remove"
+  "mp_remove",
+  "mp_eta"
 ]);
 const ACTIONS_NO_ARG = new Set([
   "join",
@@ -228,7 +229,9 @@ const ACTIONS_NO_ARG = new Set([
   "attach_modal",
   "ign",
   "ign_modal",
-  "help"
+  "help",
+  "eta_menu",
+  "eta_pick"
 ]);
 
 export function parseCustomId(raw?: string): ParsedCustomId | null {
@@ -254,6 +257,10 @@ export function parseCustomId(raw?: string): ParsedCustomId | null {
   if (ACTIONS_WITH_INDEX.has(action)) {
     if (parts.length !== 4 || !arg || !/^\d+$/.test(arg)) return null;
     return { roomId, action, arg };
+  }
+  // <spot index>_<minutes>_<opaque occupant id>, where 0 minutes clears
+  if (action === "eta_set") {
+    return parts.length === 4 && arg && /^\d_\d{1,3}_[a-z0-9_-]{1,24}$/i.test(arg) ? { roomId, action, arg } : null;
   }
   if (ACTIONS_WITH_SLUG.has(action) && parts.length === 4) {
     if (!arg || !/^[a-z0-9_-]{1,24}$/i.test(arg)) return null;

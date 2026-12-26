@@ -144,3 +144,19 @@ describe("discord-security", () => {
     expect(parseCustomId("mq:1234567890:check:LOUNGE-ABC123")).toBeNull();
   });
 });
+
+describe("leaving ETA custom_ids", () => {
+  it("accepts only well-formed ETA ids", () => {
+    for (const action of ["eta_menu", "eta_pick"]) {
+      expect(parseCustomId(`mq:r1:${action}`)).toEqual({ roomId: "r1", action });
+      expect(parseCustomId(`mq:r1:${action}:1`)).toBeNull();
+    }
+    for (const arg of ["7_120_p_0123456789abcdef", "0_0_guest_abcdefghijklm"]) {
+      expect(parseCustomId(`mq:r1:eta_set:${arg}`)).toEqual({ roomId: "r1", action: "eta_set", arg });
+    }
+    expect(parseCustomId("mq:r1:mp_eta:p_abc")).toEqual({ roomId: "r1", action: "mp_eta", arg: "p_abc" });
+    for (const id of ["eta_set", "eta_set:1", "eta_set:7_120", "eta_set:1_15_", "eta_set:a_15_p_a", "eta_set:1_-5_p_a", "eta_set:1_1000_p_a", "mp_eta"]) {
+      expect(parseCustomId(`mq:r1:${id}`)).toBeNull();
+    }
+  });
+});
