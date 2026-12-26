@@ -23,10 +23,14 @@ import {
   joinQueue,
   leaveRoom,
   offerSpot,
+  moveToQueue,
   opaqueRoomUserId,
   resolveRealRoomUserId,
   passLeader,
   refreshUserInRoom,
+  stepDownLeader,
+  syncLeader,
+  canManageRoom,
   removeUser,
   seatOrMoveUser,
   serializeRoomForWeb,
@@ -142,6 +146,8 @@ export type RoomCommand =
       spotIndex: number;
       targetUserId: string;
       actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
       isMod: boolean;
     }
   | {
@@ -152,6 +158,8 @@ export type RoomCommand =
       spotIndex: number | null;
       preferredSpots?: number[];
       actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
       isMod: boolean;
     }
   | {
@@ -159,6 +167,26 @@ export type RoomCommand =
       interactionId: string;
       roomId: string;
       actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
+      isMod: boolean;
+    }
+  | {
+      type: "move_to_queue";
+      interactionId: string;
+      roomId: string;
+      targetUserId: string;
+      preferredSpots?: number[];
+      actorId: string;
+      actor?: UserRef;
+      isMod: boolean;
+    }
+  | {
+      type: "step_down_leader";
+      interactionId: string;
+      roomId: string;
+      actorId: string;
+      actor?: UserRef;
       isMod: boolean;
     }
   | {
@@ -175,6 +203,8 @@ export type RoomCommand =
       targetUserId: string;
       scope?: "seat" | "queue";
       actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
       isMod: boolean;
     }
   | {
@@ -183,6 +213,8 @@ export type RoomCommand =
       roomId: string;
       targetUserId: string;
       actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
       isMod: boolean;
     }
   | {
@@ -191,6 +223,8 @@ export type RoomCommand =
       roomId: string;
       newCh: number;
       actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
       isMod: boolean;
     }
   | {
@@ -199,6 +233,8 @@ export type RoomCommand =
       roomId: string;
       spots: PresetSpot[];
       actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
       isMod: boolean;
     }
   | {
@@ -206,6 +242,8 @@ export type RoomCommand =
       interactionId: string;
       roomId?: string;
       actorId: string;
+      /** Live-checked identity, for cross-device Leader matching. */
+      actor?: UserRef;
       isMod: boolean;
     }
   | {
@@ -299,6 +337,9 @@ function normalizeRoomState(raw: RoomState): RoomState {
     lastAttachmentFilename: raw.lastAttachmentFilename ?? null,
     lastRenderedVisualRevision: renderedRev
   };
+  if (normalized.leaderId && normalized.leader?.id !== normalized.leaderId) {
+    syncLeader(normalized);
+  }
   ensureRoomAliases(normalized);
   return normalized;
 }
@@ -2482,7 +2523,7 @@ export class MapRoomDO extends DurableObject<Env> {
     }
 
     if (cmd.type === "bump") {
-      const canBump = cmd.isMod || (current.leaderId !== null && current.leaderId === cmd.actorId);
+      const canBump = canManageRoom(current, cmd.actor ?? cmd.actorId, cmd.isMod);
       if (!canBump) {
         const res: RoomCommandResponse = {
           ok: false,
@@ -2536,7 +2577,7 @@ export class MapRoomDO extends DurableObject<Env> {
         outcome = leaveRoom(current, cmd.actorId, now);
         break;
       case "fill":
-        outcome = offerSpot(current, cmd.spotIndex, cmd.actor.id, cmd.isMod, now, cmd.targetUserId);
+        outcome = offerSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now, cmd.targetUserId);
         break;
       case "claim":
         outcome = claimSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now);
@@ -2546,7 +2587,7 @@ export class MapRoomDO extends DurableObject<Env> {
           current,
           cmd.targetUserId,
           cmd.spotIndex,
-          cmd.actorId,
+          cmd.actor ?? cmd.actorId,
           cmd.isMod,
           now
         );
@@ -2556,29 +2597,42 @@ export class MapRoomDO extends DurableObject<Env> {
           current,
           cmd.guest,
           cmd.spotIndex,
-          cmd.actorId,
+          cmd.actor ?? cmd.actorId,
           cmd.isMod,
           now,
           cmd.preferredSpots
         );
         break;
       case "remove":
-        outcome = removeUser(current, cmd.targetUserId, cmd.actorId, cmd.isMod, now, cmd.scope);
+        outcome = removeUser(current, cmd.targetUserId, cmd.actor ?? cmd.actorId, cmd.isMod, now, cmd.scope);
         break;
       case "pass_leader":
-        outcome = passLeader(current, cmd.targetUserId, cmd.actorId, cmd.isMod, now);
+        outcome = passLeader(current, cmd.targetUserId, cmd.actor ?? cmd.actorId, cmd.isMod, now);
+        break;
+      case "move_to_queue":
+        outcome = moveToQueue(
+          current,
+          cmd.targetUserId,
+          cmd.preferredSpots,
+          cmd.actor ?? cmd.actorId,
+          cmd.isMod,
+          now
+        );
+        break;
+      case "step_down_leader":
+        outcome = stepDownLeader(current, cmd.actor ?? cmd.actorId, cmd.isMod, now);
         break;
       case "claim_leader":
         outcome = claimLeader(current, cmd.actor, cmd.isMod, now);
         break;
       case "edit_ch":
-        outcome = editChannel(current, cmd.newCh, cmd.actorId, cmd.isMod, now);
+        outcome = editChannel(current, cmd.newCh, cmd.actor ?? cmd.actorId, cmd.isMod, now);
         break;
       case "edit_spots":
-        outcome = editSpots(current, cmd.spots, cmd.actorId, cmd.isMod, now);
+        outcome = editSpots(current, cmd.spots, cmd.actor ?? cmd.actorId, cmd.isMod, now);
         break;
       case "close":
-        outcome = closeRoom(current, cmd.actorId, cmd.isMod, now);
+        outcome = closeRoom(current, cmd.actor ?? cmd.actorId, cmd.isMod, now);
         break;
     }
 

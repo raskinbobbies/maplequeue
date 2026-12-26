@@ -114,6 +114,18 @@ describe("discord-security", () => {
     expect(parseCustomId("mq:1234567890:join:extra")).toBeNull();
     expect(parseCustomId("mq:1234567890:unknown")).toBeNull();
 
+    const alias = "p_0123456789abcdef";
+    for (const action of ["mp_seat", "mp_queue", "mp_off", "mp_lead", "mp_remove"]) {
+      const id = buildCustomId("1".repeat(20), action, alias);
+      expect(id.length).toBeLessThanOrEqual(100);
+      expect(parseCustomId(id)).toEqual({ roomId: "1".repeat(20), action, arg: alias });
+      expect(parseCustomId(`mq:r1:${action}`)).toBeNull();
+      expect(parseCustomId(`mq:r1:${action}:bad id`)).toBeNull();
+    }
+    for (const action of ["manage_players", "mp_pick", "mp_more", "mp_back", "step_down_leader"]) {
+      expect(parseCustomId(`mq:r1:${action}`)).toEqual({ roomId: "r1", action });
+    }
+
     // Verification buttons carry a ClassicRank code and nothing else
     for (const action of ["check", "swap"]) {
       const id = buildCustomId("verify", action, "LOUNGE-ABC123");

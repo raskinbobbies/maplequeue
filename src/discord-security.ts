@@ -181,7 +181,18 @@ export function buildCustomId(
 }
 
 const ACTIONS_WITH_INDEX = new Set(["fill", "take", "claim"]);
-const ACTIONS_WITH_SLUG = new Set(["open_modal", "offer_to", "seat_to", "ign", "ign_modal"]);
+const ACTIONS_WITH_SLUG = new Set([
+  "open_modal",
+  "offer_to",
+  "seat_to",
+  "ign",
+  "ign_modal",
+  "mp_seat",
+  "mp_queue",
+  "mp_off",
+  "mp_lead",
+  "mp_remove"
+]);
 const ACTIONS_NO_ARG = new Set([
   "join",
   "leave",
@@ -189,6 +200,11 @@ const ACTIONS_NO_ARG = new Set([
   "open_web",
   "manage",
   "manage_back",
+  "manage_players",
+  "mp_pick",
+  "mp_more",
+  "mp_back",
+  "step_down_leader",
   "move_menu",
   "move_back",
   "remove_menu",

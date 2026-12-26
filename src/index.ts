@@ -33,11 +33,10 @@ import {
   buildLauncherPayload,
   buildDiscordHelpText,
   buildLinkIgnModal,
-  buildManageAssignTargetPayload,
+  buildPlayerListPayload,
+  buildPlayerPanelPayload,
   buildManagePanelPayload,
-  buildMovePanelPayload,
-  buildQueuePreferencePayload,
-  buildRemovePanelPayload
+  buildQueuePreferencePayload
 } from "./format.ts";
 import { canManageRoom, resolveRealRoomUserId } from "./state.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
@@ -311,7 +310,7 @@ async function requireLinkedActor(
     ...actor,
     ign: profile.ign,
     maplePhotoUrl: profile.photoUrl,
-    ...(verified ? { verified: true } : {})
+    ...(verified ? { verified: true, verifiedWorld: profile.world } : {})
   };
 }
 
@@ -418,7 +417,7 @@ async function handleIgnUpdate(
     ...baseActor,
     ign: c.ign,
     maplePhotoUrl: c.photoUrl,
-    ...(verified ? { verified: true } : {})
+    ...(verified ? { verified: true, verifiedWorld: c.world } : {})
   };
   await sendRoomCommand(roomStub, {
     type: "refresh_user",
@@ -551,7 +550,7 @@ async function completeDiscordVerification(
   await sendRoomCommand(getRoomStub(env, guildId, channelId), {
     type: "refresh_user",
     interactionId: `${interactionId}:verified`,
-    actor: { ...actor, ign: profile.ign, maplePhotoUrl: profile.photoUrl, verified: true }
+    actor: { ...actor, ign: profile.ign, maplePhotoUrl: profile.photoUrl, verified: true, verifiedWorld: profile.world }
   }).catch(() => {});
   return { ok: true };
 }
@@ -823,6 +822,7 @@ async function handleSlashCommand(
       type: "close",
       interactionId: interaction.id,
       actorId: linked.id,
+      actor: linked,
       isMod
     });
     return ephemeralReply(res.reply);
@@ -1309,50 +1309,24 @@ async function handleComponent(
     return ephemeralReply("Invalid button payload.");
   }
 
-  if (parsed.action === "move_menu" || parsed.action === "move_back") {
+  // Old posted boards and ephemerals still send the move/remove ids
+  const opensPlayerList = ["manage_players", "move_menu", "remove_menu"].includes(parsed.action);
+  if (opensPlayerList || parsed.action === "mp_back" || parsed.action === "move_back") {
     const state = await fetchRoomState(stub);
     if (
       !state ||
       state.status !== "active" ||
       state.roomId !== parsed.roomId ||
-      (parsed.action === "move_menu" && sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+      (opensPlayerList && sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
     ) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor.id, isMod)) {
-      return ephemeralReply("Only the current Leader or a Mod can move or assign players.");
+    if (!canManageRoom(state, linkedActor, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can manage players.");
     }
-    const movePanel = buildMovePanelPayload(state);
-    if (!movePanel) {
-      return ephemeralReply("No players in this room or waitlist to move or assign yet.");
-    }
-    return Response.json({
-      type: parsed.action === "move_back" ? 7 : 4,
-      data: movePanel
-    });
-  }
-
-  if (parsed.action === "remove_menu") {
-    const state = await fetchRoomState(stub);
-    if (
-      !state ||
-      state.status !== "active" ||
-      state.roomId !== parsed.roomId ||
-      (sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
-    ) {
-      return ephemeralReply("That map queue is no longer active.");
-    }
-    if (!canManageRoom(state, linkedActor.id, isMod)) {
-      return ephemeralReply("Only the current Leader or a Mod can remove players.");
-    }
-    const removePanel = buildRemovePanelPayload(state);
-    if (!removePanel) {
-      return ephemeralReply("No players to remove right now.");
-    }
-    return Response.json({
-      type: 4,
-      data: removePanel
-    });
+    const panel = buildPlayerListPayload(state);
+    if (!panel) return ephemeralReply("No players in this room or waitlist to manage yet.");
+    return Response.json({ type: opensPlayerList ? 4 : 7, data: panel });
   }
 
   if (parsed.action === "manage" || parsed.action === "manage_back") {
@@ -1365,7 +1339,7 @@ async function handleComponent(
     ) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor.id, isMod)) {
+    if (!canManageRoom(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can open Map Settings.");
     }
     const verifyPass = await handoffForVerifiedActor(env, interaction.guild_id, linkedActor);
@@ -1374,7 +1348,7 @@ async function handleComponent(
     );
     return Response.json({
       type: parsed.action === "manage_back" ? 7 : 4,
-      data: buildManagePanelPayload(state, { isMod, actorId: linkedActor.id, webUrl })
+      data: buildManagePanelPayload(state, { isMod, actor: linkedActor, webUrl })
     });
   }
 
@@ -1389,22 +1363,75 @@ async function handleComponent(
     return ephemeralReply(res.reply);
   }
 
-  if (parsed.action === "assign_user") {
+  if (parsed.action === "mp_pick" || parsed.action === "mp_more" || parsed.action === "assign_user") {
     const state = await fetchRoomState(stub);
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, actor.id, isMod)) {
-      return ephemeralReply("Only the current Leader or a Mod can move or assign players.");
+    if (!canManageRoom(state, linkedActor, isMod)) {
+      return ephemeralReply("Only the current Leader or a Mod can manage players.");
     }
     const selected = interaction.data?.values?.[0];
     if (!selected) return ephemeralReply("No player selected.");
-    const subPanel = buildManageAssignTargetPayload(state, resolveRealRoomUserId(state, selected));
+    const subPanel = buildPlayerPanelPayload(state, resolveRealRoomUserId(state, selected));
     if (!subPanel) return ephemeralReply("That player is no longer in this room.");
+    return Response.json({ type: 7, data: subPanel });
+  }
+
+  if (["mp_seat", "mp_queue", "mp_off", "mp_lead", "mp_remove"].includes(parsed.action)) {
+    const targetUserId = parsed.arg;
+    if (!targetUserId) return ephemeralReply("Invalid button payload.");
+    const base = {
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      targetUserId,
+      actorId: linkedActor.id,
+      actor: linkedActor,
+      isMod
+    };
+    const value = interaction.data?.values?.[0];
+    const spotIndex = value !== undefined && /^\d+$/.test(value) ? Number(value) : null;
+    let cmd: RoomCommand;
+    if (parsed.action === "mp_seat") {
+      if (spotIndex === null) return ephemeralReply("Invalid spot selection.");
+      cmd = { type: "seat_move", spotIndex, ...base };
+    } else if (parsed.action === "mp_queue") {
+      if (spotIndex === null && value !== "any") return ephemeralReply("Invalid spot selection.");
+      cmd = { type: "move_to_queue", preferredSpots: spotIndex === null ? [] : [spotIndex], ...base };
+    } else if (parsed.action === "mp_off") {
+      cmd = { type: "remove", scope: "seat", ...base };
+    } else if (parsed.action === "mp_lead") {
+      cmd = { type: "pass_leader", ...base };
+    } else {
+      cmd = { type: "remove", ...base };
+    }
+    const res = await sendRoomCommand(stub, cmd);
+
+    // Refresh the panel in place; fall back to the player list once the target is gone
+    const state = await fetchRoomState(stub).catch(() => null);
+    const panel =
+      state && state.status === "active" && canManageRoom(state, linkedActor, isMod)
+        ? (buildPlayerPanelPayload(state, resolveRealRoomUserId(state, targetUserId)) ??
+          buildPlayerListPayload(state))
+        : null;
     return Response.json({
-      type: 7, // UPDATE_MESSAGE on the ephemeral Manage panel
-      data: subPanel
+      type: 7,
+      data: panel
+        ? { ...panel, content: `${res.reply}\n\n${panel.content}` }
+        : { flags: DISCORD_EPHEMERAL, content: res.reply, allowed_mentions: { parse: [] }, components: [] }
     });
+  }
+
+  if (parsed.action === "step_down_leader") {
+    const res = await sendRoomCommand(stub, {
+      type: "step_down_leader",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      actorId: linkedActor.id,
+      actor: linkedActor,
+      isMod
+    });
+    return ephemeralReply(res.reply);
   }
 
   if (parsed.action === "offer_to" || parsed.action === "seat_to") {
@@ -1421,7 +1448,7 @@ async function handleComponent(
             roomId: parsed.roomId,
             spotIndex,
             targetUserId: parsed.arg,
-            actor,
+            actor: linkedActor,
             isMod
           })
         : await sendRoomCommand(stub, {
@@ -1431,6 +1458,7 @@ async function handleComponent(
             spotIndex,
             targetUserId: parsed.arg,
             actorId: actor.id,
+            actor: linkedActor,
             isMod
           });
     return ephemeralReply(res.reply);
@@ -1442,6 +1470,7 @@ async function handleComponent(
       interactionId: interaction.id,
       roomId: parsed.roomId,
       actorId: actor.id,
+      actor: linkedActor,
       isMod
     });
     return ephemeralReply(res.reply);
@@ -1452,7 +1481,7 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, actor.id, isMod)) {
+    if (!canManageRoom(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can change the channel.");
     }
     // Modals MUST be the immediate response (no defer)
@@ -1464,7 +1493,7 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, actor.id, isMod)) {
+    if (!canManageRoom(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can edit platform spots.");
     }
     const token = await signEditorToken(
@@ -1513,7 +1542,7 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, actor.id, isMod)) {
+    if (!canManageRoom(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can edit platform spots.");
     }
     return Response.json(buildEditSpotsModal(state));
@@ -1524,7 +1553,7 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, actor.id, isMod)) {
+    if (!canManageRoom(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can add in-game players.");
     }
     return Response.json(buildAddGuestModal(state));
@@ -1603,6 +1632,7 @@ async function handleComponent(
       targetUserId,
       scope: parsed.action === "rmseat" ? "seat" : "queue",
       actorId: actor.id,
+      actor: linkedActor,
       isMod
     });
     return ephemeralReply(res.reply);
@@ -1617,6 +1647,7 @@ async function handleComponent(
       roomId: parsed.roomId,
       targetUserId,
       actorId: actor.id,
+      actor: linkedActor,
       isMod
     });
     return ephemeralReply(res.reply);
@@ -1628,6 +1659,7 @@ async function handleComponent(
       interactionId: interaction.id,
       roomId: parsed.roomId,
       actorId: actor.id,
+      actor: linkedActor,
       isMod
     });
     return ephemeralReply(res.reply);
@@ -1641,6 +1673,32 @@ function parseWorldInput(raw: string): World | null {
   if (!normalized || normalized === "windia" || normalized === "w") return "Windia";
   if (normalized === "zenith" || normalized === "z") return "Zenith";
   return null;
+}
+
+/** `+ Add` spot field: blank/`any` queue anywhere, `q2`/`queue top` queue for one, `2`/`top` seat. */
+function parseGuestSpotInput(
+  raw: string,
+  spots: RoomState["spots"]
+): { spotIndex: number | null; preferredSpots: number[] } | { error: string } {
+  const input = raw.trim().toLowerCase();
+  if (!input || /^(any|q|queue|wait|waitlist)$/.test(input)) {
+    return { spotIndex: null, preferredSpots: [] };
+  }
+  const find = (text: string): number | null => {
+    if (/^\d{1,2}$/.test(text)) return spots[Number(text) - 1]?.index ?? null;
+    const match =
+      spots.find((s) => s.label.toLowerCase() === text) ??
+      spots.find((s) => s.label.toLowerCase().startsWith(text));
+    return match?.index ?? null;
+  };
+  const direct = find(input);
+  if (direct !== null) return { spotIndex: direct, preferredSpots: [] };
+  const queueFor = input.match(/^(?:(?:queue|q)\s+|q(?=\d))(.+)$/)?.[1];
+  const queued = queueFor ? find(queueFor.trim()) : null;
+  if (queued !== null) return { spotIndex: null, preferredSpots: [queued] };
+  return {
+    error: `Unknown spot "${sanitizeLabel(raw, 24)}". Enter 1–${spots.length} or a spot name to seat, \`q2\` to queue for one, or leave blank.`
+  };
 }
 
 async function handleModalSubmit(
@@ -1964,28 +2022,19 @@ async function handleModalSubmit(
       if (!current || current.status !== "active" || current.roomId !== roomId) {
         return "That map queue is no longer active.";
       }
-      if (!canManageRoom(current, actor.id, isMod)) {
+      if (!canManageRoom(current, linkedActor, isMod)) {
         return "Only the current Leader or a Mod can add in-game players.";
       }
 
-      let spotIndex: number | null = null;
-      if (rawSpot && !/^(q|queue|wait|waitlist)$/i.test(rawSpot)) {
-        if (/^\d{1,2}$/.test(rawSpot)) {
-          const num = Number(rawSpot);
-          if (num < 1 || num > current.spots.length) {
-            return `Spot number must be between 1 and ${current.spots.length} (or leave blank for Waitlist).`;
-          }
-          spotIndex = num - 1;
-        } else {
-          const lower = rawSpot.toLowerCase();
-          const matched =
-            current.spots.find((s) => s.label.toLowerCase() === lower) ??
-            current.spots.find((s) => s.label.toLowerCase().startsWith(lower));
-          if (!matched) {
-            return `Unknown spot "${sanitizeLabel(rawSpot, 24)}". Enter a spot number (1–${current.spots.length}), spot name, or leave blank for Waitlist.`;
-          }
-          spotIndex = matched.index;
-        }
+      const target = parseGuestSpotInput(rawSpot, current.spots);
+      if ("error" in target) return target.error;
+      let { spotIndex, preferredSpots } = target;
+      let queuedNote = "";
+      const wanted = spotIndex === null ? undefined : current.spots[spotIndex];
+      if (wanted && (wanted.occupant || wanted.pendingOffer)) {
+        queuedNote = ` **${wanted.index + 1} · ${wanted.label}** is taken, so they're queued for it.`;
+        preferredSpots = [wanted.index];
+        spotIndex = null;
       }
 
       const lookup = await lookupClassicRankCharacter(rawIgn, current.world, fetch, env.CLASSICRANK_API_KEY);
@@ -2004,19 +2053,22 @@ async function handleModalSubmit(
         roomId,
         guest,
         spotIndex,
+        preferredSpots,
         actorId: actor.id,
+        actor: linkedActor,
         isMod
       });
       if (!res.ok) return res.reply;
+      const reply = `${res.reply}${queuedNote}`;
 
       if (lookup.ok) {
         const metaParts: string[] = [];
         if (lookup.character.level !== null) metaParts.push(`Lv.${lookup.character.level}`);
         if (lookup.character.job) metaParts.push(lookup.character.job);
         const meta = metaParts.length > 0 ? ` (${metaParts.join(" ")})` : "";
-        return `${res.reply} ClassicRank portrait loaded${meta}.`;
+        return `${reply} ClassicRank portrait loaded${meta}.`;
       }
-      return `${res.reply} *(Not found on ClassicRank ${current.world} — using fallback icon; check spelling if you expected their portrait.)*`;
+      return `${reply} *(Not found on ClassicRank ${current.world} — using fallback icon; check spelling if you expected their portrait.)*`;
     };
 
     const appId = interaction.application_id ?? env.DISCORD_APPLICATION_ID;
@@ -2061,6 +2113,7 @@ async function handleModalSubmit(
       roomId: parsed.roomId,
       spots: parsedSpots,
       actorId: actor.id,
+      actor: linkedActor,
       isMod: hasModPermission(interaction.member?.permissions)
     });
     if (!res.ok) return ephemeralReply(res.reply);
@@ -2091,9 +2144,15 @@ async function handleModalSubmit(
     roomId: parsed.roomId,
     newCh,
     actorId: actor.id,
+    actor: linkedActor,
     isMod: hasModPermission(interaction.member?.permissions)
   });
   return ephemeralReply(res.reply);
+}
+
+async function editorActor(env: Env, guildId: string, userId: string): Promise<UserRef> {
+  const bare: UserRef = { id: userId, name: "Player", avatar: null };
+  return (await requireLinkedActor(bare, env, guildId)) ?? bare;
 }
 
 async function handleEditorPage(url: URL, env: Env): Promise<Response> {
@@ -2117,7 +2176,7 @@ async function handleEditorPage(url: URL, env: Env): Promise<Response> {
       { status: 404, headers: editorHeaders() }
     );
   }
-  if (!canManageRoom(state, payload.u, payload.m === 1)) {
+  if (!canManageRoom(state, await editorActor(env, payload.g, payload.u), payload.m === 1)) {
     return new Response(
       renderEditorErrorHtml(
         "Leader or Mod Required",
@@ -2185,7 +2244,8 @@ async function handleEditorSave(request: Request, env: Env): Promise<Response> {
       { status: 404, headers: jsonHeaders }
     );
   }
-  if (!canManageRoom(current, payload.u, payload.m === 1)) {
+  const actor = await editorActor(env, payload.g, payload.u);
+  if (!canManageRoom(current, actor, payload.m === 1)) {
     return Response.json(
       { ok: false, error: "Only the current Party Leader or a Mod can edit spots." },
       { status: 403, headers: jsonHeaders }
@@ -2198,6 +2258,7 @@ async function handleEditorSave(request: Request, env: Env): Promise<Response> {
     roomId: payload.r,
     spots: cleanSpots,
     actorId: payload.u,
+    actor,
     isMod: payload.m === 1
   });
   if (!res.ok) {

@@ -18,6 +18,7 @@ import {
 import { sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
   canManageRoom,
+  isRoomLeader,
   opaqueRoomUserId,
   resolveRealRoomUserId,
   serializeRoomForWeb
@@ -58,7 +59,7 @@ export function corsHeaders(request: Request): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": allowOrigin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Verified-Token",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin"
   };
@@ -415,6 +416,59 @@ export async function releaseAllVerifiedIgnsForOwner(
   }
 }
 
+/** The IGN this token still owns in this world, checked live; null when displaced or revoked. */
+async function resolveLiveVerifiedIgn(
+  env: Env,
+  world: World,
+  verifiedToken: string | null | undefined
+): Promise<string | null> {
+  const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
+  if (!tok || tok.world !== world) return null;
+  const rec = await lookupVerifiedIgn(env, tok.ign, world);
+  return rec && isVerifiedOwner(rec, tok.ownerId) && rec.world === world ? rec.ign : null;
+}
+
+/**
+ * A Leader who proves their IGN after creating the room becomes recognisable on other devices.
+ * Returns true when the upgrade was sent to the room.
+ */
+async function persistLateLeaderProof(
+  stub: DurableObjectStub,
+  state: RoomState,
+  actor: UserRef,
+  liveIgn: string | null
+): Promise<boolean> {
+  const leader = state.leader;
+  const ign = liveIgn?.toLowerCase();
+  if (
+    !ign ||
+    actor.id !== state.leaderId ||
+    leader?.verifiedWorld ||
+    actor.ign?.toLowerCase() !== ign ||
+    (leader?.ign ?? actor.ign).toLowerCase() !== ign
+  ) {
+    return false;
+  }
+  const res = await stub.fetch("https://room.internal/command", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      type: "refresh_user",
+      interactionId: `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}:verified`,
+      // A web session carries no Discord avatar or name, so keep the ones already on the board
+      actor: {
+        ...actor,
+        name: leader?.name ?? actor.name,
+        avatar: leader?.avatar ?? actor.avatar ?? null,
+        maplePhotoUrl: leader?.maplePhotoUrl ?? actor.maplePhotoUrl ?? null,
+        verified: true,
+        verifiedWorld: state.world
+      }
+    } satisfies RoomCommand)
+  });
+  return res.ok;
+}
+
 async function resolveWebIgnOwnership(
   env: Env,
   ign: string,
@@ -511,6 +565,7 @@ export function sanitizeWebReply(reply: string, ...states: RoomState[]): string 
     for (const q of state.queue) {
       namesById.set(q.user.id, q.user.ign || q.user.name);
     }
+    if (state.leader) namesById.set(state.leader.id, state.leader.ign || state.leader.name);
   }
   return reply.replace(/<@!?([^>\s]+)>/g, (_m, rawId: string) => {
     const label = namesById.get(rawId);
@@ -1140,7 +1195,7 @@ export async function handleWebApiRequest(
       avatar: null,
       ign: sanitizeLabel(rawIgn, 16) || "Player",
       maplePhotoUrl: body.creator?.maplePhotoUrl ?? null,
-      ...(ownership.verified ? { verified: true } : {})
+      ...(ownership.verified ? { verified: true, verifiedWorld: world } : {})
     };
     const mapName = preset
       ? preset.name
@@ -1258,7 +1313,7 @@ export async function handleWebApiRequest(
     if (!stateRes.ok) {
       return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
     }
-    const { state } = (await stateRes.json()) as { state: RoomState | null };
+    let { state } = (await stateRes.json()) as { state: RoomState | null };
     if (!state) {
       return jsonWithCors(request, { ok: false, error: "Room not found." }, 404);
     }
@@ -1268,7 +1323,28 @@ export async function handleWebApiRequest(
         : null;
     const callerId = validGetTok ? validGetTok.u : null;
     const isMod = validGetTok ? validGetTok.m === 1 : false;
-    const canManage = callerId ? canManageRoom(state, callerId, isMod) : false;
+    const liveIgn = await resolveLiveVerifiedIgn(env, state.world, request.headers.get("X-Verified-Token"));
+    if (validGetTok) {
+      const sessionActor: UserRef = {
+        id: validGetTok.u,
+        name: validGetTok.name,
+        avatar: null,
+        ign: validGetTok.ign ?? validGetTok.name,
+        maplePhotoUrl: validGetTok.photo ?? null
+      };
+      if (await persistLateLeaderProof(stub, state, sessionActor, liveIgn)) {
+        const fresh = await stub.fetch("https://room.internal/state");
+        if (fresh.ok) state = ((await fresh.json()) as { state: RoomState | null }).state ?? state;
+      }
+    }
+    const canManage = canManageRoom(
+      state,
+      {
+        id: callerId ?? "",
+        ...(liveIgn ? { ign: liveIgn, verified: true, verifiedWorld: state.world } : {})
+      },
+      isMod
+    );
     return jsonWithCors(request, {
       ok: true,
       code,
@@ -1296,6 +1372,7 @@ export async function handleWebApiRequest(
       guest?: { ign?: string; world?: string; maplePhotoUrl?: string | null };
       newCh?: number;
       spots?: PresetSpot[];
+      verifiedToken?: string | null;
     };
     try {
       body = (await request.json()) as typeof body;
@@ -1317,6 +1394,15 @@ export async function handleWebApiRequest(
       ? tokenPayload
       : null;
 
+    const verifiedToken =
+      body.actor?.verifiedToken ?? body.verifiedToken ?? request.headers.get("X-Verified-Token");
+    const liveIgn = await resolveLiveVerifiedIgn(env, state.world, verifiedToken);
+    const liveClaim = liveIgn
+      ? { ign: liveIgn, verified: true, verifiedWorld: state.world }
+      : null;
+    // Self-service actions always need a room session; a proven Leader IGN only unlocks management
+    const SESSION_ONLY = ["join", "leave", "set_pref", "claim", "claim_leader", "adopt_guest"];
+
     // Resolve actor identity strictly:
     // - All privileged and existing-session actions REQUIRE an HMAC-signed room token (validTok).
     // - Only initial web-room entry ("join" / "adopt_guest") may establish a new web session without a prior token,
@@ -1325,6 +1411,7 @@ export async function handleWebApiRequest(
     let isMod = false;
     let reissueToken = false;
     const canEstablishSession = isWebRoom && (body.action === "join" || body.action === "adopt_guest");
+    const hasRoomSession = Boolean(validTok || canEstablishSession);
     if (validTok) {
       isMod = validTok.m === 1;
       const submittedIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
@@ -1344,7 +1431,7 @@ export async function handleWebApiRequest(
           env,
           submittedIgn,
           state.world,
-          body.actor?.verifiedToken
+          verifiedToken
         );
         if (!ownership.ok) {
           return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
@@ -1404,7 +1491,7 @@ export async function handleWebApiRequest(
         env,
         rawIgn,
         state.world,
-        body.actor?.verifiedToken
+        verifiedToken
       );
       if (!ownership.ok) {
         return jsonWithCors(request, { ok: false, error: ownership.error }, 403);
@@ -1417,21 +1504,41 @@ export async function handleWebApiRequest(
         maplePhotoUrl: body.actor?.maplePhotoUrl ?? null,
         ...(ownership.verified ? { verified: true } : {})
       };
+    } else if (
+      liveClaim &&
+      !SESSION_ONLY.includes(body.action ?? "") &&
+      isRoomLeader(state, { id: "", ...liveClaim })
+    ) {
+      actor = {
+        id: `web_${crypto.randomUUID().slice(0, 12)}`,
+        name: liveClaim.ign,
+        avatar: null,
+        ...liveClaim
+      };
     } else {
       return jsonWithCors(
         request,
         {
           ok: false,
+          canManage: false,
           error: isWebRoom
             ? "A signed room session is required for this action. Join the queue or reopen with your leader session."
             : "Open this room using the Open in Web link from Discord to take actions on a Discord-synced board."
         },
-        401
+        verifiedToken ? 403 : 401
       );
     }
 
+    // Stored entries only gain a verified world from a live check of their own IGN
+    if (liveClaim && actor.ign?.toLowerCase() === liveClaim.ign.toLowerCase()) {
+      actor = { ...actor, verified: true, verifiedWorld: state.world };
+    }
+    const authActor: UserRef = liveClaim ? { ...actor, ...liveClaim } : actor;
+
     const interactionId = `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
     let cmd: RoomCommand | null = null;
+
+    if (validTok) await persistLateLeaderProof(stub, state, actor, liveIgn);
 
     switch (body.action) {
       case "adopt_guest":
@@ -1485,7 +1592,7 @@ export async function handleWebApiRequest(
           roomId: state.roomId,
           spotIndex: body.spotIndex,
           targetUserId: body.targetUserId ? resolveRealRoomUserId(state, body.targetUserId) : undefined,
-          actor,
+          actor: authActor,
           isMod
         };
         break;
@@ -1498,6 +1605,16 @@ export async function handleWebApiRequest(
           interactionId,
           roomId: state.roomId,
           spotIndex: body.spotIndex,
+          // The session's own identity: a token for another character must never take the seat
+          actor,
+          isMod
+        };
+        break;
+      case "claim_leader":
+        cmd = {
+          type: "claim_leader",
+          interactionId,
+          roomId: state.roomId,
           actor,
           isMod
         };
@@ -1517,6 +1634,7 @@ export async function handleWebApiRequest(
           spotIndex: body.spotIndex,
           targetUserId: resolveRealRoomUserId(state, body.targetUserId),
           actorId: actor.id,
+          actor: authActor,
           isMod
         };
         break;
@@ -1556,6 +1674,7 @@ export async function handleWebApiRequest(
           spotIndex,
           preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
           actorId: actor.id,
+          actor: authActor,
           isMod
         };
         break;
@@ -1570,6 +1689,7 @@ export async function handleWebApiRequest(
           roomId: state.roomId,
           targetUserId: resolveRealRoomUserId(state, body.targetUserId),
           actorId: actor.id,
+          actor: authActor,
           isMod
         };
         break;
@@ -1583,6 +1703,32 @@ export async function handleWebApiRequest(
           roomId: state.roomId,
           targetUserId: resolveRealRoomUserId(state, body.targetUserId),
           actorId: actor.id,
+          actor: authActor,
+          isMod
+        };
+        break;
+      case "move_to_queue":
+        if (!body.targetUserId) {
+          return jsonWithCors(request, { ok: false, error: "Missing target user." }, 400);
+        }
+        cmd = {
+          type: "move_to_queue",
+          interactionId,
+          roomId: state.roomId,
+          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
+          preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
+          actorId: actor.id,
+          actor: authActor,
+          isMod
+        };
+        break;
+      case "step_down_leader":
+        cmd = {
+          type: "step_down_leader",
+          interactionId,
+          roomId: state.roomId,
+          actorId: actor.id,
+          actor: authActor,
           isMod
         };
         break;
@@ -1601,6 +1747,7 @@ export async function handleWebApiRequest(
           roomId: state.roomId,
           newCh,
           actorId: actor.id,
+          actor: authActor,
           isMod
         };
         break;
@@ -1622,6 +1769,7 @@ export async function handleWebApiRequest(
               : {})
           })),
           actorId: actor.id,
+          actor: authActor,
           isMod
         };
         break;
@@ -1631,6 +1779,7 @@ export async function handleWebApiRequest(
           interactionId,
           roomId: state.roomId,
           actorId: actor.id,
+          actor: authActor,
           isMod
         };
         break;
@@ -1662,7 +1811,7 @@ export async function handleWebApiRequest(
 
     // Issue or refresh a signed session token when a web player joins or adopts a guest seat!
     let nextToken: string | undefined;
-    if (isWebRoom && result.ok && (!validTok || reissueToken)) {
+    if (isWebRoom && result.ok && ((canEstablishSession && !validTok) || reissueToken)) {
       nextToken = await signWebToken(
         {
           code,
@@ -1686,8 +1835,10 @@ export async function handleWebApiRequest(
         ok: result.ok,
         reply: sanitizeWebReply(result.reply, state, latestState),
         state: sanitizeRoomForWeb(latestState),
+        canManage: canManageRoom(latestState, authActor, isMod),
+        // A proof-only caller has no participant identity to hand back
         userId:
-          result.ok || latestState.publicAliases?.[actor.id]
+          hasRoomSession && (result.ok || latestState.publicAliases?.[actor.id])
             ? opaqueRoomUserId(latestState, actor.id)
             : null,
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})

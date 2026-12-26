@@ -7,6 +7,8 @@ export interface UserRef {
   ign?: string | null;
   maplePhotoUrl?: string | null;
   verified?: boolean;
+  /** World the verification was proven in; cross-device Leader matching requires it. */
+  verifiedWorld?: World;
 }
 
 export interface UserProfile {
@@ -61,6 +63,8 @@ export interface RoomState {
   world: World;
   leaderId: string | null;
   leaderName?: string | null;
+  /** Snapshot of the Leader, kept even while they hold no platform or queue entry. */
+  leader?: UserRef | null;
   spots: Spot[];
   queue: QueueEntry[];
   status: "opening" | "active" | "closed";
