@@ -28,6 +28,33 @@ interface CacheEntry<T> {
 const batchCache = new Map<string, CacheEntry<ClassicRankBatchCharacter | null>>();
 const guildCache = new Map<string, CacheEntry<ClassicRankGuild | null>>();
 
+// Upstream 429 cooldown: while active, nothing is sent to ClassicRank
+let rateLimitedUntil = 0;
+
+const inFlightSingle = new Map<string, Promise<ClassicRankLookupResult>>();
+const inFlightBatch = new Map<string, Promise<ClassicRankBatchResult>>();
+const inFlightGuild = new Map<string, Promise<ClassicRankGuildResult>>();
+
+function isCoolingDown(): boolean {
+  return Date.now() < rateLimitedUntil;
+}
+
+function startCooldown(res: Response): void {
+  const header = res.headers.get("Retry-After")?.trim() ?? "";
+  const seconds = /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
+  const clamped = Number.isFinite(seconds) ? Math.min(120, Math.max(5, seconds)) : 30;
+  rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + clamped * 1000);
+}
+
+function shareInFlight<T>(map: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> {
+  let pending = map.get(key);
+  if (!pending) {
+    pending = run().finally(() => map.delete(key));
+    map.set(key, pending);
+  }
+  return pending;
+}
+
 function readCache<T>(cache: Map<string, CacheEntry<T>>, key: string): CacheEntry<T> | undefined {
   const entry = cache.get(key);
   if (entry && entry.expiresAt <= Date.now()) {
@@ -55,6 +82,10 @@ export function clearClassicRankCache(): void {
   lookupCache.clear();
   batchCache.clear();
   guildCache.clear();
+  inFlightSingle.clear();
+  inFlightBatch.clear();
+  inFlightGuild.clear();
+  rateLimitedUntil = 0;
 }
 
 export const IGN_RE = /^[A-Za-z0-9]{2,13}$/;
@@ -74,7 +105,16 @@ const CLASSICRANK_EMBLEM_URL_RE =
 
 export function isAllowedClassicRankEmblemUrl(url?: unknown): url is string {
   // ".." would let an otherwise allowed path escape /assets/guildmarks/
-  return typeof url === "string" && CLASSICRANK_EMBLEM_URL_RE.test(url) && !url.includes("..");
+  if (typeof url !== "string" || !CLASSICRANK_EMBLEM_URL_RE.test(url)) return false;
+  const path = url.slice("https://classicrank.com".length);
+  return !path.includes("..") && !path.includes("/./") && !path.includes("//");
+}
+
+const CLASSICRANK_GUILD_URL_RE = /^https:\/\/classicrank\.com\/guild\/(windia|zenith)\/([^/?#\\\s]+)$/;
+
+function isAllowedClassicRankGuildUrl(url: string | null): url is string {
+  const segment = url ? CLASSICRANK_GUILD_URL_RE.exec(url)?.[2] : undefined;
+  return segment !== undefined && !/\.\.|%2e%2e|^(\.|%2e)$/i.test(segment);
 }
 
 export type ClassicRankGuildInfo = { name: string; id: number | null; emblem: string | null };
@@ -140,7 +180,7 @@ function apiHeaders(apiKey?: string): Record<string, string> {
   return {
     "User-Agent": USER_AGENT,
     Accept: "application/json",
-    ...(apiKey?.trim() ? { "X-API-Key": apiKey.trim() } : {})
+    ...(apiKey?.trim() ? { Authorization: `Bearer ${apiKey.trim()}` } : {})
   };
 }
 
@@ -183,6 +223,7 @@ async function resolveStaticPhotoUrl(
       signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS)
     });
     await res.body?.cancel().catch(() => {});
+    if (res.status === 429) startCooldown(res);
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("Location");
       if (loc && isAllowedClassicRankPhotoUrl(loc)) return loc;
@@ -214,6 +255,20 @@ export async function lookupClassicRankCharacter(
     }
     if (cached) lookupCache.delete(cacheKey);
   }
+  return shareInFlight(inFlightSingle, cacheKey, () =>
+    fetchCharacter(ign, worldSlug, cacheKey, fetchImpl, apiKey)
+  );
+}
+
+async function fetchCharacter(
+  ign: string,
+  worldSlug: string,
+  cacheKey: string,
+  fetchImpl: typeof fetch,
+  apiKey?: string
+): Promise<ClassicRankLookupResult> {
+  if (isCoolingDown()) return { ok: false, reason: "rate_limited" };
+  const now = Date.now();
   const url = `${CLASSICRANK_API_BASE}/characters/${encodeURIComponent(ign)}?world=${worldSlug}`;
 
   const cacheAndReturn = (result: ClassicRankLookupResult): ClassicRankLookupResult => {
@@ -244,6 +299,7 @@ export async function lookupClassicRankCharacter(
     }
     if (res.status === 429) {
       await res.body?.cancel().catch(() => {});
+      startCooldown(res);
       // Respect ClassicRank rate limits — never bypass 429 by hitting another endpoint
       return { ok: false, reason: "rate_limited" };
     }
@@ -254,13 +310,15 @@ export async function lookupClassicRankCharacter(
 
     const parsed = (await res.json()) as ClassicRankApiResponse;
     const data = parsed?.data;
-    if (!data || typeof data.name !== "string" || !data.name.trim()) {
+    if (!data || typeof data.name !== "string" || data.name.trim().toLowerCase() !== ign.toLowerCase()) {
       return cacheAndReturn({ ok: false, reason: "not_found" });
     }
 
     const rawPhoto = typeof data.photo === "string" ? data.photo.trim() : "";
     const photoUrl = rawPhoto ? await resolveStaticPhotoUrl(rawPhoto, fetchImpl) : null;
     if (!photoUrl) {
+      // A 429 on the avatar redirect says nothing about whether a portrait exists
+      if (isCoolingDown()) return { ok: false, reason: "rate_limited" };
       return cacheAndReturn({ ok: false, reason: "no_photo" });
     }
 
@@ -305,9 +363,29 @@ export async function lookupClassicRankCharactersBatch(
   }
   if (missing.size === 0) return { ok: true, characters };
 
+  const key = `${worldSlug}:${[...missing.keys()].sort().join(",")}`;
+  const fetched = await shareInFlight(inFlightBatch, key, () =>
+    fetchBatch(missing, world, apiKey, fetchImpl)
+  );
+  return { ...fetched, characters: [...characters, ...fetched.characters] };
+}
+
+async function fetchBatch(
+  requested: Map<string, string>,
+  world: World,
+  apiKey: string | undefined,
+  fetchImpl: typeof fetch
+): Promise<ClassicRankBatchResult> {
+  const characters: ClassicRankBatchCharacter[] = [];
+  if (isCoolingDown()) return { ok: false, reason: "rate_limited", characters };
+
+  const worldSlug = world === "Zenith" ? "zenith" : "windia";
+  const missing = new Map(requested);
+  // Guild fields need a partner key; asking without one gets the whole request refused
+  const fields = `name,level,job,photo,verified${apiKey?.trim() ? ",guild" : ""}`;
   const url =
     `${CLASSICRANK_API_BASE}/characters?world=${worldSlug}` +
-    `&names=${[...missing.values()].join(",")}&fields=name,level,job,photo,verified,guild`;
+    `&names=${[...missing.values()].join(",")}&fields=${fields}`;
 
   try {
     const res = await fetchImpl(url, {
@@ -318,6 +396,7 @@ export async function lookupClassicRankCharactersBatch(
     });
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
+      if (res.status === 429) startCooldown(res);
       return { ok: false, reason: res.status === 429 ? "rate_limited" : "unavailable", characters };
     }
     const data = ((await res.json()) as { data?: unknown })?.data;
@@ -372,6 +451,20 @@ export async function lookupClassicRankGuild(
   if (cached) {
     return cached.value ? { ok: true, guild: cached.value } : { ok: false, reason: "not_found" };
   }
+  return shareInFlight(inFlightGuild, cacheKey, () =>
+    fetchGuild(name, world, cacheKey, apiKey, fetchImpl)
+  );
+}
+
+async function fetchGuild(
+  name: string,
+  world: World,
+  cacheKey: string,
+  apiKey: string,
+  fetchImpl: typeof fetch
+): Promise<ClassicRankGuildResult> {
+  if (isCoolingDown()) return { ok: false, reason: "rate_limited" };
+  const worldSlug = world === "Zenith" ? "zenith" : "windia";
   const notFound = (): ClassicRankGuildResult => {
     writeCache(guildCache, MAX_GUILD_CACHE, cacheKey, null, MISS_CACHE_TTL_MS);
     return { ok: false, reason: "not_found" };
@@ -387,6 +480,7 @@ export async function lookupClassicRankGuild(
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
       if (res.status === 404) return notFound();
+      if (res.status === 429) startCooldown(res);
       return { ok: false, reason: res.status === 429 ? "rate_limited" : "unavailable" };
     }
     const data = ((await res.json()) as { data?: Record<string, unknown> })?.data;
@@ -414,7 +508,7 @@ export async function lookupClassicRankGuild(
       world,
       emblem: isAllowedClassicRankEmblemUrl(emblem) ? emblem : null,
       members: toNumber(data.members),
-      url: pageUrl?.startsWith("https://classicrank.com/") ? pageUrl : null,
+      url: isAllowedClassicRankGuildUrl(pageUrl) ? pageUrl : null,
       roster
     };
     writeCache(guildCache, MAX_GUILD_CACHE, cacheKey, guild, GUILD_CACHE_TTL_MS);

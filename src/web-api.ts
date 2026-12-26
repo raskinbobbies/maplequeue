@@ -449,6 +449,34 @@ function extractBearerToken(request: Request, url: URL): string | null {
   return url.searchParams.get("token") || null;
 }
 
+const PARTNER_LIMIT = 20;
+const PARTNER_WINDOW_MS = 60 * 1000;
+const MAX_PARTNER_IPS = 5000;
+const partnerHits = new Map<string, number[]>();
+
+export function clearPartnerRateLimits(): void {
+  partnerHits.clear();
+}
+
+// Per-isolate sliding window. Returns the seconds to wait, or 0 when the request is allowed
+function partnerRetryAfter(ip: string): number {
+  const now = Date.now();
+  const recent = (partnerHits.get(ip) ?? []).filter((t) => now - t < PARTNER_WINDOW_MS);
+  if (recent.length >= PARTNER_LIMIT) {
+    return Math.ceil((recent[0]! + PARTNER_WINDOW_MS - now) / 1000);
+  }
+  if (!partnerHits.has(ip) && partnerHits.size >= MAX_PARTNER_IPS) {
+    for (const [key, hits] of partnerHits) {
+      if (now - hits[hits.length - 1]! >= PARTNER_WINDOW_MS) partnerHits.delete(key);
+    }
+    const oldest = partnerHits.keys().next().value;
+    if (partnerHits.size >= MAX_PARTNER_IPS && oldest !== undefined) partnerHits.delete(oldest);
+  }
+  recent.push(now);
+  partnerHits.set(ip, recent);
+  return 0;
+}
+
 function jsonWithCors(
   request: Request,
   data: unknown,
@@ -535,7 +563,13 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: "Invalid world." }, 400);
     }
     const world: World = rawWorld === "zenith" ? "Zenith" : "Windia";
-    const apiKey = env.CLASSICRANK_API_KEY;
+    const apiKey = env.CLASSICRANK_API_KEY?.trim() || "";
+    const retryAfter = partnerRetryAfter(request.headers.get("CF-Connecting-IP") ?? "unknown");
+    if (retryAfter > 0) {
+      const limited = jsonWithCors(request, { ok: false, reason: "rate_limited" }, 429);
+      limited.headers.set("Retry-After", String(retryAfter));
+      return limited;
+    }
 
     if (url.pathname === "/api/web/classicrank/batch") {
       const names = (url.searchParams.get("names") ?? "")
@@ -547,7 +581,11 @@ export async function handleWebApiRequest(
       }
       const result = await lookupClassicRankCharactersBatch(names, world, apiKey);
       const body = { ok: true, world, characters: result.characters };
-      if (result.ok) return jsonWithCors(request, body, 200, "public, max-age=1800");
+      if (result.ok) {
+        const found = new Set(result.characters.map((c) => c.ign.toLowerCase()));
+        const complete = names.every((n) => found.has(n.toLowerCase()));
+        return jsonWithCors(request, body, 200, complete ? "public, max-age=1800" : "no-store");
+      }
       // Without a key, degrade to what is cached; failures are never publicly cacheable
       if (!apiKey && result.reason !== "rate_limited") return jsonWithCors(request, body);
       return jsonWithCors(

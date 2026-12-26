@@ -85,6 +85,9 @@ describe("classicrank character lookup and URL guards", () => {
       reason: "rate_limited"
     });
 
+    // Drop the 429 cooldown so later lookups reach the mock again
+    clearClassicRankCache();
+
     // Rejects off-origin redirect target
     expect(await lookupClassicRankCharacter("EvilRedirect", "Windia", mockFetch)).toEqual({
       ok: false,
@@ -119,6 +122,8 @@ describe("classicrank guild info, batch and roster", () => {
       "http://classicrank.com/assets/guildmarks/a.png",
       "https://classicrank.com/photos/1.png",
       "https://classicrank.com/assets/guildmarks/../../x.png",
+      "https://classicrank.com/assets/guildmarks/./a.png",
+      "https://classicrank.com/assets/guildmarks//a.png",
       "https://classicrank.com/assets/guildmarks/a.png?x=1",
       "https://classicrank.com/assets/guildmarks/a.svg",
       null
@@ -127,7 +132,7 @@ describe("classicrank guild info, batch and roster", () => {
     }
   });
 
-  it("sends X-API-Key only when set and sanitizes the single character guild", async () => {
+  it("sends a Bearer token only when the key is set and sanitizes the single character guild", async () => {
     const mockFetch = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
       Response.json({
         data: {
@@ -138,12 +143,13 @@ describe("classicrank guild info, batch and roster", () => {
         }
       })
     );
-    const res = await lookupClassicRankCharacter("Asianeu", "Windia", mockFetch as typeof fetch, "secret");
+    const res = await lookupClassicRankCharacter("Asianeu", "Windia", mockFetch as typeof fetch, " secret ");
     expect(res.ok && res.character.guild).toEqual({ name: "Delulu", id: 7, emblem: null });
-    expect(headerOf(mockFetch.mock.calls[0]![1], "X-API-Key")).toBe("secret");
+    expect(headerOf(mockFetch.mock.calls[0]![1], "Authorization")).toBe("Bearer secret");
+    expect(headerOf(mockFetch.mock.calls[0]![1], "X-API-Key")).toBeNull();
 
     await lookupClassicRankCharacter("Asianeu", "Windia", mockFetch as typeof fetch);
-    expect(headerOf(mockFetch.mock.calls[1]![1], "X-API-Key")).toBeNull();
+    expect(headerOf(mockFetch.mock.calls[1]![1], "Authorization")).toBeNull();
   });
 
   it("batches with dedupe, a 40-name cap, caching and no 429 retry", async () => {
@@ -185,6 +191,89 @@ describe("classicrank guild info, batch and roster", () => {
       await lookupClassicRankCharactersBatch(["Alpha", "Zulu"], "Windia", "k", limited as typeof fetch)
     ).toMatchObject({ ok: false, reason: "rate_limited", characters: [{ ign: "Alpha" }] });
     expect(limited).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a mismatched character record", async () => {
+    const decoy = vi.fn(async () =>
+      Response.json({ data: { name: "Decoy", photo: "https://classicrank.com/photos/1.png" } })
+    );
+    expect(await lookupClassicRankCharacter("Asianeu", "Windia", decoy as typeof fetch)).toEqual({
+      ok: false,
+      reason: "not_found"
+    });
+  });
+
+  it("only passes through ClassicRank guild page URLs", async () => {
+    const urlFor = async (url: string) => {
+      clearClassicRankCache();
+      const mock = vi.fn(async () => Response.json({ data: { name: "Delulu", url } }));
+      const res = await lookupClassicRankGuild("Delulu", "Windia", "k", mock as typeof fetch);
+      return res.ok ? res.guild.url : "failed";
+    };
+    const good = "https://classicrank.com/guild/windia/Delulu";
+    expect(await urlFor(good)).toBe(good);
+    for (const bad of [
+      "https://classicrank.com/logout?x=1",
+      "https://classicrank.com/guild/windia/..",
+      "https://classicrank.com/guild/windia/%2e%2E",
+      "https://classicrank.com/guild/windia/a?x=1",
+      "https://classicrank.com/guild/windia/a/b"
+    ]) {
+      expect(await urlFor(bad)).toBeNull();
+    }
+  });
+
+  it("cools down after a 429 for the Retry-After period", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const header of ["60", () => new Date(Date.now() + 60_000).toUTCString()]) {
+        clearClassicRankCache();
+        const retryAfter = typeof header === "function" ? header() : header;
+        const mock = vi.fn(
+          async () => new Response("no", { status: 429, headers: { "Retry-After": retryAfter } })
+        );
+        const fetchImpl = mock as typeof fetch;
+        const limited = { ok: false, reason: "rate_limited" };
+
+        expect(await lookupClassicRankGuild("One", "Windia", "k", fetchImpl)).toEqual(limited);
+        vi.advanceTimersByTime(50_000);
+        expect(await lookupClassicRankGuild("Two", "Windia", "k", fetchImpl)).toEqual(limited);
+        expect(await lookupClassicRankCharacter("Alpha", "Windia", fetchImpl, "k")).toEqual(limited);
+        expect(await lookupClassicRankCharactersBatch(["Alpha"], "Windia", "k", fetchImpl)).toMatchObject(limited);
+        expect(mock).toHaveBeenCalledTimes(1);
+
+        vi.advanceTimersByTime(11_000);
+        await lookupClassicRankGuild("Two", "Windia", "k", fetchImpl);
+        expect(mock).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("makes one upstream call for concurrent identical lookups", async () => {
+    const mock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      const character = { name: "Alpha", photo: "https://classicrank.com/photos/1.png" };
+      if (url.pathname.includes("/guilds/")) return Response.json({ data: { name: "Delulu" } });
+      return Response.json({ data: url.searchParams.has("names") ? [character] : character });
+    });
+    const fetchImpl = mock as typeof fetch;
+    const five = <T>(run: () => Promise<T>) => Promise.all(Array.from({ length: 5 }, run));
+
+    await five(() => lookupClassicRankCharacter("Alpha", "Windia", fetchImpl, "k"));
+    expect(mock).toHaveBeenCalledTimes(1);
+    await five(() => lookupClassicRankGuild("Delulu", "Windia", "k", fetchImpl));
+    expect(mock).toHaveBeenCalledTimes(2);
+    const batches = await five(() => lookupClassicRankCharactersBatch(["Alpha", "Bravo"], "Windia", "k", fetchImpl));
+    expect(mock).toHaveBeenCalledTimes(3);
+    expect(batches.map((b) => b.characters.length)).toEqual([1, 1, 1, 1, 1]);
+  });
+
+  it("omits guild from batch fields without a key", async () => {
+    const mock = vi.fn(async (_url: RequestInfo | URL) => Response.json({ data: [] }));
+    await lookupClassicRankCharactersBatch(["Alpha"], "Windia", "  ", mock as typeof fetch);
+    expect(String(mock.mock.calls[0]![0])).toMatch(/fields=name,level,job,photo,verified$/);
   });
 
   it("looks up a guild roster, flags probablyLeft and caches", async () => {
