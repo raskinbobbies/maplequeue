@@ -75,7 +75,8 @@ export interface DiscordClient {
     ch: number,
     nonce?: string,
     allowInlineRetry?: boolean,
-    offerExpiresAt?: number | null
+    offerExpiresAt?: number | null,
+    spotOccupied?: boolean
   ): Promise<void>;
   /** Posts a plain message that pings only `mentionUserIds`, and returns its message ID. */
   sendNotice(
@@ -431,11 +432,13 @@ export function createDiscordClient(
       ch,
       nonce,
       allowInlineRetry = false,
-      offerExpiresAt = null
+      offerExpiresAt = null,
+      spotOccupied = false
     ) {
+      const headline = spotOccupied ? "you're up next for" : "your spot is up on";
       const content =
         offerExpiresAt !== null
-          ? `<@${userId}> your spot is up on **${spotLabel}** at **${mapName} (Ch. ${ch})**! Click **✓ Claim Spot** below (expires <t:${Math.floor(offerExpiresAt / 1000)}:R>), or click **Leave** to pass.`
+          ? `<@${userId}> ${headline} **${spotLabel}** at **${mapName} (Ch. ${ch})**! Click **✓ Claim Spot** below (expires <t:${Math.floor(offerExpiresAt / 1000)}:R>), or click **Leave** to pass.`
           : `<@${userId}> your spot is up! You're on **${spotLabel}** at **${mapName} (Ch. ${ch})**.`;
       await requestJson(
         "POST",

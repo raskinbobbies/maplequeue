@@ -354,6 +354,8 @@ type PendingExpiryPingRow = {
   room_id: string;
   spot_index: number;
   offered_name: string;
+  /** Null on rows queued before pre-offers existed. */
+  offered_user_id: string | null;
   expires_at: number;
   next_retry_at: number;
   attempts: number;
@@ -492,6 +494,7 @@ export class MapRoomDO extends DurableObject<Env> {
           room_id TEXT NOT NULL,
           spot_index INTEGER NOT NULL,
           offered_name TEXT NOT NULL,
+          offered_user_id TEXT,
           expires_at INTEGER NOT NULL,
           next_retry_at INTEGER NOT NULL,
           attempts INTEGER NOT NULL
@@ -640,6 +643,13 @@ export class MapRoomDO extends DurableObject<Env> {
         ctx.storage.sql.exec(
           "ALTER TABLE message_attachments ADD COLUMN image_retry_after INTEGER NOT NULL DEFAULT 0"
         );
+      }
+
+      const expiryCols = ctx.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(pending_expiry_pings)")
+        .toArray();
+      if (expiryCols.length > 0 && !expiryCols.some((c) => c.name === "offered_user_id")) {
+        ctx.storage.sql.exec("ALTER TABLE pending_expiry_pings ADD COLUMN offered_user_id TEXT");
       }
 
       const profCols = ctx.storage.sql
@@ -889,13 +899,14 @@ export class MapRoomDO extends DurableObject<Env> {
       const id = `x${offer.offeredAt.toString(36)}-${spot.index}-${roomId.slice(-8)}`;
       this.ctx.storage.sql.exec(
         `INSERT OR IGNORE INTO pending_expiry_pings
-         (id, channel_id, room_id, spot_index, offered_name, expires_at, next_retry_at, attempts)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+         (id, channel_id, room_id, spot_index, offered_name, offered_user_id, expires_at, next_retry_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
         id,
         channelId,
         roomId,
         spot.index,
         sanitizeLabel(offer.user.ign || offer.user.name, 32) || "Player",
+        offer.user.id,
         now + EXPIRY_PING_MAX_AGE_MS,
         Math.max(now, this.getBlockedUntil())
       );
@@ -905,7 +916,7 @@ export class MapRoomDO extends DurableObject<Env> {
   private async flushExpiryPings(stickyRepostRooms: Set<string>): Promise<void> {
     const due = this.ctx.storage.sql
       .exec<PendingExpiryPingRow>(
-        "SELECT id, channel_id, room_id, spot_index, offered_name, expires_at, next_retry_at, attempts FROM pending_expiry_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
+        "SELECT id, channel_id, room_id, spot_index, offered_name, offered_user_id, expires_at, next_retry_at, attempts FROM pending_expiry_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
         Date.now()
       )
       .toArray();
@@ -918,22 +929,22 @@ export class MapRoomDO extends DurableObject<Env> {
       const send = async (): Promise<string | null> => {
         const latest = this.loadState();
         const spot = latest?.spots[ping.spot_index];
-        // "The spot is open again" must still be true when it arrives, and someone must be leading
+        // The offer must still be lapsed when the ping arrives, and someone must be leading
         if (
           Date.now() >= ping.expires_at ||
           latest?.roomId !== ping.room_id ||
           latest.status !== "active" ||
           !latest.leaderId ||
           !spot ||
-          spot.occupant ||
-          spot.pendingOffer
+          spot.pendingOffer ||
+          (spot.occupant !== null && spot.occupant.id === ping.offered_user_id)
         ) {
           return null;
         }
         const mentionId = /^\d{15,22}$/.test(latest.leaderId) ? latest.leaderId : null;
         const leaderName = latest.leader?.ign || latest.leader?.name || latest.leaderName || "";
         const leader = mentionId ? `<@${mentionId}>` : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
-        const content = `⏰ ${leader} — **${ping.offered_name}** didn't claim **${spot.index + 1} · ${sanitizeLabel(spot.label, 24)}** in time. The spot is open again.`;
+        const content = `⏰ ${leader} — **${ping.offered_name}** didn't claim **${spot.index + 1} · ${sanitizeLabel(spot.label, 24)}** in time.${spot.occupant ? "" : " The spot is open again."}`;
         return this.discord.sendNotice(ping.channel_id, content, mentionId ? [mentionId] : [], ping.id);
       };
       try {
@@ -1349,7 +1360,8 @@ export class MapRoomDO extends DurableObject<Env> {
                 latest.ch,
                 ping.id,
                 false,
-                matchesOffer ? spot!.pendingOffer!.expiresAt : null
+                matchesOffer ? spot!.pendingOffer!.expiresAt : null,
+                matchesOffer && Boolean(spot!.occupant)
               );
               this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
               stickyRepostRooms.add(ping.room_id);

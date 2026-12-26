@@ -188,6 +188,7 @@ const ACTIONS_WITH_SLUG = new Set([
   "ign",
   "ign_modal",
   "mp_seat",
+  "mp_hand",
   "mp_queue",
   "mp_off",
   "mp_lead",

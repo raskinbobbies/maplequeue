@@ -346,6 +346,52 @@ describe("MapRoomDO spot offer expiry", () => {
     expect(room.rows("pending_deletes")).toEqual([]);
   });
 
+  it("pings for a lapsed pre-offer while the occupant stays seated", async () => {
+    const { room, flush, command, state, leader } = await setup();
+    // Seat a player on Spot 1, then offer that occupied spot to another waiter
+    const seated = "323456789012345678";
+    await command({ type: "join", actor: { id: seated, name: "Seated", avatar: null } });
+    await command({ type: "seat_move", spotIndex: 0, targetUserId: seated, actor: leader, isMod: false });
+    const next = "423456789012345678";
+    await command({ type: "join", actor: { id: next, name: "Next", avatar: null } });
+    await command({ type: "fill", spotIndex: 0, targetUserId: next, actor: leader, isMod: false });
+    vi.setSystemTime(EXPIRY);
+    await room.alarm();
+    await flush();
+
+    expect((await state()).spots[0]!.occupant?.id).toBe(seated);
+    expect(notices.map((n) => n.content)).toContain(
+      `⏰ <@${LEADER}> — **Next** didn't claim **1 · Top** in time.`
+    );
+  });
+
+  it("drops the ping once the offered player holds the spot anyway", async () => {
+    const { room, flush, command, state, rows, leader } = await setup();
+    noticeStatus = 500;
+    vi.setSystemTime(EXPIRY);
+    await state();
+    await command({ type: "join", actor: { id: OFFERED, name: "Aimie", avatar: null } });
+    await command({ type: "seat_move", spotIndex: 1, targetUserId: OFFERED, actor: leader, isMod: false });
+    noticeStatus = 200;
+    vi.setSystemTime(EXPIRY + 60_000);
+    await room.alarm();
+    await flush();
+    expect(rows("pending_expiry_pings")).toEqual([]);
+    expect(notices).toEqual([]);
+  });
+
+  it("adds the offered player column to a deployed ping table", async () => {
+    const db = createSqliteState();
+    const first = await setup({ db });
+    db.sql.exec("ALTER TABLE pending_expiry_pings DROP COLUMN offered_user_id");
+
+    const room = new MapRoomDO(db.state, { DISCORD_BOT_TOKEN: "t" } as unknown as Env);
+    vi.setSystemTime(EXPIRY);
+    await room.alarm();
+    await first.flush();
+    expect(notices).toHaveLength(1);
+  });
+
   it("boots a deployed database that has neither new table", async () => {
     const db = createSqliteState();
     const first = await setup({ db });

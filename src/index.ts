@@ -1475,7 +1475,7 @@ async function handleComponent(
     return Response.json({ type: 7, data: subPanel });
   }
 
-  if (["mp_seat", "mp_queue", "mp_eta", "mp_off", "mp_lead", "mp_remove"].includes(parsed.action)) {
+  if (["mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_lead", "mp_remove"].includes(parsed.action)) {
     const targetUserId = parsed.arg;
     if (!targetUserId) return ephemeralReply("Invalid button payload.");
     const base = {
@@ -1496,6 +1496,10 @@ async function handleComponent(
     } else if (parsed.action === "mp_seat") {
       if (spotIndex === null) return ephemeralReply("Invalid spot selection.");
       cmd = { type: "seat_move", spotIndex, ...base };
+    } else if (parsed.action === "mp_hand") {
+      // Only waitlisted players can be offered a spot; the room rejects anyone else
+      if (spotIndex === null) return ephemeralReply("Invalid spot selection.");
+      cmd = { type: "fill", spotIndex, ...base };
     } else if (parsed.action === "mp_queue") {
       if (spotIndex === null && value !== "any") return ephemeralReply("Invalid spot selection.");
       cmd = { type: "move_to_queue", preferredSpots: spotIndex === null ? [] : [spotIndex], ...base };

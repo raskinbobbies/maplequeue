@@ -885,9 +885,6 @@ export function offerSpot(
   }
   const spot = state.spots[spotIndex];
   if (!spot) return { ok: false, error: "That platform no longer exists." };
-  if (spot.occupant) {
-    return { ok: false, error: `**${spot.index + 1} · ${spot.label}** is already taken.` };
-  }
   if (spot.pendingOffer && now < spot.pendingOffer.expiresAt) {
     return {
       ok: false,
@@ -918,8 +915,9 @@ export function offerSpot(
   const [entry] = next.queue.splice(qIdx, 1);
   if (!entry) return { ok: false, error: "Waitlist is empty." };
 
-  // Non-Discord in-game guests cannot click Discord's Claim button, so seat them immediately without a Discord ping
-  if (isGuestUserId(entry.user.id)) {
+  // Non-Discord in-game guests cannot click Discord's Claim button, so seat them immediately without a Discord ping.
+  // On an occupied spot they get an offer instead, which the Leader claims for them once the player has left.
+  if (isGuestUserId(entry.user.id) && !nextSpot.occupant) {
     nextSpot.pendingOffer = null;
     nextSpot.occupant = entry.user;
     nextSpot.seatedAt = now;
@@ -946,7 +944,9 @@ export function offerSpot(
     ok: true,
     state: next,
     visualChanged: true,
-    reply: `Offered **${nextSpot.index + 1} · ${nextSpot.label}** to ${formatUserMention(entry.user)} (5 min to claim).`,
+    reply: `Offered **${nextSpot.index + 1} · ${nextSpot.label}** to ${formatUserMention(entry.user)} (5 min to claim).${
+      isGuestUserId(entry.user.id) ? " They're in-game only — click **✓ Claim Spot** for them." : ""
+    }`,
     promoted: {
       user: entry.user,
       spotIndex: nextSpot.index,
@@ -968,12 +968,14 @@ export function claimSpot(
   }
   const spot = state.spots[spotIndex];
   if (!spot) return { ok: false, error: "That platform no longer exists." };
-  if (spot.occupant) {
-    return { ok: false, error: `**${spot.index + 1} · ${spot.label}** is already occupied.` };
-  }
   const offer = spot.pendingOffer;
   if (!offer) {
-    return { ok: false, error: `No active spot offer on **${spot.index + 1} · ${spot.label}**.` };
+    return {
+      ok: false,
+      error: spot.occupant
+        ? `**${spot.index + 1} · ${spot.label}** is already occupied.`
+        : `No active spot offer on **${spot.index + 1} · ${spot.label}**.`
+    };
   }
   if (now >= offer.expiresAt) {
     return { ok: false, error: "That spot offer has expired." };
@@ -992,6 +994,10 @@ export function claimSpot(
   const nextSpot = next.spots[spotIndex]!;
   // The claimer was just checked live, so proof stored on the offer is not carried over
   const claimant = isOfferedUser ? actor : offer.user;
+  // A pre-offered player takes over from whoever is still seated, who leaves the party
+  const displaced = nextSpot.occupant;
+  recordSpotStint(next, nextSpot, now, "replaced");
+  nextSpot.occupant = null;
   // Another device may have taken this character's verified place since the offer was made
   const seatedUser = findVerifiedTwin(next, claimant)
     ? withProof(claimant, state.world, false)
@@ -1002,15 +1008,21 @@ export function claimSpot(
   nextSpot.spotSeatedAt = now;
   nextSpot.leavingAt = null;
   ensureLeaderWhenSeated(next, seatedUser);
+  // Same as a replacement in seatOrMoveUser: a Leader keeps the role
+  if (displaced) {
+    recordRecentPlayer(next, displaced);
+    dropAbsentClaim(next);
+  }
   recordRecentPlayer(next, seatedUser);
   bumpRevision(next, now, true);
+  const reply = isOfferedUser
+    ? `Claimed **${nextSpot.index + 1} · ${nextSpot.label}**! Good luck grinding.`
+    : `Seated ${formatUserMention(seatedUser)} on **${nextSpot.index + 1} · ${nextSpot.label}**.`;
   return {
     ok: true,
     state: next,
     visualChanged: true,
-    reply: isOfferedUser
-      ? `Claimed **${nextSpot.index + 1} · ${nextSpot.label}**! Good luck grinding.`
-      : `Seated ${formatUserMention(seatedUser)} on **${nextSpot.index + 1} · ${nextSpot.label}**.`
+    reply: displaced ? `${reply} ${formatUserMention(displaced)} left the party.` : reply
   };
 }
 
@@ -1047,6 +1059,13 @@ export function seatOrMoveUser(
       };
     }
     const displaced = dest.occupant;
+    // A swap would seat the other player on a spot that is promised to someone else
+    if (displaced && fromSpot.pendingOffer && now < fromSpot.pendingOffer.expiresAt) {
+      return {
+        ok: false,
+        error: `**${fromSpot.index + 1} · ${fromSpot.label}** has a pending offer for ${formatUserMention(fromSpot.pendingOffer.user)}. Remove it first.`
+      };
+    }
     const displacedSeatedAt = dest.seatedAt;
     const displacedLeavingAt = dest.leavingAt ?? null;
     const reason = displaced ? "swapped" : "moved";

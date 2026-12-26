@@ -120,7 +120,7 @@ describe("discord-security", () => {
     }
 
     const alias = "p_0123456789abcdef";
-    for (const action of ["mp_seat", "mp_queue", "mp_off", "mp_lead", "mp_remove"]) {
+    for (const action of ["mp_seat", "mp_hand", "mp_queue", "mp_off", "mp_lead", "mp_remove"]) {
       const id = buildCustomId("1".repeat(20), action, alias);
       expect(id.length).toBeLessThanOrEqual(100);
       expect(parseCustomId(id)).toEqual({ roomId: "1".repeat(20), action, arg: alias });

@@ -371,7 +371,11 @@ function drawSpots(
 
   anchors.forEach(({ spot, px, py, cx, cy, user, isLead }, i) => {
     const isPending = !spot.occupant && Boolean(spot.pendingOffer);
-    const tag = toGlyphText(spot.label, 12, `SPOT ${i + 1}`);
+    // A pre-offer: the occupant stays primary, with the incoming player called out
+    const nextUp = spot.occupant ? (spot.pendingOffer?.user ?? null) : null;
+    const tag = nextUp
+      ? `NEXT: ${displayName(nextUp, "PLAYER")}`
+      : toGlyphText(spot.label, 12, `SPOT ${i + 1}`);
     const waiters = spotWaiters[i] ?? [];
 
     const ign = user ? displayName(user, `P${i + 1}`) : "";
@@ -448,7 +452,7 @@ function drawSpots(
         );
       }
       pins.push(av.body, drawVerifiedRing(user, cx, cy, r));
-      if (isPending) {
+      if (isPending || nextUp) {
         pins.push(
           `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r + 4}" fill="none" stroke="#f0b232" stroke-width="2" stroke-dasharray="4 3"/>`
         );
@@ -470,7 +474,7 @@ function drawSpots(
         <rect x="${at.x.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="${pillH}" rx="${twoLines ? 8 : 10}" fill="#0d0f16" fill-opacity="${user ? 0.92 : 0.78}" stroke="${stroke}" stroke-width="1.3"${user ? "" : ' stroke-dasharray="4 3"'}/>
         ${drawSpotBadge(at.x + 13, pillY + pillH / 2, 9.5, i)}
         ${drawVectorText(main, textX, pillY + (twoLines ? (dense ? 11 : 12.5) : pillH / 2), mainScale, mainColor, 2.1, "left")}
-        ${twoLines ? drawVectorText(tag, textX, pillY + (dense ? 24 : 26.5), tagScale, "#aab3c5", 1.9, "left") : ""}
+        ${twoLines ? drawVectorText(tag, textX, pillY + (dense ? 24 : 26.5), tagScale, nextUp ? "#ffd156" : "#aab3c5", 1.9, "left") : ""}
       </g>`
     );
 

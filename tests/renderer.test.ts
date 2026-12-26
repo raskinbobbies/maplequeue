@@ -464,6 +464,18 @@ describe("full-width schematic card", () => {
   });
 });
 
+describe("pre-offer on an occupied spot", () => {
+  it("keeps the occupant on the map and calls out who is next", () => {
+    const room = busyRoom("my-custom-map");
+    room.spots[0]!.pendingOffer = { user: { ...u("9", "Incoming"), ign: "Incoming" }, offeredAt: 1000, expiresAt: 9000 };
+    const svg = buildTacticalCardSvg(room, new Map(), {});
+    const onMap = svg.slice(svg.indexOf('id="map-spots"'), svg.indexOf('id="queue-dock"'));
+    expect(onMap).toContain('data-label="MIUPHA" data-tag="NEXT: INCOMING"');
+    expect(onMap).not.toContain("OFFERED: INCOMING");
+    expect(onMap).toContain('stroke-dasharray="4 3"');
+  });
+});
+
 describe("canonical schematic geometry", () => {
   // Mirrored in maplechat: change both together
   it.each([
