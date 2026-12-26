@@ -36,6 +36,7 @@ import {
   removeUser,
   seatOrMoveUser,
   serializeRoomForWeb,
+  isStaleDiscordCode,
   updateQueuePreference,
   setSpotEta,
   type LeaderActor,
@@ -284,6 +285,8 @@ export type RoomCommand =
   | {
       type: "refresh_user";
       interactionId: string;
+      /** When set, only that room is refreshed, never a replacement in the same channel. */
+      roomId?: string;
       actor: UserRef;
     };
 
@@ -1542,10 +1545,15 @@ export class MapRoomDO extends DurableObject<Env> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/ws" && request.method === "GET") {
+      const current = this.reconcileExpiry(Date.now());
+      // Checked here, with no await before the accept, so a replacement board cannot slip in between
+      const discordCode = url.searchParams.get("discordCode");
+      if (discordCode !== null && (current?.status !== "active" || isStaleDiscordCode(current, discordCode))) {
+        return Response.json({ ok: false, error: "This map queue is no longer active." }, { status: 404 });
+      }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server);
-      const current = this.reconcileExpiry(Date.now());
       if (current) {
         try {
           server.send(
@@ -2556,7 +2564,7 @@ export class MapRoomDO extends DurableObject<Env> {
 
     if (cmd.type === "refresh_user") {
       const current = this.reconcileExpiry(now);
-      if (!current || current.status !== "active") {
+      if (!current || current.status !== "active" || (cmd.roomId && current.roomId !== cmd.roomId)) {
         return { ok: true, reply: "No active board to refresh." };
       }
       const outcome = refreshUserInRoom(current, cmd.actor, now);

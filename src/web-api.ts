@@ -17,7 +17,9 @@ import {
 } from "./classicrank.ts";
 import { isGuestUserId, sanitizeLabel, sanitizeNote } from "./discord-security.ts";
 import {
+  buildDiscordWebRoomCode,
   canManageRoom,
+  isStaleDiscordCode,
   ETA_FORBIDDEN_ERROR,
   ETA_STALE_ERROR,
   findVerifiedTwin,
@@ -47,6 +49,8 @@ import {
   type VerifiedIgnRecord
 } from "./verify.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
+
+export { buildDiscordWebRoomCode };
 
 export const WEB_APP_ORIGIN = "https://maplelounge.app";
 export const WEB_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
@@ -299,19 +303,6 @@ export function generateRoomCode(prefix = ""): string {
   let out = prefix;
   for (const b of bytes) out += alphabet[b % alphabet.length];
   return out;
-}
-
-export function buildDiscordWebRoomCode(guildId: string, channelId: string): string {
-  // Deterministic 10-char code for a Discord channel so the link stays stable for its room
-  let h1 = 2166136261;
-  let h2 = 0x9e3779b9;
-  const str = `${guildId}:${channelId}`;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
-    h2 = Math.imul(h2 ^ (ch + i), 2246822519) >>> 0;
-  }
-  return `dc${h1.toString(36).padStart(6, "0").slice(0, 5)}${h2.toString(36).padStart(6, "0").slice(0, 5)}`;
 }
 
 export function buildWebRoomUrl(code: string, token?: string, verifyPassToken?: string): string {
@@ -610,6 +601,7 @@ async function persistLateLeaderProof(
     body: JSON.stringify({
       type: "refresh_user",
       interactionId: `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}:verified`,
+      roomId: state.roomId,
       // A web session carries no Discord avatar or name, so keep the ones already on the board
       actor: {
         ...actor,
@@ -651,12 +643,6 @@ async function resolveWebIgnOwnership(
     status: 403,
     error: `**${rec.ign}** (${rec.world}) is a ✓ Verified character owned by another player.`
   };
-}
-
-/** A Discord channel's object outlives its rooms, so a code only opens the room it was issued for. */
-function isStaleDiscordCode(state: RoomState, doName: string, code: string): boolean {
-  if (doName.startsWith("web:") || state.source === "web") return false;
-  return (state.webCode || buildDiscordWebRoomCode(state.guildId, state.channelId)) !== code;
 }
 
 export async function upsertDirectoryEntry(
@@ -1495,16 +1481,17 @@ export async function handleWebApiRequest(
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426, headers: corsHeaders(request) });
     }
-    if (!doName.startsWith("web:")) {
-      const stateRes = await stub.fetch("https://room.internal/state");
-      const { state } = (await stateRes.json()) as { state: RoomState | null };
-      if (!state || isStaleDiscordCode(state, doName, code)) {
-        return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
-      }
-    }
-    return stub.fetch("https://room.internal/ws", {
+    // A Discord room's code is checked inside the object, in the same turn that accepts the socket
+    const query = doName.startsWith("web:") ? "" : `?discordCode=${encodeURIComponent(code)}`;
+    const wsRes = await stub.fetch(`https://room.internal/ws${query}`, {
       headers: request.headers
     });
+    if (wsRes.status === 101) return wsRes;
+    return jsonWithCors(
+      request,
+      { ok: false, error: wsRes.status === 404 ? "This map queue is no longer active." : "Could not load room." },
+      wsRes.status
+    );
   }
 
   // 7. Fetch live room state + caller role
@@ -1528,7 +1515,7 @@ export async function handleWebApiRequest(
     if (!state) {
       return jsonWithCors(request, { ok: false, error: "Room not found." }, 404);
     }
-    if (isStaleDiscordCode(state, doName, code)) {
+    if (!doName.startsWith("web:") && isStaleDiscordCode(state, code)) {
       return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
     }
     const validGetTok =
@@ -1548,7 +1535,19 @@ export async function handleWebApiRequest(
       };
       if (await persistLateLeaderProof(stub, state, sessionActor, liveIgn)) {
         const fresh = await stub.fetch("https://room.internal/state");
-        if (fresh.ok) state = ((await fresh.json()) as { state: RoomState | null }).state ?? state;
+        if (!fresh.ok) {
+          return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
+        }
+        const refreshed = ((await fresh.json()) as { state: RoomState | null }).state;
+        // The channel may have opened a replacement board since the first read
+        if (
+          !refreshed ||
+          refreshed.roomId !== state.roomId ||
+          (!doName.startsWith("web:") && isStaleDiscordCode(refreshed, code))
+        ) {
+          return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
+        }
+        state = refreshed;
       }
     }
     const canManage = canManageRoom(
@@ -1609,7 +1608,7 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: "Could not load room." }, 500);
     }
     const { state } = (await stateRes.json()) as { state: RoomState | null };
-    if (!state || state.status !== "active" || isStaleDiscordCode(state, doName, code)) {
+    if (!state || state.status !== "active" || (!doName.startsWith("web:") && isStaleDiscordCode(state, code))) {
       return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
     }
 

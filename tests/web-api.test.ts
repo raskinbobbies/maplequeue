@@ -1736,6 +1736,9 @@ describe("direct Web entry into Discord-opened rooms", () => {
     const rooms = new Map<string, MapRoomDO>();
     const sockets: Array<{ send: () => void; close: (code: number) => void }> = [];
     const outage = { ownership: false };
+    const accepted = vi.fn();
+    /** Lets a test act in the middle of a request, where a concurrent one could land. */
+    const hooks: { room?: (body: string) => Promise<void>; discordPost?: () => Promise<void> } = {};
     env.MAP_ROOMS = {
       idFromName: (name: string) => name,
       get: (name: string) => {
@@ -1743,13 +1746,15 @@ describe("direct Web entry into Discord-opened rooms", () => {
         if (!room) {
           const { state } = createSqliteState();
           if (name === "g1:c1") state.getWebSockets = () => sockets as unknown as WebSocket[];
+          state.acceptWebSocket = accepted;
           rooms.set(name, (room = new MapRoomDO(state, env)));
         }
         return {
-          fetch: async (url: string, init?: RequestInit) =>
-            outage.ownership && url.includes("/verified-ign?")
-              ? new Response("busy", { status: 503 })
-              : room.fetch(new Request(url, init))
+          fetch: async (url: string, init?: RequestInit) => {
+            if (outage.ownership && url.includes("/verified-ign?")) return new Response("busy", { status: 503 });
+            await hooks.room?.(String(init?.body ?? ""));
+            return room.fetch(new Request(url, init));
+          }
         };
       }
     } as unknown as DurableObjectNamespace;
@@ -1758,7 +1763,10 @@ describe("direct Web entry into Discord-opened rooms", () => {
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         if (!String(url).includes("discord.com")) return Response.json({}, { status: 404 });
-        if (init?.method === "POST") posted.push(String(init.body));
+        if (init?.method === "POST") {
+          posted.push(String(init.body));
+          await hooks.discordPost?.();
+        }
         return Response.json({ id: "900000000000000001" });
       })
     );
@@ -1805,8 +1813,102 @@ describe("direct Web entry into Discord-opened rooms", () => {
       };
     };
     const flushPings = () => rooms.get("g1:c1")!.alarm();
-    return { env, code, api, request, openBoard, command, rawState, discordSession, verified, posted, flushPings, sockets, outage };
+    const closeBoard = () =>
+      command({
+        type: "close", interactionId: "close-r1", roomId: "r1", actorId: LEADER,
+        actor: { id: LEADER, name: "Lead", avatar: null }, isMod: true
+      });
+    return {
+      env, code, api, request, openBoard, closeBoard, command, rawState, discordSession, verified, posted,
+      flushPings, sockets, outage, accepted, hooks, stub
+    };
   }
+
+  /** Node cannot build a 101 response or a WebSocketPair, so stand in for both. */
+  function stubWebSockets() {
+    vi.stubGlobal("WebSocketPair", class {
+      0 = {};
+      1 = { send: () => {}, close: () => {} };
+    });
+    vi.stubGlobal("Response", class extends Response {
+      constructor(body?: BodyInit | null, init?: ResponseInit) {
+        super(body, init?.status === 101 ? {} : init);
+        if (init?.status === 101) Object.defineProperty(this, "status", { value: 101 });
+      }
+    });
+  }
+
+  it("checks a Discord room code inside the object before accepting a socket", async () => {
+    const { env, code, openBoard, closeBoard, rawState, accepted, hooks, stub } = await setup();
+    stubWebSockets();
+    const viaApi = (roomCode: string) =>
+      worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms/${roomCode}/ws`, {
+          headers: { Upgrade: "websocket", Origin: "https://maplelounge.app" }
+        }),
+        env
+      );
+    const direct = async (roomCode: string) =>
+      (await stub().fetch(`https://room.internal/ws?discordCode=${roomCode}`)).status;
+
+    expect((await viaApi(code)).status).toBe(101);
+    expect(await direct(code)).toBe(101);
+
+    await closeBoard();
+    const during: number[] = [];
+    hooks.discordPost = async () => {
+      hooks.discordPost = undefined;
+      expect((await rawState()).status).toBe("opening");
+      accepted.mockClear();
+      // The reservation has no code of its own yet, so the channel's derived code is the only match
+      during.push(await direct(code), await direct(buildDiscordWebRoomCode("g1", "c1")));
+    };
+    const nextCode = await openBoard("r2");
+    expect(during).toEqual([404, 404]);
+    expect(await direct(code)).toBe(404);
+    const stale = await viaApi(code);
+    expect(stale.status).toBe(404);
+    expect(stale.headers.get("Access-Control-Allow-Origin")).toBe("https://maplelounge.app");
+    expect(accepted).not.toHaveBeenCalled();
+    expect((await viaApi(nextCode)).status).toBe(101);
+
+    const web = await worker.fetch(
+      new Request("https://queue.maplelounge.app/api/web/rooms", {
+        method: "POST",
+        body: JSON.stringify({ mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Webby" } })
+      }),
+      env
+    );
+    const webCode = ((await web.json()) as { code: string }).code;
+    await env.MAP_ROOMS.get(`web:${webCode}` as never).fetch("https://room.internal/command", {
+      method: "POST",
+      body: JSON.stringify({
+        type: "attach_discord", interactionId: "a1", guildId: "g1", channelId: "c2", canAttachFiles: false
+      })
+    });
+    expect((await viaApi(webCode)).status).toBe(101);
+  });
+
+  it("answers 404 when the board is replaced while a late Leader proof is saved", async () => {
+    const { code, request, openBoard, closeBoard, rawState, discordSession, verified, hooks } = await setup();
+    const headers = {
+      ...(await discordSession(LEADER, "Alpha")),
+      ...(await verified("Alpha", `discord:${LEADER}`))
+    };
+    hooks.room = async (body) => {
+      if (!body.includes('"refresh_user"')) return;
+      hooks.room = undefined;
+      await closeBoard();
+      await openBoard("r2");
+    };
+    const res = await request(code, { headers });
+    expect(res.status).toBe(404);
+    expect(res.body).not.toHaveProperty("state");
+    expect(res.body).not.toHaveProperty("canManage");
+    const replacement = await rawState();
+    expect(replacement.roomId).toBe("r2");
+    expect(replacement.leader?.verifiedWorld).toBeUndefined();
+  });
 
   it("mints nothing for an adopt_guest that links no seat", async () => {
     const { api, command, rawState, verified } = await setup();

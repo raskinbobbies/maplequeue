@@ -358,6 +358,25 @@ function ensureLeaderWhenSeated(state: RoomState, user: UserRef): void {
   if (!state.leaderId && !isGuestUserId(user.id)) setLeader(state, user);
 }
 
+export function buildDiscordWebRoomCode(guildId: string, channelId: string): string {
+  // Deterministic 10-char code for a Discord channel so the link stays stable for its room
+  let h1 = 2166136261;
+  let h2 = 0x9e3779b9;
+  const str = `${guildId}:${channelId}`;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 2246822519) >>> 0;
+  }
+  return `dc${h1.toString(36).padStart(6, "0").slice(0, 5)}${h2.toString(36).padStart(6, "0").slice(0, 5)}`;
+}
+
+/** A Discord channel's object outlives its rooms, so a code only opens the room it was issued for. */
+export function isStaleDiscordCode(state: RoomState, code: string): boolean {
+  if (state.source === "web") return false;
+  return (state.webCode || buildDiscordWebRoomCode(state.guildId, state.channelId)) !== code;
+}
+
 export function generatePublicSalt(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
