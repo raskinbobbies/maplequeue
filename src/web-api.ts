@@ -365,34 +365,51 @@ export function getDirectoryStub(env: Env): DurableObjectStub {
   return env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName("global:web_directory"));
 }
 
+/** `ok: false` means the read failed, which says nothing about whether the IGN is claimed. */
+async function readVerifiedIgn(
+  env: Env,
+  ign: string,
+  world: World
+): Promise<{ ok: true; record: VerifiedIgnRecord | null } | { ok: false }> {
+  if (!ign) return { ok: true, record: null };
+  try {
+    const res = await getDirectoryStub(env).fetch(
+      `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`
+    );
+    if (!res.ok) return { ok: false };
+    const data = (await res.json()) as { record?: VerifiedIgnRecord | null };
+    return { ok: true, record: data.record ?? null };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export async function lookupVerifiedIgn(
   env: Env,
   ign: string,
   world: World
 ): Promise<VerifiedIgnRecord | null> {
-  if (!ign) return null;
-  try {
-    const res = await getDirectoryStub(env).fetch(
-      `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as { record?: VerifiedIgnRecord | null };
-    return data.record ?? null;
-  } catch {
-    return null;
-  }
+  const read = await readVerifiedIgn(env, ign, world);
+  return read.ok ? read.record : null;
 }
 
 type IgnLookup = (ign: string, world: World) => Promise<VerifiedIgnRecord | null>;
 
-/** One ownership read per character per request. Never shared between requests, so it cannot go stale. */
+/**
+ * One successful ownership read per character per request; a failed one is retried by the next
+ * caller. Never shared between requests, so it cannot go stale.
+ */
 function createIgnLookup(env: Env): IgnLookup {
   const reads = new Map<string, Promise<VerifiedIgnRecord | null>>();
   return (ign, world) => {
-    const key = `${world}:${ign.toLowerCase()}`;
+    const key = `${world}:${ign.trim().toLowerCase()}`;
     let read = reads.get(key);
     if (!read) {
-      read = lookupVerifiedIgn(env, ign, world);
+      read = readVerifiedIgn(env, ign, world).then((res) => {
+        if (res.ok) return res.record;
+        reads.delete(key);
+        return null;
+      });
       reads.set(key, read);
     }
     return read;
@@ -1451,7 +1468,9 @@ export async function handleWebApiRequest(
   // Only a Discord-board code without a signed token needs the directory to find its room
   const doName =
     (tokenPayload && tokenPayload.code === code ? tokenPayload.doName : null) ||
-    (!code.startsWith("dc") ? `web:${code}` : (await lookupDirectoryEntry(env, code))?.doName);
+    (!code.toLowerCase().startsWith("dc")
+      ? `web:${code}`
+      : (await lookupDirectoryEntry(env, code))?.doName);
 
   if (!doName) {
     return jsonWithCors(request, { ok: false, error: "Room not found or expired." }, 404);
@@ -1556,8 +1575,9 @@ export async function handleWebApiRequest(
     }
 
     const lookupIgn = createIgnLookup(env);
-    const verifiedToken =
+    const rawPass: unknown =
       body.actor?.verifiedToken ?? body.verifiedToken ?? request.headers.get("X-Verified-Token");
+    const verifiedToken = typeof rawPass === "string" ? rawPass : null;
     const [stateRes] = await Promise.all([
       stub.fetch("https://room.internal/state"),
       prefetchPassOwnership(env, lookupIgn, verifiedToken)

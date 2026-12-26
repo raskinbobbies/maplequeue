@@ -380,7 +380,7 @@ function normalizeRoomState(raw: RoomState): RoomState {
 }
 
 const MAX_WEB_OWNERS_PER_IGN = 5;
-/** Within this long of posting or editing the board, assume it is still the newest message. */
+/** Within this long of posting the board or seeing it at the bottom, assume it is still there. */
 const STICKY_CHECK_THROTTLE_MS = 12_000;
 
 export class MapRoomDO extends DurableObject<Env> {
@@ -1328,9 +1328,7 @@ export class MapRoomDO extends DurableObject<Env> {
                 stickyRepostRooms.delete(entry.room_id);
                 skippedOnce.delete(oldMessageId);
                 if (posted.id !== oldMessageId) {
-                  this.ctx.waitUntil(
-                    this.discord.deleteChannelMessage(entry.channel_id, oldMessageId).catch(() => {})
-                  );
+                  this.ctx.waitUntil(this.discord.deleteChannelMessage(entry.channel_id, oldMessageId));
                 }
                 continue;
               } catch (err) {
@@ -1432,8 +1430,11 @@ export class MapRoomDO extends DurableObject<Env> {
                   this.saveState(current);
                 }
               });
-              // A failed repost leaves the board scrolled up, so the next edit must check again
-              if (isCurrentActiveBoard && !shouldStickyRepost) this.lastBoardActivityAt = Date.now();
+              // Only a check that saw the board at the bottom may restart the window: edits alone
+              // must not keep a buried board from ever being checked
+              if (isCurrentActiveBoard && checkLatest && latestMsgId === entry.message_id) {
+                this.lastBoardActivityAt = finishedAt;
+              }
               skippedOnce.delete(entry.message_id);
             } catch (err) {
               if (err instanceof DiscordApiError && err.status === 404) {

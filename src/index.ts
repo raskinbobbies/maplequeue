@@ -775,10 +775,10 @@ async function respondVerify(
   });
 }
 
-/** Component actions that open a panel or modal from the live room state. */
+/** Component actions whose first step is reading the live room state. */
 const STATE_PANEL_ACTIONS = new Set([
   "open_web", "manage_players", "move_menu", "remove_menu", "mp_back", "move_back", "manage",
-  "manage_back", "eta_menu", "eta_pick", "editch", "editspots", "editspots_text", "addign",
+  "manage_back", "eta_menu", "eta_pick", "eta_set", "editch", "editspots", "editspots_text", "addign",
   "mp_pick", "mp_more", "assign_user"
 ]);
 

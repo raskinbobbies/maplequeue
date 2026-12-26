@@ -1386,15 +1386,16 @@ describe("MapRoomDO sticky check throttle", () => {
 
   async function setup() {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const calls = { gets: 0, posts: 0, patches: 0, deletes: [] as string[] };
-    const channel = { latest: "", boardDeleted: false };
+    const calls = { gets: 0, posts: 0, patches: 0, notFound: 0, deletes: [] as string[] };
+    // A null `latest` stands for a channel read that tells us nothing
+    const channel = { latest: "" as string | null, boardDeleted: false };
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.includes("/messages?limit=1")) {
           calls.gets += 1;
-          return Response.json([{ id: channel.latest }]);
+          return Response.json(channel.latest === null ? [] : [{ id: channel.latest }]);
         }
         if (init?.method === "POST" && url.endsWith("/messages")) {
           if (typeof JSON.parse(readRequestBodyText(init.body)).content === "string") {
@@ -1407,7 +1408,10 @@ describe("MapRoomDO sticky check throttle", () => {
           return galleryMessageResponse(channel.latest, `gal-${calls.posts}`, "map-r1.png");
         }
         if (init?.method === "PATCH") {
-          if (channel.boardDeleted) return new Response("{}", { status: 404 });
+          if (channel.boardDeleted) {
+            calls.notFound += 1;
+            return new Response("{}", { status: 404 });
+          }
           calls.patches += 1;
           return galleryMessageResponse(url.split("/").pop()!, "gal-p", "map-r2.png");
         }
@@ -1443,6 +1447,27 @@ describe("MapRoomDO sticky check throttle", () => {
     vi.advanceTimersByTime(13_000);
     await join("u4");
     expect(calls).toMatchObject({ gets: 1, posts: 2, deletes: ["board-1"] });
+  });
+
+  it("does not let throttled edits extend the window", async () => {
+    const { calls, channel, join } = await setup();
+    channel.latest = "chatter";
+    vi.advanceTimersByTime(8_000);
+    await join("u2");
+    expect(calls).toMatchObject({ gets: 0, patches: 1, posts: 1 });
+    vi.advanceTimersByTime(8_000);
+    await join("u3");
+    expect(calls).toMatchObject({ gets: 1, posts: 2 });
+  });
+
+  it("closes the room after one retry when a deleted board's channel cannot be read", async () => {
+    const { calls, channel, mock, join } = await setup();
+    channel.boardDeleted = true;
+    channel.latest = null;
+    await join("u2");
+    expect(calls).toMatchObject({ gets: 1, notFound: 2, posts: 1 });
+    expect(mock.getPending()).toHaveLength(0);
+    expect(mock.getState()?.status).not.toBe("active");
   });
 
   it("still reposts at once on bump and on a promotion ping", async () => {
