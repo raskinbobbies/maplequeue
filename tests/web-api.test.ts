@@ -1738,7 +1738,7 @@ describe("direct Web entry into Discord-opened rooms", () => {
     const outage = { ownership: false };
     const accepted = vi.fn();
     /** Lets a test act in the middle of a request, where a concurrent one could land. */
-    const hooks: { room?: (body: string) => Promise<void>; discordPost?: () => Promise<void> } = {};
+    const hooks: { room?: (body: string) => Promise<void>; discordPost?: () => Promise<Response | void> } = {};
     env.MAP_ROOMS = {
       idFromName: (name: string) => name,
       get: (name: string) => {
@@ -1765,7 +1765,8 @@ describe("direct Web entry into Discord-opened rooms", () => {
         if (!String(url).includes("discord.com")) return Response.json({}, { status: 404 });
         if (init?.method === "POST") {
           posted.push(String(init.body));
-          await hooks.discordPost?.();
+          const reply = await hooks.discordPost?.();
+          if (reply) return reply;
         }
         return Response.json({ id: "900000000000000001" });
       })
@@ -1776,14 +1777,16 @@ describe("direct Web entry into Discord-opened rooms", () => {
     const rawState = async () =>
       ((await (await stub().fetch("https://room.internal/state")).json()) as { state: RoomState }).state;
     const preset = resolvePreset("pd3")!;
-    /** Opens a board in the channel and registers its link, as the first Open in Web click does. */
-    const openBoard = async (roomId: string) => {
-      await command({
+    const postBoard = (roomId: string) =>
+      command({
         type: "open", interactionId: `open-${roomId}`, roomId, guildId: "g1", channelId: "c1",
         mapSlug: preset.slug, mapName: preset.name, shortName: preset.shortName, ch: 1, world: "Windia",
         spots: preset.spots, creator: { id: LEADER, name: "Lead", ign: "Alpha", avatar: null },
         canAttachFiles: false
       });
+    /** Opens a board in the channel and registers its link, as the first Open in Web click does. */
+    const openBoard = async (roomId: string) => {
+      await postBoard(roomId);
       const opened = await rawState();
       expect(opened).toMatchObject({ roomId, source: "discord", status: "active" });
       await upsertDirectoryEntry(env, opened, opened.webCode!, "g1:c1", false);
@@ -1819,7 +1822,7 @@ describe("direct Web entry into Discord-opened rooms", () => {
         actor: { id: LEADER, name: "Lead", avatar: null }, isMod: true
       });
     return {
-      env, code, api, request, openBoard, closeBoard, command, rawState, discordSession, verified, posted,
+      env, code, api, request, openBoard, postBoard, closeBoard, command, rawState, discordSession, verified, posted,
       flushPings, sockets, outage, accepted, hooks, stub
     };
   }
@@ -1860,7 +1863,7 @@ describe("direct Web entry into Discord-opened rooms", () => {
       hooks.discordPost = undefined;
       expect((await rawState()).status).toBe("opening");
       accepted.mockClear();
-      // The reservation has no code of its own yet, so the channel's derived code is the only match
+      // Neither the previous board's code nor the channel's legacy code reaches the reservation
       during.push(await direct(code), await direct(buildDiscordWebRoomCode("g1", "c1")));
     };
     const nextCode = await openBoard("r2");
@@ -1887,6 +1890,30 @@ describe("direct Web entry into Discord-opened rooms", () => {
       })
     });
     expect((await viaApi(webCode)).status).toBe(101);
+  });
+
+  it("keeps a legacy channel code off a replacement board that is opening or failed to post", async () => {
+    const { env, request, postBoard, closeBoard, rawState, hooks } = await setup();
+    const legacy = buildDiscordWebRoomCode("g1", "c1");
+    await upsertDirectoryEntry(env, await rawState(), legacy, "g1:c1", false);
+    await closeBoard();
+
+    const during: number[] = [];
+    hooks.discordPost = async () => {
+      hooks.discordPost = undefined;
+      const reservation = await rawState();
+      expect(reservation.status).toBe("opening");
+      await upsertDirectoryEntry(env, reservation, reservation.webCode!, "g1:c1", false);
+      during.push((await request(legacy)).status, (await request(reservation.webCode!)).status);
+      return new Response("Missing Permissions", { status: 403 });
+    };
+    await postBoard("r2");
+
+    expect(during).toEqual([404, 404]);
+    expect(await rawState()).toMatchObject({ roomId: "r2", status: "closed" });
+    const after = await request(legacy);
+    expect(after.status).toBe(404);
+    expect(after.body).not.toHaveProperty("state");
   });
 
   it("answers 404 when the board is replaced while a late Leader proof is saved", async () => {

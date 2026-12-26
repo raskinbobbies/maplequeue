@@ -2269,20 +2269,29 @@ export class MapRoomDO extends DurableObject<Env> {
       }
     }
 
-    const reservation = createRoom({
-      roomId: cmd.roomId,
-      guildId: cmd.guildId,
-      channelId: cmd.channelId,
-      mapSlug: cmd.mapSlug,
-      mapName: cmd.mapName,
-      shortName: cmd.shortName,
-      ch: cmd.ch,
-      world: cmd.world,
-      spots: cmd.spots,
-      creator: cmd.creator,
-      now: Date.now(),
-      status: "opening"
-    });
+    const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+    const codeBytes = new Uint8Array(8);
+    crypto.getRandomValues(codeBytes);
+    let randomWebCode = "dc";
+    for (const b of codeBytes) randomWebCode += alphabet[b % alphabet.length];
+    const reservation: RoomState = {
+      ...createRoom({
+        roomId: cmd.roomId,
+        guildId: cmd.guildId,
+        channelId: cmd.channelId,
+        mapSlug: cmd.mapSlug,
+        mapName: cmd.mapName,
+        shortName: cmd.shortName,
+        ch: cmd.ch,
+        world: cmd.world,
+        spots: cmd.spots,
+        creator: cmd.creator,
+        now: Date.now(),
+        status: "opening"
+      }),
+      // Set now, so a board still opening, or one that failed to post, never matches the channel's legacy code
+      webCode: randomWebCode
+    };
     // Sockets opened with the previous room's code must not follow this one; reconnecting re-checks the code
     for (const ws of this.ctx.getWebSockets?.() ?? []) {
       try {
@@ -2293,15 +2302,9 @@ export class MapRoomDO extends DurableObject<Env> {
     }
     this.saveState(reservation);
 
-    const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
-    const codeBytes = new Uint8Array(8);
-    crypto.getRandomValues(codeBytes);
-    let randomWebCode = "dc";
-    for (const b of codeBytes) randomWebCode += alphabet[b % alphabet.length];
     const activeView: RoomState = {
       ...reservation,
       source: "discord",
-      webCode: randomWebCode,
       discordLinked: true,
       status: "active"
     };

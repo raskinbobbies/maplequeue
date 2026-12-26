@@ -1515,7 +1515,7 @@ export async function handleWebApiRequest(
     if (!state) {
       return jsonWithCors(request, { ok: false, error: "Room not found." }, 404);
     }
-    if (!doName.startsWith("web:") && isStaleDiscordCode(state, code)) {
+    if (!doName.startsWith("web:") && (state.status === "opening" || isStaleDiscordCode(state, code))) {
       return jsonWithCors(request, { ok: false, error: "This map queue is no longer active." }, 404);
     }
     const validGetTok =
