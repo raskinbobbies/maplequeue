@@ -792,8 +792,7 @@ describe("board header next opening", () => {
     const room = mustOk(setSpotEta(fullRoom(), 0, 30, "1", false, NOW));
     return mustOk(setSpotEta(room, 1, 10, "1", false, NOW));
   };
-  const header = (room: RoomState) =>
-    (buildBoardPayload(room).components[0]!.components as DiscordComponent[])[0]!.content as string;
+  const header = (room: RoomState) => JSON.stringify(buildBoardPayload(room).components);
   const opening = (minutes: number) => {
     const t = Math.floor((NOW + minutes * 60_000) / 1000);
     return `**Full party** · next opening <t:${t}:t> (<t:${t}:R>)`;
@@ -829,17 +828,25 @@ describe("board header Web room link", () => {
     return { ...base, webCode };
   };
   const header = (state: RoomState) =>
-    (buildBoardPayload(state).components[0]!.components as DiscordComponent[])[0]!.content as string;
-  const link = "\n🌐 <https://maplelounge.app/#queue/BCDFGH>";
+    (buildBoardPayload(state, { attachmentFilename: "map-r1.png" }).components[0]!.components as DiscordComponent[])[0]!
+      .content as string;
+  const link = "🌐 <https://maplelounge.app/#queue/BCDFGH>";
 
-  it("shows the shareable link on active and closed boards", () => {
-    expect(header(room("BCDFGH"))).toContain(link);
-    expect(header({ ...room("BCDFGH"), status: "closed" })).toContain(link);
+  it("shows only the shareable link above the image on active and closed boards, with map info below", () => {
+    expect(header(room("BCDFGH"))).toBe(link);
+    expect(header({ ...room("BCDFGH"), status: "closed" })).toBe(link);
+    const children = buildBoardPayload(room("BCDFGH"), { attachmentFilename: "map-r1.png" }).components[0]!
+      .components as DiscordComponent[];
+    expect(children[0]!.type).toBe(10);
+    expect(children[1]!.type).toBe(12);
+    const belowImage = JSON.stringify(children.slice(2));
+    expect(belowImage).toContain("## Perilous Descent III");
+    expect(belowImage).toContain("👑 Leader:");
   });
 
-  it("omits the line on boards without a code", () => {
+  it("omits the link on boards without a code", () => {
     for (const webCode of [null, undefined, ""]) {
-      expect(header(room(webCode))).not.toContain("maplelounge.app");
+      expect(JSON.stringify(buildBoardPayload(room(webCode)).components)).not.toContain("maplelounge.app");
     }
   });
 });
