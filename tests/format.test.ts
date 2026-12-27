@@ -28,6 +28,7 @@ import {
   offerSpot,
   resolveRealRoomUserId,
   seatOrMoveUser,
+  serializeRoomForWeb,
   setSpotEta
 } from "../src/state.ts";
 import { autocompletePresets, MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
@@ -926,5 +927,24 @@ describe("optional queue training duration on Discord", () => {
     const panel = buildLeaderRequestPayload(room, discordSameUser, 2000);
     expect(JSON.stringify(panel.components)).toContain("cancel_leader_claim");
     expect(panel.content).toContain("Your Leadership request is active");
+  });
+
+  it("displays character level beside seated and queued players on Discord boards and web serialization", () => {
+    const preset = resolvePreset("pd3")!;
+    let room = seatCreator(
+      createRoom({
+        roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+        shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots,
+        creator: { ...u("1", "Lead"), ign: "Lead", level: 61, verified: true, verifiedWorld: "Windia" }, now: 1
+      }),
+      1
+    );
+    room = mustOk(joinQueue(room, { ...u("2", "Waiter"), ign: "Waiter", level: 54 }, 2_000));
+    const json = JSON.stringify(buildBoardPayload(room).components);
+    expect(json).toContain("**Lead** ✓ Lv.61");
+    expect(json).toContain("**Waiter** Lv.54");
+    const web = serializeRoomForWeb(room);
+    expect(web.spots[0]?.occupant?.level).toBe(61);
+    expect(web.queue[0]?.user.level).toBe(54);
   });
 });

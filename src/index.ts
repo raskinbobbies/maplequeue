@@ -316,6 +316,7 @@ async function requireLinkedActor(
     ...actor,
     ign: profile.ign,
     maplePhotoUrl: profile.photoUrl,
+    ...(profile.level != null ? { level: profile.level } : {}),
     // Never recognised by an IGN someone else has proven
     ...(!rec || owns ? { world: profile.world } : {}),
     ...(verified ? { verified: true, verifiedWorld: profile.world } : {})
@@ -425,6 +426,7 @@ async function handleIgnUpdate(
     ...baseActor,
     ign: c.ign,
     maplePhotoUrl: c.photoUrl,
+    ...(c.level != null ? { level: c.level } : {}),
     ...(verified ? { verified: true, verifiedWorld: c.world } : {})
   };
   await sendRoomCommand(roomStub, {
@@ -558,7 +560,14 @@ async function completeDiscordVerification(
   await sendRoomCommand(getRoomStub(env, guildId, channelId), {
     type: "refresh_user",
     interactionId: `${interactionId}:verified`,
-    actor: { ...actor, ign: profile.ign, maplePhotoUrl: profile.photoUrl, verified: true, verifiedWorld: profile.world }
+    actor: {
+      ...actor,
+      ign: profile.ign,
+      maplePhotoUrl: profile.photoUrl,
+      ...(profile.level != null ? { level: profile.level } : {}),
+      verified: true,
+      verifiedWorld: profile.world
+    }
   }).catch(() => {});
   return { ok: true };
 }
@@ -2215,7 +2224,8 @@ async function handleModalSubmit(
         name: resolvedIgn,
         avatar: null,
         ign: resolvedIgn,
-        maplePhotoUrl: lookup.ok ? lookup.character.photoUrl : null
+        maplePhotoUrl: lookup.ok ? lookup.character.photoUrl : null,
+        ...(lookup.ok && lookup.character.level != null ? { level: lookup.character.level } : {})
       };
 
       const res = await sendRoomCommand(stub, {

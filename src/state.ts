@@ -55,6 +55,12 @@ export interface CreateRoomInput {
   status?: "opening" | "active";
 }
 
+function normalizeLevel(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const n = Math.trunc(value);
+  return n >= 1 && n <= 300 ? n : null;
+}
+
 /** Cleans a user for one room; proof from the other world carries no badge or privilege there. */
 function normalizeUser(user: UserRef, world: World): UserRef {
   const proven = user.verified === true && user.verifiedWorld === world;
@@ -62,12 +68,14 @@ function normalizeUser(user: UserRef, world: World): UserRef {
   const maplePhotoUrl = isAllowedClassicRankPhotoUrl(user.maplePhotoUrl)
     ? user.maplePhotoUrl
     : null;
+  const level = normalizeLevel(user.level);
   return {
     id: user.id,
     name: sanitizeLabel(user.name, 32) || "Player",
     avatar: validateAvatarHash(user.avatar),
     ...(ign ? { ign } : {}),
     ...(maplePhotoUrl ? { maplePhotoUrl } : {}),
+    ...(level != null ? { level } : {}),
     ...(proven ? { verified: true, verifiedWorld: world } : {}),
     ...(user.world ? { world: user.world } : {})
   };
@@ -337,9 +345,11 @@ function recordRecentPlayer(state: RoomState, user: UserRef): void {
   let entry: UserRef = { ...user };
   for (const old of list.filter((u) => playerKey(u) === key)) {
     const photo = entry.maplePhotoUrl ?? old.maplePhotoUrl ?? null;
+    const level = entry.level ?? old.level ?? null;
     // The same ID keeps the incoming proof, so a revoked badge never comes back
     if (old.id !== entry.id && identityRank(old) > identityRank(entry)) entry = { ...old };
     if (photo) entry.maplePhotoUrl = photo;
+    if (level != null) entry.level = level;
   }
   // Dropping by ID too keeps select values unique after a player changes IGN
   const recent = [entry, ...list.filter((u) => !matches(u))];
@@ -617,12 +627,14 @@ export function resolveRealRoomUserId(state: RoomState, rawTargetId: string): st
 }
 
 function sanitizeWebUser(state: RoomState, user: UserRef): UserRef {
+  const level = normalizeLevel(user.level);
   return {
     id: opaqueRoomUserId(state, user.id),
     name: user.ign || user.name,
     avatar: null,
     ...(user.ign ? { ign: user.ign } : {}),
     ...(user.maplePhotoUrl ? { maplePhotoUrl: user.maplePhotoUrl } : {}),
+    ...(level != null ? { level } : {}),
     ...(user.verified ? { verified: true } : {})
   };
 }
@@ -895,9 +907,11 @@ export function adoptGuestSeat(
   let adoptedQueue = false;
   let adoptedUser: UserRef | null = null;
   const adoptRef = (guest: UserRef): UserRef => {
+    const level = actor.level ?? guest.level ?? null;
     const merged: UserRef = {
       ...actor,
-      maplePhotoUrl: actor.maplePhotoUrl ?? guest.maplePhotoUrl ?? null
+      maplePhotoUrl: actor.maplePhotoUrl ?? guest.maplePhotoUrl ?? null,
+      ...(level != null ? { level } : {})
     };
     adoptedUser = merged;
     return merged;
@@ -2405,14 +2419,19 @@ export function refreshUserInRoom(
     u.avatar !== fresh.avatar ||
     (u.ign ?? null) !== (fresh.ign ?? null) ||
     (u.maplePhotoUrl ?? null) !== (fresh.maplePhotoUrl ?? null) ||
+    (u.level ?? null) !== (fresh.level ?? null) ||
     Boolean(u.verified) !== Boolean(fresh.verified) ||
     u.verifiedWorld !== fresh.verifiedWorld;
   // A refresh never adds a second verified entry beside this character's other device
   const twin = findVerifiedTwin(state, actor);
-  const entryFor = (old: UserRef): UserRef =>
-    twin && !(old.verified && old.ign?.toLowerCase() === actor.ign?.toLowerCase())
-      ? withProof(actor, state.world, false)
-      : actor;
+  const entryFor = (old: UserRef): UserRef => {
+    const base =
+      twin && !(old.verified && old.ign?.toLowerCase() === actor.ign?.toLowerCase())
+        ? withProof(actor, state.world, false)
+        : actor;
+    const sameIgn = (old.ign ?? old.name).toLowerCase() === (base.ign ?? base.name).toLowerCase();
+    return base.level == null && old.level != null && sameIgn ? { ...base, level: old.level } : base;
+  };
 
   for (const spot of next.spots) {
     if (spot.occupant && spot.occupant.id === actor.id && differs(spot.occupant, entryFor(spot.occupant))) {

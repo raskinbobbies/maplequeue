@@ -6,6 +6,7 @@ export interface UserRef {
   avatar: string | null;
   ign?: string | null;
   maplePhotoUrl?: string | null;
+  level?: number | null;
   verified?: boolean;
   /** World the verification was proven in; cross-device Leader matching requires it. */
   verifiedWorld?: World;

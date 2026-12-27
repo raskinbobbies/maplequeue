@@ -26,16 +26,18 @@ function formatBoardUser(user: {
   id: string;
   name: string;
   ign?: string | null;
+  level?: number | null;
   verified?: boolean;
 }): string {
   const badge = user.verified ? " ✓" : "";
+  const lvl = typeof user.level === "number" && user.level > 0 ? ` Lv.${user.level}` : "";
   if (isGuestUserId(user.id)) {
-    return `**${user.ign || user.name}**${badge}`;
+    return `**${user.ign || user.name}**${badge}${lvl}`;
   }
   if (user.ign) {
-    return `**${user.ign}**${badge}`;
+    return `**${user.ign}**${badge}${lvl}`;
   }
-  return user.id.startsWith("web_") ? `**${user.name}**${badge}` : `<@${user.id}>`;
+  return user.id.startsWith("web_") ? `**${user.name}**${badge}${lvl}` : `<@${user.id}>${lvl}`;
 }
 
 /** Subtext line under a spot row; user text is escaped so it renders literally. */
