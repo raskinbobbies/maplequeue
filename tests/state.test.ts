@@ -338,10 +338,14 @@ describe("room state machine (leader-only + 5m soft claim)", () => {
     expect(closed.ok).toBe(true);
   });
 
-  it("allows Discord Admins/Mods to claim Party Leader and blocks non-admins", () => {
+  it("allows Discord Admins/Mods to claim Party Leader immediately and starts a timed request for non-admins", () => {
     let room = makeRoom(1000);
     const nonMod = claimLeader(room, { id: "2", name: "Player2", ign: "Zemii", avatar: null }, false, 1100);
-    expect(nonMod.ok).toBe(false);
+    expect(nonMod.ok).toBe(true);
+    if (nonMod.ok) {
+      expect(nonMod.state.leaderId).toBe("1");
+      expect(nonMod.state.pendingLeaderClaim?.requester.id).toBe("2");
+    }
 
     const claimed = claimLeader(room, { id: "99", name: "AdminNick", ign: "AdminIGN", avatar: null }, true, 1200);
     expect(claimed.ok).toBe(true);
@@ -532,7 +536,9 @@ describe("independent Leader role", () => {
     expect(room.leaderId).toBeNull();
     expect(room.leader).toBeNull();
     expect(canManageRoom(room, "1", false)).toBe(false);
-    expect(claimLeader(room, u("77", "Outsider"), false, 1600).ok).toBe(false);
+    // Anyone with a linked IGN (even without queueing first) can claim vacant leadership
+    const outsiderClaim = mustOk(claimLeader(room, u("77", "Outsider"), false, 1600));
+    expect(outsiderClaim.leader?.id).toBe("77");
     room = mustOk(claimLeader(room, u("2", "Aimie"), false, 1700));
     expect(room.leader?.id).toBe("2");
   });
@@ -691,18 +697,19 @@ describe("AFK Leader takeover", () => {
     expect(done.state.recentPlayers?.[0]?.id).toBe("2");
   });
 
-  it("lets queued participants request even while platforms are occupied and transfers after 3m, but blocks outsiders and the current Leader", () => {
+  it("lets queued and non-queued players request even while platforms are occupied and transfers after 3m, while blocking the current Leader", () => {
     const queuedReq = mustOk(claimLeader(trio(), player("3", "Three"), false, T));
     expect(queuedReq.pendingLeaderClaim?.requester.id).toBe("3");
     const transferred = expirePendingLeaderClaim(queuedReq, T + LEADER_CLAIM_TTL_MS);
     expect(transferred.changed).toBe(true);
     expect(transferred.state.leaderId).toBe("3");
-    expect(claimLeader(trio(), player("9", "Outsider"), false, T)).toEqual({
-      ok: false,
-      error: "Join this map queue first, then claim Party Leader."
-    });
+    const outsiderReq = mustOk(claimLeader(trio(), player("9", "Outsider"), false, T));
+    expect(outsiderReq.pendingLeaderClaim?.requester.id).toBe("9");
+    const outsiderTransferred = expirePendingLeaderClaim(outsiderReq, T + LEADER_CLAIM_TTL_MS);
+    expect(outsiderTransferred.changed).toBe(true);
+    expect(outsiderTransferred.state.leaderId).toBe("9");
     let empty = mustOk(leaveRoom(mustOk(leaveRoom(trio(), "1", T)), "2", T));
-    expect(claimLeader(empty, player("9", "Outsider"), false, T).ok).toBe(false);
+    expect(mustOk(claimLeader(empty, player("9", "Outsider"), false, T)).pendingLeaderClaim?.requester.id).toBe("9");
     empty = mustOk(claimLeader(empty, player("3", "Three"), false, T));
     expect(empty.pendingLeaderClaim?.requester.id).toBe("3");
     expect(claimLeader(trio(), player("1", "BabyMilo"), false, T)).toEqual({
@@ -747,11 +754,12 @@ describe("AFK Leader takeover", () => {
     // Still in the room after moving to the waitlist
     expect(mustOk(removeUser(mustOk(moveToQueue(requested(), "2", [], "1", false, T)), "3", "1", false, T)).pendingLeaderClaim).toBeTruthy();
 
+    // Even if the requester is no longer seated or queued, expiry still transfers leadership to them
     const gone = requested();
     gone.spots[1]!.occupant = null;
     const done = expirePendingLeaderClaim(gone, later);
-    expect(done).toMatchObject({ changed: true, visualChanged: false });
-    expect(done.state.leaderId).toBe("1");
+    expect(done).toMatchObject({ changed: true, visualChanged: true });
+    expect(done.state.leaderId).toBe("2");
     expect(done.state.pendingLeaderClaim).toBeNull();
   });
 });

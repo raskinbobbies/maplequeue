@@ -1463,7 +1463,7 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ userId: "u99", ign: "Outsider", world: "Windia", job: null, level: null, photoUrl: "https://classicrank.com/photos/1.png", verified: false, updatedAt: 1 })
     });
-    expect(JSON.stringify((await press("manage", undefined, "u99")).data)).toContain("Join this map queue first");
+    expect(JSON.stringify((await press("manage", undefined, "u99")).data.components)).toContain("👑 Request Leadership (3m)");
     const offer = await press("manage", undefined, "u2");
     expect(JSON.stringify(offer.data.components)).toContain("👑 Request Leadership (3m)");
     expect((await press("claim_leader", undefined, "u2")).data.content).toContain("Requested Party Leader");

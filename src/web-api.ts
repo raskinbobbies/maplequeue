@@ -27,6 +27,7 @@ import {
   REOPEN_FORBIDDEN_ERROR,
   ETA_STALE_ERROR,
   findVerifiedTwin,
+  sameVerifiedUser,
   formatLeavingIn,
   ignLeaderId,
   isIgnUserId,
@@ -1645,7 +1646,10 @@ export async function handleWebApiRequest(
     let actor: UserRef;
     let isMod = false;
     let reissueToken = false;
-    const canEstablishSession = body.action === "join" || body.action === "adopt_guest";
+    const canEstablishSession =
+      body.action === "join" ||
+      body.action === "adopt_guest" ||
+      (body.action === "claim_leader" && Boolean(body.actor?.id || !liveClaim));
     // Joining on an expired Discord link would seat the same person again, without their ID or Mod flag
     if (canEstablishSession && !tokenPayload) {
       const stale = await verifyWebToken(rawToken, env.DISCORD_BOT_TOKEN, Date.now(), { allowExpired: true });
@@ -1730,6 +1734,7 @@ export async function handleWebApiRequest(
       }
       const existingIds = new Set<string>();
       if (state.leaderId) existingIds.add(state.leaderId);
+      if (state.pendingLeaderClaim) existingIds.add(state.pendingLeaderClaim.requester.id);
       for (const s of state.spots) {
         if (s.occupant) existingIds.add(s.occupant.id);
         if (s.pendingOffer) existingIds.add(s.pendingOffer.user.id);
@@ -1770,9 +1775,11 @@ export async function handleWebApiRequest(
     } else if (
       liveClaim &&
       ((!SESSION_ONLY.includes(body.action ?? "") && isRoomLeader(state, { id: "", ...liveClaim })) ||
-        // A verified participant on another device can leave or manage a leadership request for their own place
-        ((body.action === "leave" || body.action === "claim_leader" || body.action === "cancel_leader_claim") &&
-          findVerifiedTwin(state, { id: "", ...liveClaim })))
+        // A verified participant on another device can leave or manage a leadership request
+        (((body.action === "leave" || body.action === "claim_leader" || body.action === "cancel_leader_claim") &&
+          findVerifiedTwin(state, { id: "", ...liveClaim })) ||
+          (body.action === "cancel_leader_claim" &&
+            sameVerifiedUser(state.pendingLeaderClaim?.requester, { id: "", ...liveClaim }, state.world))))
     ) {
       actor = {
         id: `web_${crypto.randomUUID().slice(0, 12)}`,
