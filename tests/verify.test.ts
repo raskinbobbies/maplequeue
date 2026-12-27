@@ -338,7 +338,8 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
       );
       expect(ownerRes.status).toBe(201);
       const ownerData = (await ownerRes.json()) as { state: RoomState };
-      expect(ownerData.state.spots[0]?.occupant?.verified).toBe(true);
+      expect(ownerData.state.leader?.verified).toBe(true);
+      expect(ownerData.state.spots.every((s) => s.occupant === null)).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }

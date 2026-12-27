@@ -8,6 +8,7 @@
 ## Branch & PR Workflow
 
 - **Never push directly to `main`.** Merging to `main` automatically runs checks and deploys the live `maplequeue-bot` Cloudflare Worker via Cloudflare Workers Builds.
+- **Never run `npm run deploy` from an unmerged branch** (the next merge to `main` will overwrite it). Use `npm run dev` / `npm run test:e2e` locally, or `npm run deploy:preview` (`wrangler versions upload`) for a preview URL.
 - Always work on a feature/fix branch and open a Pull Request against `main`. Wait for review before merging.
 - Keep PRs focused and verify `npm run typecheck` and `npm test` pass before opening a PR.
 

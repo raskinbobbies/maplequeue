@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Resvg } from "@resvg/resvg-wasm";
 import { buildTacticalCardSvg, renderTacticalCardPng } from "../src/renderer.ts";
 import { clearAvatarCache, fetchRoomAvatars } from "../src/avatars.ts";
-import { createRoom, joinQueue, leaveRoom, passLeader } from "../src/state.ts";
+import { createRoom, joinQueue, leaveRoom, passLeader, seatOrMoveUser } from "../src/state.ts";
 import { parseCustomPlatforms, resolvePreset } from "../src/presets.ts";
 import type { RoomState, UserRef } from "../src/types.ts";
 import { MAP_SCHEMATICS, renderSchematicSvg } from "../src/schematics.ts";
@@ -30,6 +30,12 @@ function mustOk<T extends { ok: boolean; state?: RoomState }>(res: T): RoomState
   return res.state;
 }
 
+function seatCreator(room: RoomState, now = room.createdAt): RoomState {
+  if (!room.leader) throw new Error("Expected creator leader");
+  const queued = mustOk(joinQueue(room, room.leader, now));
+  return mustOk(seatOrMoveUser(queued, room.leader.id, 0, room.leader.id, false, now));
+}
+
 const u = (id: string, name: string, avatar: string | null = null): UserRef => ({
   id,
   name,
@@ -39,19 +45,22 @@ const u = (id: string, name: string, avatar: string | null = null): UserRef => (
 describe("renderer and avatar fetcher", () => {
   it("renders valid 2x PNGs for tall, wide, 8-spot, empty-party queue-leader, dynamic RS2 zone boxes, and non-ASCII labels", async () => {
     const rot2 = resolvePreset("rotting2")!;
-    let tallRoom = createRoom({
-      roomId: "r-tall",
-      guildId: "g1",
-      channelId: "c1",
-      mapSlug: rot2.slug,
-      mapName: rot2.name,
-      shortName: rot2.shortName,
-      ch: 7,
-      world: "Windia",
-      spots: rot2.spots,
-      creator: u("100000000000000001", "BabyMilo"),
-      now: 1000
-    });
+    let tallRoom = seatCreator(
+      createRoom({
+        roomId: "r-tall",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: rot2.slug,
+        mapName: rot2.name,
+        shortName: rot2.shortName,
+        ch: 7,
+        world: "Windia",
+        spots: rot2.spots,
+        creator: u("100000000000000001", "BabyMilo"),
+        now: 1000
+      }),
+      1000
+    );
     for (let i = 2; i <= 11; i++) {
       tallRoom = mustOk(
         joinQueue(tallRoom, u(`1000000000000000${String(i).padStart(2, "0")}`, `P${i}`), 1000 + i)
@@ -68,25 +77,28 @@ describe("renderer and avatar fetcher", () => {
     expect(readPngSize(tallPng)).toEqual({ width: 960, height: 1040 });
 
     // Tall minimap renders circular player avatar directly on the map with pixelated ClassicRank portrait
-    const mapleRoom = createRoom({
-      roomId: "r-maple",
-      guildId: "g1",
-      channelId: "c1",
-      mapSlug: rot2.slug,
-      mapName: rot2.name,
-      shortName: rot2.shortName,
-      ch: 15,
-      world: "Windia",
-      spots: rot2.spots,
-      creator: {
-        id: "100000000000000001",
-        name: "DiscordNick",
-        avatar: null,
-        ign: "Asianeu",
-        maplePhotoUrl: "https://classicrank.com/photos/10171.png"
-      },
-      now: 1000
-    });
+    const mapleRoom = seatCreator(
+      createRoom({
+        roomId: "r-maple",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: rot2.slug,
+        mapName: rot2.name,
+        shortName: rot2.shortName,
+        ch: 15,
+        world: "Windia",
+        spots: rot2.spots,
+        creator: {
+          id: "100000000000000001",
+          name: "DiscordNick",
+          avatar: null,
+          ign: "Asianeu",
+          maplePhotoUrl: "https://classicrank.com/photos/10171.png"
+        },
+        now: 1000
+      }),
+      1000
+    );
     const mapleSvg = buildTacticalCardSvg(mapleRoom, avatars, {
       rotting2: { width: 85, height: 206, dataUri: TINY_PNG_URI }
     });
@@ -202,19 +214,22 @@ describe("renderer and avatar fetcher", () => {
     }) as unknown as typeof fetch;
 
     const sd3 = resolvePreset("sleepy3")!;
-    let room = createRoom({
-      roomId: "r-av",
-      guildId: "g1",
-      channelId: "c1",
-      mapSlug: sd3.slug,
-      mapName: sd3.name,
-      shortName: sd3.shortName,
-      ch: 3,
-      world: "Windia",
-      spots: sd3.spots,
-      creator: u("100000000000000001", "NitroPng", "a_0123456789abcdef0123456789abcdef"),
-      now: 1000
-    });
+    let room = seatCreator(
+      createRoom({
+        roomId: "r-av",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: sd3.slug,
+        mapName: sd3.name,
+        shortName: sd3.shortName,
+        ch: 3,
+        world: "Windia",
+        spots: sd3.spots,
+        creator: u("100000000000000001", "NitroPng", "a_0123456789abcdef0123456789abcdef"),
+        now: 1000
+      }),
+      1000
+    );
     room = mustOk(joinQueue(room, u("100000000000000002", "JpegUser", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1100));
     room = mustOk(joinQueue(room, u("100000000000000003", "RedirectUser", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), 1200));
     room = mustOk(joinQueue(room, u("100000000000000004", "WebpUser", "11111111111111111111111111111111"), 1300));
@@ -255,19 +270,22 @@ describe("renderer and avatar fetcher", () => {
     clearAvatarCache();
     const truncatedPng = TINY_PNG.subarray(0, TINY_PNG.length - 4);
     const truncFetch = vi.fn(async () => new Response(truncatedPng, { status: 200 })) as unknown as typeof fetch;
-    const truncRoom = createRoom({
-      roomId: "r-tr",
-      guildId: "g1",
-      channelId: "c1",
-      mapSlug: sd3.slug,
-      mapName: sd3.name,
-      shortName: sd3.shortName,
-      ch: 3,
-      world: "Windia",
-      spots: sd3.spots,
-      creator: u("100000000000000001", "Trunc", "cccccccccccccccccccccccccccccccc"),
-      now: 1000
-    });
+    const truncRoom = seatCreator(
+      createRoom({
+        roomId: "r-tr",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: sd3.slug,
+        mapName: sd3.name,
+        shortName: sd3.shortName,
+        ch: 3,
+        world: "Windia",
+        spots: sd3.spots,
+        creator: u("100000000000000001", "Trunc", "cccccccccccccccccccccccccccccccc"),
+        now: 1000
+      }),
+      1000
+    );
     expect((await fetchRoomAvatars(truncRoom, truncFetch, 1000)).size).toBe(0);
 
     // Prefers linked ClassicRank photo PNG and falls back to Discord avatar on error
@@ -285,25 +303,28 @@ describe("renderer and avatar fetcher", () => {
       return new Response("not found", { status: 404 });
     }) as unknown as typeof fetch;
 
-    const classicRoom = createRoom({
-      roomId: "r-cr",
-      guildId: "g1",
-      channelId: "c1",
-      mapSlug: sd3.slug,
-      mapName: sd3.name,
-      shortName: sd3.shortName,
-      ch: 3,
-      world: "Windia",
-      spots: sd3.spots,
-      creator: {
-        id: "100000000000000001",
-        name: "Jin",
-        avatar: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        ign: "Asianeu",
-        maplePhotoUrl: "https://classicrank.com/photos/10171.png"
-      },
-      now: 1000
-    });
+    const classicRoom = seatCreator(
+      createRoom({
+        roomId: "r-cr",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: sd3.slug,
+        mapName: sd3.name,
+        shortName: sd3.shortName,
+        ch: 3,
+        world: "Windia",
+        spots: sd3.spots,
+        creator: {
+          id: "100000000000000001",
+          name: "Jin",
+          avatar: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          ign: "Asianeu",
+          maplePhotoUrl: "https://classicrank.com/photos/10171.png"
+        },
+        now: 1000
+      }),
+      1000
+    );
     const preferMaple = await fetchRoomAvatars(classicRoom, classicFetch, 1000);
     expect(preferMaple.get("100000000000000001")).toMatch(/^data:image\/png;base64,/);
 
@@ -946,10 +967,13 @@ describe("spot waiter names", () => {
 describe("seated player waiting for another spot", () => {
   it("draws their avatar and waiter chip without duplicate SVG ids", () => {
     const preset = resolvePreset("pd3")!;
-    const base = createRoom({
-      roomId: "r-hop", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
-      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Hopper"), now: 1
-    });
+    const base = seatCreator(
+      createRoom({
+        roomId: "r-hop", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+        shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Hopper"), now: 1
+      }),
+      1
+    );
     const room = mustOk(joinQueue(base, u("1", "Hopper"), 2, [1]));
     const svg = buildTacticalCardSvg(room, new Map([["1", TINY_PNG_URI]]));
     expect(svg).toContain("tav-0");

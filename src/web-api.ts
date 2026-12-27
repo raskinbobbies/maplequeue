@@ -1770,8 +1770,9 @@ export async function handleWebApiRequest(
     } else if (
       liveClaim &&
       ((!SESSION_ONLY.includes(body.action ?? "") && isRoomLeader(state, { id: "", ...liveClaim })) ||
-        // A device refused a second join still has to be able to leave the first
-        (body.action === "leave" && findVerifiedTwin(state, { id: "", ...liveClaim })))
+        // A verified participant on another device can leave or manage a leadership request for their own place
+        ((body.action === "leave" || body.action === "claim_leader" || body.action === "cancel_leader_claim") &&
+          findVerifiedTwin(state, { id: "", ...liveClaim })))
     ) {
       actor = {
         id: `web_${crypto.randomUUID().slice(0, 12)}`,
@@ -1891,7 +1892,7 @@ export async function handleWebApiRequest(
           type: "claim_leader",
           interactionId,
           roomId: state.roomId,
-          actor,
+          actor: authActor,
           isMod
         };
         break;

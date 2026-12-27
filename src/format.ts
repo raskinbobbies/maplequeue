@@ -899,8 +899,8 @@ export function buildLeaderRequestPayload(
   }
   if (blocker) return panel(blocker);
   return panel(
-    "Leader AFK? Request Leadership — it transfers in 60s unless they click **Keep Leader**.",
-    button("claim_leader", "👑 Request Leadership (60s)", 1)
+    "Leader AFK? Request Leadership — it transfers in 3 min unless they click **Keep Leader**.",
+    button("claim_leader", "👑 Request Leadership (3m)", 1)
   );
 }
 

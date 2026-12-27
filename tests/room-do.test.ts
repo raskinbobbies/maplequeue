@@ -2,7 +2,7 @@ import { createSqliteState } from "./shims/sqlite-state.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MapRoomDO } from "../src/room-do.ts";
 import { resolvePreset } from "../src/presets.ts";
-import { createRoom, joinQueue } from "../src/state.ts";
+import { createRoom, joinQueue, seatOrMoveUser } from "../src/state.ts";
 import { handleWebApiRequest, signWebToken, WEB_TOKEN_TTL_MS } from "../src/web-api.ts";
 import type { Env, RoomState } from "../src/types.ts";
 
@@ -98,7 +98,11 @@ function makeMockDOState(
       // Directory claim renewal is exercised against real SQLite in room-code.test.ts
       if (q.includes("DIRECTORY_CLAIM")) return { toArray: () => [] };
       // Offer expiry pings are exercised against real SQLite in offer-expiry.test.ts
-      if (q.includes("PENDING_EXPIRY_PINGS") || q.includes("PENDING_DELETES")) {
+      if (
+        q.includes("PENDING_EXPIRY_PINGS") ||
+        q.includes("PENDING_LEADER_PINGS") ||
+        q.includes("PENDING_DELETES")
+      ) {
         return { toArray: () => [] };
       }
       if (q.startsWith("PRAGMA TABLE_INFO(PENDING_EDITS)")) {
@@ -975,8 +979,9 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
       });
       await mock.flushBackground();
       expect(patches.some((p) => p.msgId === "attached-msg-1")).toBe(true);
-      // Only the initial board post happened — no broken <@web_waiter2> ping POST
-      expect(posts.length).toBe(1);
+      // Posts a clean text notification for the web player (no broken <@web_waiter2> mention) plus sticky board repost
+      expect(posts.some((p) => p.content.includes("**MapleBuddy** your spot is up on"))).toBe(true);
+      expect(posts.some((p) => p.content.includes("<@web_"))).toBe(false);
 
       // Offering to a Discord snowflake user DOES send a Discord ping!
       await sendCmd(roomDo, {
@@ -1399,9 +1404,9 @@ describe("MapRoomDO Leader takeover alarm", () => {
       actor: { id: "web_two", name: "Two", ign: "Two", avatar: null }
     });
     expect(asked.ok).toBe(true);
-    expect(alarms.at(-1)).toBe(1_060_000);
+    expect(alarms.at(-1)).toBe(1_180_000);
 
-    vi.setSystemTime(1_060_000);
+    vi.setSystemTime(1_180_000);
     await room.alarm();
     const after = (await (await room.fetch(new Request("https://room.internal/state"))).json()) as { state: RoomState };
     expect(after.state.leaderId).toBe("web_two");
@@ -1699,12 +1704,18 @@ describe("MapRoomDO board image resilience", () => {
 describe("MapRoomDO scoped leave", () => {
   it("passes the scope through to keep the seat", async () => {
     const preset = resolvePreset("pd3")!;
+    const now = Date.now();
+    const lead = { id: "web_lead", name: "Lead", avatar: null };
     const base = createRoom({
       roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
       shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots,
-      creator: { id: "web_lead", name: "Lead", avatar: null }, now: Date.now()
+      creator: lead, now
     });
-    const joined = joinQueue(base, { id: "web_lead", name: "Lead", avatar: null }, Date.now());
+    const queued = joinQueue(base, lead, now);
+    if (!queued.ok) throw new Error(queued.error);
+    const seated = seatOrMoveUser(queued.state, lead.id, 0, lead.id, false, now);
+    if (!seated.ok) throw new Error(seated.error);
+    const joined = joinQueue(seated.state, lead, now);
     if (!joined.ok) throw new Error(joined.error);
     const mock = makeMockDOState({ initialRoomJson: JSON.stringify(joined.state) });
     const inst = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "t" } as Env);

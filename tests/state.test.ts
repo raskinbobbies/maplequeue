@@ -66,12 +66,21 @@ function makeRoom(now = 1_000_000) {
   });
 }
 
+function seatCreator(room: RoomState, now = room.createdAt): RoomState {
+  if (!room.leader) throw new Error("Expected creator leader");
+  const queued = mustOk(joinQueue(room, room.leader, now));
+  return mustOk(seatOrMoveUser(queued, room.leader.id, 0, room.leader.id, false, now));
+}
+
 describe("room state machine (leader-only + 5m soft claim)", () => {
-  it("seats creator as Leader, always queues regular players FIFO, and respects #6/#7 visual boundary", () => {
+  it("starts creator as Party Leader with all spots open, always queues regular players FIFO, and respects #6/#7 visual boundary", () => {
     let room = makeRoom(1000);
     expect(room.spots).toHaveLength(5); // PD3 has 5 spots (Top, Mid-Right, Lower, Bot-Left, Bot-Right)
-    expect(room.spots[0]?.occupant?.id).toBe("1");
+    expect(room.spots.every((s) => s.occupant === null && s.seatedAt === null && s.spotSeatedAt === null)).toBe(true);
     expect(room.leaderId).toBe("1");
+    expect(room.leader?.id).toBe("1");
+    expect(room.leaderName).toBe("BabyMilo");
+    expect(room.recentPlayers?.map((p) => p.id)).toEqual(["1"]);
 
     // Regular players ALWAYS enter waitlist even when spots 2..5 are open
     for (let i = 2; i <= 6; i++) {
@@ -153,7 +162,7 @@ describe("room state machine (leader-only + 5m soft claim)", () => {
   });
 
   it("supports Leader direct move/swap/force-seat and passes leadership cleanly on departure", () => {
-    let room = makeRoom(1000);
+    let room = seatCreator(makeRoom(1000), 1000);
     room = mustOk(joinQueue(room, u("2", "Earlier"), 1100));
     room = mustOk(joinQueue(room, u("3", "Later"), 1200));
 
@@ -217,7 +226,7 @@ describe("room state machine (leader-only + 5m soft claim)", () => {
   });
 
   it("edits spot labels and pin coordinates live without losing occupants and blocks unsafe shrinking", () => {
-    let room = makeRoom(1000);
+    let room = seatCreator(makeRoom(1000), 1000);
     room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
     room = mustOk(seatOrMoveUser(room, "2", 4, "1", false, 1200)); // Spot 5 occupied!
 
@@ -268,7 +277,7 @@ describe("room state machine (leader-only + 5m soft claim)", () => {
   });
 
   it("supports in-game guest players (direct seat, waitlist, instant bump, never Discord leader)", () => {
-    let room = makeRoom(1000);
+    let room = seatCreator(makeRoom(1000), 1000);
     const guest1: UserRef = {
       id: "guest_asianeu",
       name: "Asianeu",
@@ -502,7 +511,7 @@ describe("spot notes", () => {
 
 describe("independent Leader role", () => {
   it("keeps the Leader off platforms and queue until they step down", () => {
-    let room = makeRoom(1000);
+    let room = seatCreator(makeRoom(1000), 1000);
     room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
     const left = leaveRoom(room, "1", 1200);
     room = mustOk(left);
@@ -544,7 +553,7 @@ describe("independent Leader role", () => {
   });
 
   it("replaces an occupied spot from the waitlist and moves players back into it", () => {
-    let room = makeRoom(1000);
+    let room = seatCreator(makeRoom(1000), 1000);
     room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
     room = mustOk(joinQueue(room, u("3", "Zed"), 1150));
     room = mustOk(seatOrMoveUser(room, "3", 0, "1", false, 1200));
@@ -592,7 +601,7 @@ describe("leaving ETA", () => {
   const eta = (room: RoomState, spot: number, minutes: number | null = 30, actor = "1") =>
     mustOk(setSpotEta(room, spot, minutes, actor, false, T));
   /** Leader "1" on spot 0, "2" on spot 1. */
-  const duo = () => mustOk(seatOrMoveUser(mustOk(joinQueue(makeRoom(T), u("2", "Two"), T)), "2", 1, "1", false, T));
+  const duo = () => mustOk(seatOrMoveUser(mustOk(joinQueue(seatCreator(makeRoom(T), T), u("2", "Two"), T)), "2", 1, "1", false, T));
   const both = () => eta(eta(duo(), 0, 15), 1, 60);
   const etas = (room: RoomState) => room.spots.slice(0, 3).map((s) => s.leavingAt ?? null);
 
@@ -660,7 +669,7 @@ describe("AFK Leader takeover", () => {
   const player = (id: string, ign: string): UserRef => ({ id, name: ign, ign, avatar: null });
   /** Leader "1" on spot 0, "2" on spot 1, "3" waitlisted. */
   const trio = () => {
-    let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
+    let room = mustOk(joinQueue(seatCreator(makeRoom(T), T), player("2", "Two"), T));
     room = mustOk(seatOrMoveUser(room, "2", 1, "1", false, T));
     return mustOk(joinQueue(room, player("3", "Three"), T));
   };
@@ -682,10 +691,15 @@ describe("AFK Leader takeover", () => {
     expect(done.state.recentPlayers?.[0]?.id).toBe("2");
   });
 
-  it("blocks waitlisters while platforms are occupied, but not on an empty map", () => {
-    expect(claimLeader(trio(), player("3", "Three"), false, T)).toEqual({
+  it("lets queued participants request even while platforms are occupied and transfers after 3m, but blocks outsiders and the current Leader", () => {
+    const queuedReq = mustOk(claimLeader(trio(), player("3", "Three"), false, T));
+    expect(queuedReq.pendingLeaderClaim?.requester.id).toBe("3");
+    const transferred = expirePendingLeaderClaim(queuedReq, T + LEADER_CLAIM_TTL_MS);
+    expect(transferred.changed).toBe(true);
+    expect(transferred.state.leaderId).toBe("3");
+    expect(claimLeader(trio(), player("9", "Outsider"), false, T)).toEqual({
       ok: false,
-      error: "Only a seated player can request Leadership from an active Leader."
+      error: "Join this map queue first, then claim Party Leader."
     });
     let empty = mustOk(leaveRoom(mustOk(leaveRoom(trio(), "1", T)), "2", T));
     expect(claimLeader(empty, player("9", "Outsider"), false, T).ok).toBe(false);
@@ -776,7 +790,7 @@ describe("recent players of the map", () => {
   const guest = (ign: string): UserRef => ({ id: `guest_${ign.toLowerCase()}`, name: ign, ign, avatar: null });
 
   it("keeps the last 8 distinct IGNs, most recent first, after they leave", () => {
-    let room = makeRoom();
+    let room = seatCreator(makeRoom());
     for (let i = 0; i < 10; i++) {
       room = mustOk(addGuestPlayer(room, guest(`Guest${i}`), null, "1", false, 2000 + i));
     }
@@ -911,7 +925,7 @@ describe("revocation, departures and takeover eligibility", () => {
     expect(recent(room, "web_fake")).toBeUndefined();
   });
 
-  it("drops a claim whose offer expired, and one whose requester lost eligibility", () => {
+  it("drops a claim whose offer expired, while transferring a queued claim even if someone else sits down", () => {
     let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
     room.spots[0]!.occupant = null;
     const offered = structuredClone(room);
@@ -920,11 +934,11 @@ describe("revocation, departures and takeover eligibility", () => {
     const claimed = mustOk(claimLeader(offered, player("2", "Two"), false, T));
     expect(expirePendingOffers(claimed, T + 10)?.pendingLeaderClaim).toBeNull();
 
-    // Requested from the waitlist of an empty map, then someone else sat down
+    // Requested from the waitlist, then someone else sat down: still transfers cleanly
     const waiting = mustOk(claimLeader(room, player("2", "Two"), false, T));
     waiting.spots[0]!.occupant = player("3", "Three");
     const done = expirePendingLeaderClaim(waiting, T + LEADER_CLAIM_TTL_MS);
-    expect(done.state.leaderId).toBe("1");
+    expect(done.state.leaderId).toBe("2");
     expect(done.state.pendingLeaderClaim).toBeNull();
   });
 
@@ -1006,7 +1020,7 @@ describe("revocation, departures and takeover eligibility", () => {
 describe("replacing an occupied spot", () => {
   const T = 10_000;
   // Leader "1" sits on Spot 1 and player "2" on Spot 2
-  const duo = () => mustOk(seatOrMoveUser(mustOk(joinQueue(makeRoom(T), u("2", "Two"), T)), "2", 1, "1", false, T));
+  const duo = () => mustOk(seatOrMoveUser(mustOk(joinQueue(seatCreator(makeRoom(T), T), u("2", "Two"), T)), "2", 1, "1", false, T));
   const inRoom = (state: RoomState, id: string) =>
     state.spots.some((s) => s.occupant?.id === id || s.pendingOffer?.user.id === id) ||
     state.queue.some((q) => q.user.id === id);
@@ -1069,7 +1083,7 @@ describe("replacing an occupied spot", () => {
 describe("spot stint history", () => {
   const T = 1_000_000;
   /** Leader "1" on spot 0 at T, guest "2" on spot 1 at T + 10. */
-  const duo = () => mustOk(addGuestPlayer(makeRoom(T), u("guest_2", "Two"), 1, "1", false, T + 10));
+  const duo = () => mustOk(addGuestPlayer(seatCreator(makeRoom(T), T), u("guest_2", "Two"), 1, "1", false, T + 10));
   const brief = (room: RoomState) =>
     (room.spotHistory ?? []).map((e) => [e.ign, e.spotIndex, e.startedAt, e.endedAt, e.reason]);
 
@@ -1181,7 +1195,7 @@ describe("spot stint history", () => {
 describe("pre-offers on occupied spots", () => {
   /** Leader "1" holds Spot 1, "2" sits on Spot 2 and "3" is offered that same spot. */
   function handoff(): RoomState {
-    let room = makeRoom(1000);
+    let room = seatCreator(makeRoom(1000), 1000);
     room = mustOk(joinQueue(room, u("2", "Aimie"), 1100));
     room = mustOk(seatOrMoveUser(room, "2", 1, "1", false, 1200));
     room = mustOk(joinQueue(room, u("3", "Cipro"), 1300));
@@ -1268,7 +1282,7 @@ describe("reopening a closed map", () => {
   const HOUR = 3_600_000;
   const leader = u("111111111111111111", "Leader");
   const closedRoom = (source: "web" | "discord") => {
-    let room: RoomState = { ...makeRoom(1_000), source, messageId: source === "web" ? null : "900000000000000001" };
+    let room: RoomState = { ...seatCreator(makeRoom(1_000), 1_000), source, messageId: source === "web" ? null : "900000000000000001" };
     const creator = room.spots[0]!.occupant!;
     room = mustOk(joinQueue(room, u("222222222222222222", "Waiter"), 2_000));
     room.spots[0]!.note = "kill left";
@@ -1320,7 +1334,7 @@ describe("seated players queueing for other spots", () => {
 
   /** Leader on spot 1, "a" seated on spot 2 and waiting for any other spot. */
   function hopRoom() {
-    let room = makeRoom(1000);
+    let room = seatCreator(makeRoom(1000), 1000);
     room = mustOk(joinQueue(room, u("a", "A"), 1001));
     room = mustOk(seatOrMoveUser(room, "a", 1, "1", false, 2000));
     return mustOk(joinQueue(room, u("a", "A"), 3000));
@@ -1341,7 +1355,7 @@ describe("seated players queueing for other spots", () => {
   });
 
   it("rejects a seated player on a one-spot map", () => {
-    const room = makeRoom();
+    const room = seatCreator(makeRoom());
     room.spots = room.spots.slice(0, 1);
     expect(joinQueue(room, u("1", "BabyMilo"), 2)).toEqual({ ok: false, error: "There are no other platforms to queue for." });
   });
@@ -1428,7 +1442,7 @@ describe("seated players queueing for other spots", () => {
   });
 
   it("widens only \"Any other\" when a two-spot map grows", () => {
-    const room = makeRoom();
+    const room = seatCreator(makeRoom());
     const all = room.spots;
     room.spots = all.slice(0, 2);
     const grow = (from: RoomState) => mustOk(editSpots(from, all, "1", false, 4000));

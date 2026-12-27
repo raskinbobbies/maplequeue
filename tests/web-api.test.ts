@@ -1092,13 +1092,22 @@ describe("late Leader verification on GET", () => {
     const avatar = "0123456789abcdef0123456789abcdef";
     const photo = "https://classicrank.com/photos/1.png";
     const room = () => env.MAP_ROOMS.get("web:abcd1234" as never);
+    const creator = { id: "42", name: "DiscordName", ign: "Alpha", avatar, maplePhotoUrl: photo };
     await room().fetch("https://room.internal/command", {
       method: "POST",
       body: JSON.stringify({
         type: "open_web", interactionId: "o", roomId: "w_abcd1234", webCode: "abcd1234", mapSlug: "custom",
         mapName: "Map", shortName: "Map", ch: 1, world: "Windia", spots: [{ label: "Top", x: 0.2, y: 0.2 }],
-        creator: { id: "42", name: "DiscordName", ign: "Alpha", avatar, maplePhotoUrl: photo }
+        creator
       })
+    });
+    await room().fetch("https://room.internal/command", {
+      method: "POST",
+      body: JSON.stringify({ type: "join", interactionId: "j0", roomId: "w_abcd1234", actor: creator })
+    });
+    await room().fetch("https://room.internal/command", {
+      method: "POST",
+      body: JSON.stringify({ type: "seat_move", interactionId: "s0", roomId: "w_abcd1234", targetUserId: "42", spotIndex: 0, actorId: "42", isMod: false })
     });
     const session = await signWebToken(
       {
@@ -1260,6 +1269,12 @@ describe("web leaving ETA", () => {
     const code = opened.body.code as string;
     expect(opened.body.state.spots[0].leavingAt).toBeNull();
     const leader = { Authorization: `Bearer ${opened.body.sessionToken}` };
+    const leaderJoin = await api(
+      `/${code}/action`,
+      { action: "join" },
+      { ...leader, "X-Verified-Token": await pass("web:one") }
+    );
+    await api(`/${code}/action`, { action: "seat_move", targetUserId: leaderJoin.body.userId, spotIndex: 0 }, leader);
     const joined = await api(`/${code}/action`, { action: "join", actor: { id: "web_beta", ign: "Beta" } });
     const beta = { Authorization: `Bearer ${joined.body.sessionToken}` };
     const act = (body: object, headers: Record<string, string> = {}) =>
@@ -1360,26 +1375,44 @@ describe("web AFK Leader takeover and pass by IGN", () => {
     return { env, pass, api, open };
   }
 
-  it("runs the request, withdraw and Keep Leader flow with mapped statuses", async () => {
+  it("runs the request, withdraw and Keep Leader flow for queued, seated and second-device verified participants", async () => {
     const { env, pass, open } = await setup();
     await claimVerifiedIgn(env, "Alpha", "Windia", "web:one");
     await claimVerifiedIgn(env, "Alpha", "Windia", "web:two");
+    await claimVerifiedIgn(env, "Bravo", "Windia", "web:bravo");
     const room = await open(await pass("Alpha", "web:one"));
-    const bravo = await room.join("Bravo");
+    const bravoJoin = await room.act(
+      { action: "join", actor: { id: "web_bravo", ign: "Bravo" } },
+      { "X-Verified-Token": await pass("Bravo", "web:bravo") }
+    );
+    const bravo = { id: bravoJoin.body.userId as string, headers: { Authorization: `Bearer ${bravoJoin.body.sessionToken}` } };
     const charlie = await room.join("Charlie");
-    expect((await room.act({ action: "claim_leader" }, bravo.headers)).status).toBe(403);
-    await room.act({ action: "seat_move", spotIndex: 1, targetUserId: bravo.id });
 
-    const asked = await room.act({ action: "claim_leader" }, bravo.headers);
-    expect(asked.status).toBe(200);
-    expect(asked.body.reply).toMatch(/transfers in ~(59|60)s unless/);
-    expect(asked.body.state.pendingLeaderClaim.requester.id).toBe(bravo.id);
+    // A queued player can request Leadership even while the Leader is seated
+    const queuedAsk = await room.act({ action: "claim_leader" }, bravo.headers);
+    expect(queuedAsk.status).toBe(200);
+    expect(queuedAsk.body.reply).toMatch(/transfers in ~(179|180)s unless/);
+    expect(queuedAsk.body.state.pendingLeaderClaim.requester.id).toBe(bravo.id);
     expect((await room.act({ action: "claim_leader" }, bravo.headers)).status).toBe(409);
     expect((await room.act({ action: "cancel_leader_claim" }, charlie.headers)).status).toBe(403);
-    expect((await room.act({ action: "cancel_leader_claim" }, bravo.headers)).body.ok).toBe(true);
+    // A second verified device for the same participant can withdraw the request without a room session
+    const remoteCancel = await room.act(
+      { action: "cancel_leader_claim" },
+      { "X-Verified-Token": await pass("Bravo", "web:bravo") }
+    );
+    expect(remoteCancel.status).toBe(200);
+    expect(remoteCancel.body.state.pendingLeaderClaim).toBeNull();
 
-    await room.act({ action: "claim_leader" }, bravo.headers);
-    // A second verified device keeps the role without any room session
+    // And a second verified device for a room participant can initiate a request without a room session
+    await room.act({ action: "seat_move", spotIndex: 1, targetUserId: bravo.id });
+    const remoteAsk = await room.act(
+      { action: "claim_leader" },
+      { "X-Verified-Token": await pass("Bravo", "web:bravo") }
+    );
+    expect(remoteAsk.status).toBe(200);
+    expect(remoteAsk.body.state.pendingLeaderClaim.requester.id).toBe(bravo.id);
+
+    // A second verified device for the Leader keeps the role without any room session
     const kept = await room.act({ action: "cancel_leader_claim" }, { "X-Verified-Token": await pass("Alpha", "web:two") });
     expect(kept.status).toBe(200);
     expect(kept.body.state.pendingLeaderClaim).toBeNull();
@@ -2193,8 +2226,8 @@ describe("direct Web entry into Discord-opened rooms", () => {
     expect((await rawState()).queue.map((q) => q.user.id)).toEqual([MEMBER]);
   });
 
-  it("offers a spot to a Web player without a Discord ping", async () => {
-    const { api, command, rawState, discordSession, posted, flushPings } = await setup();
+  it("notifies the Discord channel when offering a spot to a Web player (pinging linked Discord profiles without <@web_>)", async () => {
+    const { env, api, command, rawState, discordSession, posted, flushPings } = await setup();
     const leader = await discordSession(LEADER, "Alpha");
     const web = await api({ action: "join", actor: { id: "web_new", ign: "Newbie" } });
     const offered = await api({ action: "fill", spotIndex: 1, targetUserId: web.body.userId }, leader);
@@ -2202,14 +2235,42 @@ describe("direct Web entry into Discord-opened rooms", () => {
     await flushPings();
     expect((await rawState()).spots[1]!.pendingOffer?.user.id).toBe("web_new");
     expect(posted.join("\n")).not.toContain("<@web_");
-    expect(posted.join("\n")).not.toContain("your spot is up");
+    expect(posted.join("\n")).toContain("**Newbie** your spot is up on");
 
-    // Control: a Discord member offered a spot on the same board is pinged
+    // A Web player whose IGN is linked to a Discord member in this guild gets a real Discord mention
+    const LINKED_DISCORD = "444444444444444444";
+    await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: LINKED_DISCORD, ign: "LinkedWeb", world: "Windia", job: null, level: null, photoUrl: "https://classicrank.com/photos/1.png", verified: true, updatedAt: 1 })
+    });
+    const linked = await api({ action: "join", actor: { id: "web_linked", ign: "LinkedWeb" } });
+    await api({ action: "fill", spotIndex: 2, targetUserId: linked.body.userId }, leader);
+    await flushPings();
+    expect(posted.join("\n")).toContain(`<@${LINKED_DISCORD}> your spot is up on`);
+    expect(posted.join("\n")).not.toContain("<@web_");
+
+    // Control: a Discord member offered a spot on the same board is pinged directly
     await command({ type: "join", interactionId: "j1", roomId: "r1", actor: { id: MEMBER, name: "Member", avatar: null } });
-    await api({ action: "fill", spotIndex: 2, targetUserId: MEMBER }, leader);
+    await api({ action: "fill", spotIndex: 3, targetUserId: MEMBER }, leader);
     await flushPings();
     expect(posted.join("\n")).toContain(`<@${MEMBER}> your spot is up`);
     expect(posted.join("\n")).not.toContain("<@web_");
+  });
+
+  it("pings the Leader in Discord when someone requests Leadership", async () => {
+    const { api, discordSession, posted, flushPings } = await setup();
+    const web = await api({ action: "join", actor: { id: "web_req", ign: "Requester" } });
+    const asked = await api(
+      { action: "claim_leader" },
+      { Authorization: `Bearer ${web.body.sessionToken}` }
+    );
+    expect(asked.body.ok).toBe(true);
+    await flushPings();
+    expect(posted.join("\n")).toContain(`<@${LEADER}> — **Requester** requested Party Leadership`);
+    // Cancelling cleans up and does not re-send
+    const leader = await discordSession(LEADER, "Alpha");
+    expect((await api({ action: "cancel_leader_claim" }, leader)).body.ok).toBe(true);
   });
 
   it("hands an occupied spot to a Web player once they claim the pre-offer", async () => {
@@ -2253,12 +2314,14 @@ describe("direct Web entry into Discord-opened rooms", () => {
   });
 
   it("sends spot history without raw IDs on GET, /action and the WebSocket", async () => {
-    const { code, api, request, env, discordSession, sockets } = await setup();
+    const { code, api, command, request, env, discordSession, sockets } = await setup();
     const sent: string[] = [];
     const capture = ((payload: string) => sent.push(payload)) as unknown as () => void;
     sockets.push({ send: capture, close: () => {} });
     expect((await request(code)).body.state.spotHistory).toEqual([]);
 
+    await command({ type: "join", interactionId: "j0", roomId: "r1", actor: { id: LEADER, name: "Alpha", ign: "Alpha", avatar: null } });
+    await command({ type: "seat_move", interactionId: "s0", roomId: "r1", targetUserId: LEADER, spotIndex: 0, actorId: LEADER, isMod: false });
     const left = await api({ action: "leave" }, await discordSession(LEADER, "Alpha"));
     const stint = { ign: "Alpha", maplePhotoUrl: null, spotIndex: 0, reason: "left" };
     const fetched = await request(code);
@@ -2304,7 +2367,9 @@ describe("web seated spot-hopping", () => {
     const opened = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha" } });
     const action = `/${opened.body.code}/action`;
     const leader = { Authorization: `Bearer ${opened.body.sessionToken}` };
-    const me = opened.body.state.spots[0].occupant.id as string;
+    const seatedJoin = await api(action, { action: "join" }, leader);
+    const me = seatedJoin.body.userId as string;
+    await api(action, { action: "seat_move", targetUserId: me, spotIndex: 0 }, leader);
 
     const joined = await api(action, { action: "join" }, leader);
     expect(joined.body.state.queue[0].preferredSpots).toEqual([1, 2, 3, 4]);
