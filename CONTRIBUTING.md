@@ -7,7 +7,7 @@
 
 ## Branch & PR Workflow
 
-- **Never push directly to `main`.** Merging to `main` automatically runs CI and deploys the live `maplequeue-bot` Cloudflare Worker.
+- **Never push directly to `main`.** Merging to `main` automatically runs checks and deploys the live `maplequeue-bot` Cloudflare Worker via Cloudflare Workers Builds.
 - Always work on a feature/fix branch and open a Pull Request against `main`. Wait for review before merging.
 - Keep PRs focused and verify `npm run typecheck` and `npm test` pass before opening a PR.
 
@@ -57,4 +57,4 @@ Never use production Discord tokens locally or point the production Discord app 
 ## Cross-Repo Sync Rules
 
 - **Map presets & schematics:** Changes to `src/presets.ts` or `src/schematics.ts` must stay in sync with `maplechat/public/queue.js`. Follow `docs/MAP_REDRAW_GUIDE.md` in `maplechat` before adding or redrawing any grinding map preset.
-- **Slash command changes:** Production slash command registration (`npm run register`) is run manually by the repo owner after a PR merges (production Discord credentials are not stored in GitHub Actions).
+- **Slash command changes:** Production slash command registration (`npm run register`) is run manually by the repo owner after a PR merges (production Discord credentials live only in Cloudflare Worker secrets).
