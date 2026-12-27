@@ -47,6 +47,12 @@ function mustOk<T extends { ok: boolean; state?: RoomState }>(res: T): RoomState
   return res.state;
 }
 
+function seatCreator(room: RoomState, now = room.createdAt): RoomState {
+  if (!room.leader) throw new Error("Expected creator leader");
+  const queued = mustOk(joinQueue(room, room.leader, now));
+  return mustOk(seatOrMoveUser(queued, room.leader.id, 0, room.leader.id, false, now));
+}
+
 describe("format and Discord limits", () => {
   it("keeps worst-case 8-open-spot + 25-queue board under 40 components and 4000 chars", () => {
     const spots = parseCustomPlatforms(
@@ -74,7 +80,6 @@ describe("format and Discord limits", () => {
         joinQueue(room, u(`2000000000000000${String(i).padStart(2, "0")}`, `Queuer${i}`), 2000 + i)
       );
     }
-    room = mustOk(leaveRoom(room, "100000000000000001", 3000));
 
     // Explicitly assert we actually reached worst-case 8 open spots + 25 queued (all 8 rows have Offer #1 button!)
     expect(room.spots.every((s) => s.occupant === null)).toBe(true);
@@ -120,19 +125,22 @@ describe("format and Discord limits", () => {
 
   it("shows linked IGNs instead of Discord mentions, removes Maple Chat, and shows Claim Leader cleanly", () => {
     const dv2 = resolvePreset("dv2")!;
-    let room = createRoom({
-      roomId: "r1",
-      guildId: "g1",
-      channelId: "c1",
-      mapSlug: dv2.slug,
-      mapName: dv2.name,
-      shortName: dv2.shortName,
-      ch: 14,
-      world: "Windia",
-      spots: dv2.spots,
-      creator: { id: "1", name: "DiscordJin", ign: "RaskinRobbi", avatar: null },
-      now: 1000
-    });
+    let room = seatCreator(
+      createRoom({
+        roomId: "r1",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: dv2.slug,
+        mapName: dv2.name,
+        shortName: dv2.shortName,
+        ch: 14,
+        world: "Windia",
+        spots: dv2.spots,
+        creator: { id: "1", name: "DiscordJin", ign: "RaskinRobbi", avatar: null },
+        now: 1000
+      }),
+      1000
+    );
     room = mustOk(joinQueue(room, { id: "2", name: "DiscordAimie", ign: "AimieIGN", avatar: null }, 1100));
 
     const boardJson = JSON.stringify(buildBoardPayload(room).components);
@@ -162,19 +170,22 @@ describe("format and Discord limits", () => {
 
   it("allows removing every member in a full 8-seated + 25-queued Manage panel", () => {
     const spots = parseCustomPlatforms("S1, S2, S3, S4, S5, S6, S7, S8");
-    let room = createRoom({
-      roomId: "r9",
-      guildId: "g1",
-      channelId: "c1",
-      mapSlug: "custom",
-      mapName: "Full Map",
-      shortName: "Full",
-      ch: 7,
-      world: "Windia",
-      spots,
-      creator: u("s1", "Seated1"),
-      now: 1000
-    });
+    let room = seatCreator(
+      createRoom({
+        roomId: "r9",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: "custom",
+        mapName: "Full Map",
+        shortName: "Full",
+        ch: 7,
+        world: "Windia",
+        spots,
+        creator: u("s1", "Seated1"),
+        now: 1000
+      }),
+      1000
+    );
     for (let i = 2; i <= 8; i++) {
       room = mustOk(joinQueue(room, u(`s${i}`, `Seated${i}`), 1000 + i));
       room = mustOk(seatOrMoveUser(room, `s${i}`, i - 1, "s1", false, 1050 + i));
@@ -397,7 +408,6 @@ describe("unified board and Manage Players panel", () => {
     let room = room8();
     room = mustOk(joinQueue(room, u("100000000000000002", "Anyone"), 2000));
     room = mustOk(joinQueue(room, u("100000000000000003", "Picky"), 3000, [1]));
-    room = mustOk(leaveRoom(room, "100000000000000001", 4000));
     room.spots[1]!.note = "Priest / HS spot";
     const json = JSON.stringify(buildBoardPayload(room).components);
     expect(json).toContain("Leader: <@100000000000000001>");
@@ -460,7 +470,7 @@ describe("unified board and Manage Players panel", () => {
 
   it("bolds a verified player's IGN once in the pre-offer line", () => {
     const next = "100000000000000002";
-    let room = mustOk(joinQueue(room8(), { id: next, name: "Waiter", ign: "Zemii", avatar: null, verified: true, verifiedWorld: "Windia" }, 2000));
+    let room = mustOk(joinQueue(seatCreator(room8()), { id: next, name: "Waiter", ign: "Zemii", avatar: null, verified: true, verifiedWorld: "Windia" }, 2000));
     room = mustOk(offerSpot(room, 0, "100000000000000001", false, 3000, next));
     const text = JSON.stringify(buildBoardPayload(room).components);
     expect(text).toContain("Offered to **Zemii** ✓ ·");
@@ -468,7 +478,7 @@ describe("unified board and Manage Players panel", () => {
   });
 
   it("lets Manage Players offer an occupied spot and cancel only the offer", () => {
-    let room = mustOk(joinQueue(room8(), u("100000000000000002", "Waiter"), 2000));
+    let room = mustOk(joinQueue(seatCreator(room8()), u("100000000000000002", "Waiter"), 2000));
     const waiting = JSON.stringify(buildPlayerPanelPayload(room, "100000000000000002")!.components);
     expect(waiting).toContain("mp_hand");
     expect(waiting).toContain("Occupant stays until the offer is claimed");
@@ -479,7 +489,7 @@ describe("unified board and Manage Players panel", () => {
   });
 
   it("offers every action for a picked player", () => {
-    let room = room8();
+    let room = seatCreator(room8());
     room = mustOk(joinQueue(room, u("100000000000000002", "Waiter"), 2000));
     const waiting = JSON.stringify(buildPlayerPanelPayload(room, "100000000000000002")!.components);
     for (const text of ["mp_seat", "mp_queue", "mp_lead", "mp_remove", "mp_back", "1 · S1 (Lead)", "2 · S2 (Open)", "Any Spot", "Queue: 2 · S2"]) {
@@ -496,19 +506,22 @@ describe("unified board and Manage Players panel", () => {
 describe("leaving ETA on Discord", () => {
   const NOW = 1_700_000_000_000;
   const make = () =>
-    createRoom({
-      roomId: "r8",
-      guildId: "g1",
-      channelId: "c1",
-      mapSlug: "custom",
-      mapName: "M".repeat(56),
-      shortName: "M",
-      ch: 40,
-      world: "Windia",
-      spots: parseCustomPlatforms("S1, S2, S3, S4, S5, S6, S7, S8"),
-      creator: u("100000000000000001", "Lead"),
-      now: NOW
-    });
+    seatCreator(
+      createRoom({
+        roomId: "r8",
+        guildId: "g1",
+        channelId: "c1",
+        mapSlug: "custom",
+        mapName: "M".repeat(56),
+        shortName: "M",
+        ch: 40,
+        world: "Windia",
+        spots: parseCustomPlatforms("S1, S2, S3, S4, S5, S6, S7, S8"),
+        creator: u("100000000000000001", "Lead"),
+        now: NOW
+      }),
+      NOW
+    );
 
   it("shows the countdown on the card and a short ETA in the queue picker", () => {
     const room = mustOk(setSpotEta(make(), 0, 25, "100000000000000001", false, NOW));
@@ -660,17 +673,17 @@ describe("Manage Players hub", () => {
 
   it("offers + Add Player with and without players", () => {
     const addign = { type: 2, style: 1, label: "+ Add Player", custom_id: "mq:hub:addign" };
-    const filled = buildPlayerListPayload(make());
+    const filled = buildPlayerListPayload(seatCreator(make()));
     expect(filled.components.at(-1)).toEqual({ type: 1, components: [addign] });
     expect(JSON.stringify(filled.components)).toContain("mq:hub:mp_pick");
 
-    const empty = buildPlayerListPayload(mustOk(leaveRoom(make(), leader, 2000)));
+    const empty = buildPlayerListPayload(make());
     expect(empty.components).toEqual([{ type: 1, components: [addign] }]);
     expect(empty.content).toBe("**Manage Players — Map (Ch. 1)**\n_No players in this room or waitlist yet._");
   });
 
   it("says whether an occupied spot swaps or replaces", () => {
-    let room = mustOk(joinQueue(make(), u("100000000000000002", "Two"), 1100));
+    let room = mustOk(joinQueue(seatCreator(make()), u("100000000000000002", "Two"), 1100));
     room = mustOk(seatOrMoveUser(room, "100000000000000002", 1, leader, false, 1200));
     room = mustOk(joinQueue(room, u("100000000000000003", "Three"), 1300));
     const descriptions = (userId: string) => {
@@ -716,10 +729,13 @@ describe("closed board", () => {
 describe("seated players who are also waiting", () => {
   const room = () => {
     const preset = resolvePreset("pd3")!;
-    const base = createRoom({
-      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
-      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Lead"), now: 1
-    });
+    const base = seatCreator(
+      createRoom({
+        roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+        shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Lead"), now: 1
+      }),
+      1
+    );
     return mustOk(joinQueue(base, u("1", "Lead"), 2));
   };
 

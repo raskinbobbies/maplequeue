@@ -696,9 +696,9 @@ export function createRoom(input: CreateRoomInput): RoomState {
       x: s.x,
       y: s.y,
       note: sanitizeNote(s.note),
-      occupant: idx === 0 ? creator : null,
-      seatedAt: idx === 0 ? input.now : null,
-      spotSeatedAt: idx === 0 ? input.now : null,
+      occupant: null,
+      seatedAt: null,
+      spotSeatedAt: null,
       leavingAt: null,
       pendingOffer: null
     })),
@@ -1677,17 +1677,19 @@ export function claimLeader(
   const actor = normalizeUser(rawActor, state.world);
   // Taking over from an active Leader is a timed request they can decline
   if (!isMod && state.leaderId) return requestLeader(state, actor, now);
-  if (!isMod && !findRoomUser(state, actor.id)) {
+  const participant = findRoomUser(state, actor.id) ?? findVerifiedTwin(state, actor);
+  if (!isMod && !participant) {
     return { ok: false, error: LEADER_CLAIM_JOIN_ERROR };
   }
-  const displayName = actor.ign || actor.name;
-  if (state.leaderId === actor.id && state.leaderName === displayName) {
+  const claimant = participant ? { ...participant } : actor;
+  const displayName = claimant.ign || claimant.name;
+  if (state.leaderId === claimant.id && state.leaderName === displayName) {
     return { ok: false, error: "You are already the Party Leader." };
   }
   const next = cloneState(state);
-  const entry = findRoomUser(next, actor.id);
+  const entry = findRoomUser(next, claimant.id);
   if (entry) carryProof(next, entry, actor);
-  setLeader(next, actor);
+  setLeader(next, entry ?? actor);
   next.pendingLeaderClaim = null;
   next.leaderClaimCooldownUntil = null;
   bumpRevision(next, now, true);
@@ -1716,18 +1718,14 @@ export const LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR =
 export function leaderClaimBlocker(state: RoomState, actor: LeaderActor, now: number): string | null {
   const id = actorUserId(actor);
   if (isRoomLeader(state, actor)) return LEADER_CLAIM_ALREADY_LEADER_ERROR;
-  // Seated players decide while anyone is on a platform
-  if (state.spots.some((s) => s.occupant)) {
-    if (!state.spots.some((s) => s.occupant?.id === id)) return LEADER_CLAIM_SEATED_ERROR;
-  } else if (!findRoomUser(state, id)) {
-    return LEADER_CLAIM_JOIN_ERROR;
-  }
+  const participant = findRoomUser(state, id) ?? findVerifiedTwin(state, actor);
+  if (!participant) return LEADER_CLAIM_JOIN_ERROR;
   if (state.leaderClaimCooldownUntil && now < state.leaderClaimCooldownUntil) {
     return LEADER_CLAIM_COOLDOWN_ERROR;
   }
   const claim = state.pendingLeaderClaim;
   if (claim && claim.expiresAt > now) {
-    return claim.requester.id === id ? LEADER_CLAIM_OWN_PENDING_ERROR : LEADER_CLAIM_PENDING_ERROR;
+    return claim.requester.id === participant.id ? LEADER_CLAIM_OWN_PENDING_ERROR : LEADER_CLAIM_PENDING_ERROR;
   }
   return null;
 }
@@ -1736,7 +1734,7 @@ function requestLeader(state: RoomState, actor: UserRef, now: number): StateOutc
   const blocker = leaderClaimBlocker(state, actor, now);
   if (blocker) return { ok: false, error: blocker };
   const next = cloneState(state);
-  const entry = findRoomUser(next, actor.id);
+  const entry = findRoomUser(next, actor.id) ?? findVerifiedTwin(next, actor);
   if (entry) carryProof(next, entry, actor);
   const expiresAt = now + LEADER_CLAIM_TTL_MS;
   next.pendingLeaderClaim = { requester: { ...(entry ?? actor) }, requestedAt: now, expiresAt };
@@ -1761,7 +1759,10 @@ export function cancelLeaderClaim(
   const claim = state.pendingLeaderClaim;
   if (!claim) return { ok: false, error: LEADER_CLAIM_NONE_ERROR };
   const keeps = canManageRoom(state, actor, isMod);
-  if (!keeps && claim.requester.id !== actorUserId(actor)) {
+  const requesterMatch =
+    claim.requester.id === actorUserId(actor) ||
+    findVerifiedTwin(state, actor)?.id === claim.requester.id;
+  if (!keeps && !requesterMatch) {
     return { ok: false, error: LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR };
   }
   const next = cloneState(state);

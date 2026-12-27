@@ -881,7 +881,6 @@ export class MapRoomDO extends DurableObject<Env> {
     now: number
   ): void {
     if (!state.messageId || !state.channelId || state.channelId === "web") return;
-    if (promoted.user.id.startsWith("web_") || promoted.user.id.startsWith("guest_")) return;
     const earliest = Math.max(now, this.getBlockedUntil());
     const spot = state.spots[promoted.spotIndex];
     const markerTs = spot?.pendingOffer?.offeredAt ?? spot?.seatedAt ?? now;
@@ -1068,6 +1067,28 @@ export class MapRoomDO extends DurableObject<Env> {
         now
       )
       .toArray();
+  }
+
+  private async resolveDiscordMentionId(
+    guildId: string | undefined,
+    world: string,
+    user: UserRef | null | undefined
+  ): Promise<string | null> {
+    if (!user) return null;
+    if (/^\d{15,22}$/.test(user.id)) return user.id;
+    const ign = (user.ign || user.name || "").trim();
+    if (!guildId || !ign || !this.env.MAP_ROOMS) return null;
+    try {
+      const stub = this.env.MAP_ROOMS.get(this.env.MAP_ROOMS.idFromName(`${guildId}:profiles`));
+      const res = await stub.fetch(
+        `https://room.internal/profile-by-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as { userId?: string | null };
+      return data.userId && /^\d{15,22}$/.test(data.userId) ? data.userId : null;
+    } catch {
+      return null;
+    }
   }
 
   private getDuePendingPings(now: number): PendingPingRow[] {
@@ -1370,17 +1391,31 @@ export class MapRoomDO extends DurableObject<Env> {
             }
 
             try {
-              await this.discord.sendPromotionPing(
-                ping.channel_id,
-                ping.user_id,
-                ping.spot_label,
-                latest.mapName,
-                latest.ch,
-                ping.id,
-                false,
-                matchesOffer ? spot!.pendingOffer!.expiresAt : null,
-                matchesOffer && Boolean(spot!.occupant)
-              );
+              const targetUser = matchesOffer ? spot!.pendingOffer!.user : spot!.occupant;
+              const mentionId = await this.resolveDiscordMentionId(latest.guildId, latest.world, targetUser);
+              const offerExpiresAt = matchesOffer ? spot!.pendingOffer!.expiresAt : null;
+              const spotOccupied = matchesOffer && Boolean(spot!.occupant);
+              if (mentionId) {
+                await this.discord.sendPromotionPing(
+                  ping.channel_id,
+                  mentionId,
+                  ping.spot_label,
+                  latest.mapName,
+                  latest.ch,
+                  ping.id,
+                  false,
+                  offerExpiresAt,
+                  spotOccupied
+                );
+              } else {
+                const displayName = sanitizeLabel(targetUser?.ign || targetUser?.name || "Player", 32) || "Player";
+                const headline = spotOccupied ? "you're up next for" : "your spot is up on";
+                const content =
+                  offerExpiresAt !== null
+                    ? `**${displayName}** ${headline} **${ping.spot_label}** at **${latest.mapName} (Ch. ${latest.ch})**! Claim your spot on MapleLounge (expires <t:${Math.floor(offerExpiresAt / 1000)}:R>).`
+                    : `**${displayName}** your spot is up! You're on **${ping.spot_label}** at **${latest.mapName} (Ch. ${latest.ch})**.`;
+                await this.discord.sendNotice(ping.channel_id, content, [], ping.id);
+              }
               this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
               stickyRepostRooms.add(ping.room_id);
               // The ping now sits below the board, even if this loop ends before reposting it
@@ -2344,6 +2379,19 @@ export class MapRoomDO extends DurableObject<Env> {
       const cmd = (await request.json()) as RoomCommand;
       const result = await this.executeCommand(cmd);
       return Response.json(result);
+    }
+    if (url.pathname === "/profile-by-ign" && request.method === "GET") {
+      const ign = (url.searchParams.get("ign") ?? "").trim();
+      const world = (url.searchParams.get("world") ?? "").trim();
+      if (!ign || !world) return Response.json({ userId: null });
+      const rows = this.ctx.storage.sql
+        .exec<{ user_id: string }>(
+          "SELECT user_id FROM user_profiles WHERE LOWER(ign) = LOWER(?) AND world = ? ORDER BY verified DESC, updated_at DESC LIMIT 1",
+          ign,
+          world
+        )
+        .toArray();
+      return Response.json({ userId: rows[0]?.user_id ?? null });
     }
     if (url.pathname === "/profile" && request.method === "GET") {
       const userId = url.searchParams.get("userId") ?? "";

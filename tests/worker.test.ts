@@ -3,7 +3,7 @@ import { clearClassicRankCache } from "../src/classicrank.ts";
 import worker from "../src/index.ts";
 import { buildDiscordHelpText } from "../src/format.ts";
 import { createDiscordClient, DiscordApiError } from "../src/discord-api.ts";
-import { createRoom } from "../src/state.ts";
+import { createRoom, joinQueue, seatOrMoveUser } from "../src/state.ts";
 import { claimVerifiedIgn, signWebToken, verifyWebToken } from "../src/web-api.ts";
 import { signVerifiedIgnToken } from "../src/verify.ts";
 import { resolvePreset } from "../src/presets.ts";
@@ -50,7 +50,9 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
     );
 
     const preset = resolvePreset("pd3")!;
-    const room = createRoom({
+    const roomNow = Date.now();
+    const roomCreator = { id: "u1", name: "BabyMilo", avatar: null };
+    const createdRoom = createRoom({
       roomId: "room77",
       guildId: "g1",
       channelId: "c1",
@@ -60,9 +62,14 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       ch: 7,
       world: "Windia",
       spots: preset.spots,
-      creator: { id: "u1", name: "BabyMilo", avatar: null },
-      now: Date.now()
+      creator: roomCreator,
+      now: roomNow
     });
+    const joinedRoom = joinQueue(createdRoom, roomCreator, roomNow);
+    if (!joinedRoom.ok) throw new Error(joinedRoom.error);
+    const seatedRoom = seatOrMoveUser(joinedRoom.state, roomCreator.id, 0, roomCreator.id, false, roomNow);
+    if (!seatedRoom.ok) throw new Error(seatedRoom.error);
+    const room = seatedRoom.state;
     room.messageId = "msg-77";
 
     const sentCmds: Array<{ type: string; [k: string]: unknown }> = [];
@@ -1395,6 +1402,8 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
       spots: [{ label: "Top", x: 0.2, y: 0.2 }, { label: "Mid", x: 0.5, y: 0.5 }],
       creator: { id: "u1", name: "BabyMilo", ign: "BabyMilo", avatar: null }
     });
+    await command({ type: "join", interactionId: "j0", roomId: "w_abcd1234", actor: { id: "u1", name: "BabyMilo", ign: "BabyMilo", avatar: null } });
+    await command({ type: "seat_move", interactionId: "s0", roomId: "w_abcd1234", targetUserId: "u1", spotIndex: 0, actorId: "u1", isMod: false });
     await command({ type: "join", interactionId: "j", roomId: "w_abcd1234", actor: { id: "u2", name: "Aimie", ign: "Aimie", avatar: null } });
     let seq = 0;
     const send = async (type: number, data: unknown, userId = "u1") =>
@@ -1448,10 +1457,13 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
   });
 
   it("offers a non-manager Request Leadership from Map Settings, and Keep Leader declines it", async () => {
-    const { press, state } = await setup();
-    const alias = (await state()).publicAliases!["u2"]!;
-    expect(JSON.stringify((await press("manage", undefined, "u2")).data)).toContain("Only a seated player");
-    await press(`mp_seat:${alias}`, ["1"]);
+    const { env, press, state } = await setup();
+    await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: "u99", ign: "Outsider", world: "Windia", job: null, level: null, photoUrl: "https://classicrank.com/photos/1.png", verified: false, updatedAt: 1 })
+    });
+    expect(JSON.stringify((await press("manage", undefined, "u99")).data)).toContain("Join this map queue first");
     const offer = await press("manage", undefined, "u2");
     expect(JSON.stringify(offer.data.components)).toContain("👑 Request Leadership (60s)");
     expect((await press("claim_leader", undefined, "u2")).data.content).toContain("Requested Party Leader");
