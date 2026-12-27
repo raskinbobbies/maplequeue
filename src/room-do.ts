@@ -52,6 +52,15 @@ import {
 } from "./state.ts";
 import { handleDirectoryStoreRequest } from "./do/directory-store.ts";
 import { handleProfileStoreRequest } from "./do/profile-store.ts";
+import {
+  IMAGE_RETRY_COOLDOWN_MS,
+  imageCooldownMs,
+  isRecoverableImage4xx,
+  logImageFallback,
+  runDiscordSyncLoop,
+  type DiscordSyncHost,
+  type MessageAttachmentRow
+} from "./do/discord-sync.ts";
 import { buildBoardPayload, type DiscordMessagePayload } from "./format.ts";
 import {
   createDiscordClient,
@@ -331,17 +340,6 @@ export interface RoomCommandResponse {
   codeTaken?: boolean;
 }
 
-type PendingEditRow = {
-  message_id: string;
-  channel_id: string;
-  room_id: string;
-  revision: number;
-  state_json: string | null;
-  legacy_payload_json: string | null;
-  next_retry_at: number;
-  attempts: number;
-};
-
 type LegacyPendingEditRow = {
   message_id: string;
   channel_id: string;
@@ -352,90 +350,8 @@ type LegacyPendingEditRow = {
   attempts: number;
 };
 
-type MessageAttachmentRow = {
-  message_id: string;
-  attachment_id: string | null;
-  attachment_filename: string | null;
-  rendered_visual_revision: number;
-  image_retry_after: number;
-};
-
-type PendingPingRow = {
-  id: string;
-  channel_id: string;
-  room_id: string;
-  spot_index: number;
-  user_id: string;
-  seated_at: number;
-  spot_label: string;
-  map_name: string;
-  ch: number;
-  expires_at: number;
-  next_retry_at: number;
-  attempts: number;
-};
-
-type PendingLeaderPingRow = {
-  id: string;
-  channel_id: string;
-  room_id: string;
-  requested_at: number;
-  expires_at: number;
-  next_retry_at: number;
-  attempts: number;
-};
-
-type PendingExpiryPingRow = {
-  id: string;
-  channel_id: string;
-  room_id: string;
-  spot_index: number;
-  offered_name: string;
-  /** Null on rows queued before pre-offers existed. */
-  offered_user_id: string | null;
-  expires_at: number;
-  next_retry_at: number;
-  attempts: number;
-};
-
 const SEEN_RETENTION_MS = 60 * 60 * 1000;
-const MAX_SYNC_ATTEMPTS = 5;
-const BACKOFF_MS = [2000, 5000, 15000, 30000, 60000, 300000];
-const DISCORD_THREAD_ARCHIVED_CODE = 50083;
 const MAX_MESSAGE_ATTACHMENT_ROWS = 32;
-/** 403 means the channel lacks Attach Files, so retrying on every edit would only spam 403s. */
-const IMAGE_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
-/** Any other rejected upload is likely transient and must not blank the map for long. */
-const IMAGE_TRANSIENT_COOLDOWN_MS = 30 * 1000;
-
-function imageCooldownMs(err: unknown): number {
-  return err instanceof DiscordApiError && err.status === 403
-    ? IMAGE_RETRY_COOLDOWN_MS
-    : IMAGE_TRANSIENT_COOLDOWN_MS;
-}
-
-function isRecoverableImage4xx(err: unknown): boolean {
-  return (
-    err instanceof DiscordApiError &&
-    err.status >= 400 &&
-    err.status < 500 &&
-    err.status !== 404 &&
-    err.status !== 429 &&
-    err.discordCode !== DISCORD_THREAD_ARCHIVED_CODE
-  );
-}
-
-function logImageFallback(
-  err: unknown,
-  context = "Discord image upload rejected; falling back to text-only"
-): void {
-  if (!(err instanceof DiscordApiError)) return;
-  console.error(`${context}:`, {
-    status: err.status,
-    discordCode: err.discordCode,
-    body: err.body.slice(0, 300)
-  });
-}
 
 function normalizeRoomState(raw: RoomState): RoomState {
   const renderedRev =
@@ -460,9 +376,6 @@ function normalizeRoomState(raw: RoomState): RoomState {
   ensureRoomAliases(normalized);
   return normalized;
 }
-
-/** Within this long of posting the board or seeing it at the bottom, assume it is still there. */
-const STICKY_CHECK_THROTTLE_MS = 12_000;
 
 export class MapRoomDO extends DurableObject<Env> {
   private syncInFlight = false;
@@ -952,101 +865,6 @@ export class MapRoomDO extends DurableObject<Env> {
     );
   }
 
-  private async flushLeaderClaimPings(stickyRepostRooms: Set<string>): Promise<void> {
-    const due = this.ctx.storage.sql
-      .exec<PendingLeaderPingRow>(
-        "SELECT id, channel_id, room_id, requested_at, expires_at, next_retry_at, attempts FROM pending_leader_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
-        Date.now()
-      )
-      .toArray();
-    const drop = (id: string) =>
-      this.ctx.storage.sql.exec("DELETE FROM pending_leader_pings WHERE id = ?", id);
-
-    for (const ping of due) {
-      if (Date.now() < this.getBlockedUntil()) return;
-      const send = async (): Promise<{ messageId: string; deleteAt: number } | null> => {
-        const latest = this.loadState();
-        const claim = latest?.pendingLeaderClaim;
-        if (
-          Date.now() >= ping.expires_at ||
-          latest?.roomId !== ping.room_id ||
-          latest.status !== "active" ||
-          !latest.leaderId ||
-          !claim ||
-          claim.requestedAt !== ping.requested_at ||
-          Date.now() >= claim.expiresAt
-        ) {
-          return null;
-        }
-        const leaderRef: UserRef = latest.leader ?? {
-          id: latest.leaderId,
-          name: latest.leaderName || "Leader",
-          ign: latest.leaderName || null,
-          avatar: null
-        };
-        const mentionId = await this.resolveDiscordMentionId(latest.guildId, latest.world, leaderRef);
-        const leaderName = latest.leader?.ign || latest.leader?.name || latest.leaderName || "";
-        const leaderText = mentionId
-          ? `<@${mentionId}>`
-          : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
-        const requesterName =
-          sanitizeLabel(claim.requester.ign || claim.requester.name, 32) || "Player";
-        const content = `👑 ${leaderText} — **${requesterName}** requested Party Leadership on **${latest.mapName} (Ch. ${latest.ch})**! Transfers <t:${Math.floor(claim.expiresAt / 1000)}:R> unless you click **✋ Keep Leader**.`;
-        const messageId = await this.discord.sendNotice(
-          ping.channel_id,
-          content,
-          mentionId ? [mentionId] : [],
-          ping.id
-        );
-        return { messageId, deleteAt: Math.max(Date.now() + 60_000, claim.expiresAt + 60_000) };
-      };
-      try {
-        const sent = await this.withUnarchive(ping.channel_id, send);
-        if (sent === null) {
-          drop(ping.id);
-          continue;
-        }
-        this.ctx.storage.transactionSync(() => {
-          drop(ping.id);
-          this.ctx.storage.sql.exec(
-            "INSERT OR IGNORE INTO pending_deletes (message_id, channel_id, next_retry_at) VALUES (?, ?, ?)",
-            sent.messageId,
-            ping.channel_id,
-            sent.deleteAt
-          );
-        });
-        stickyRepostRooms.add(ping.room_id);
-        this.lastBoardActivityAt = 0;
-      } catch (err) {
-        const status = err instanceof DiscordApiError ? err.status : 0;
-        if (err instanceof DiscordApiError && status === 429) {
-          const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-          this.ctx.storage.transactionSync(() => {
-            this.setBlockedUntil(retryAt);
-            this.ctx.storage.sql.exec(
-              "UPDATE pending_leader_pings SET next_retry_at = ? WHERE id = ?",
-              retryAt,
-              ping.id
-            );
-          });
-          return;
-        }
-        if ((status >= 400 && status < 500) || ping.attempts + 1 >= MAX_SYNC_ATTEMPTS) {
-          drop(ping.id);
-          console.error("Dropping leader claim ping:", err);
-          continue;
-        }
-        const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
-        this.ctx.storage.sql.exec(
-          "UPDATE pending_leader_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
-          Date.now() + delayMs,
-          ping.attempts + 1,
-          ping.id
-        );
-      }
-    }
-  }
-
   /** Queues a Leader notice for each offer on `before` that just expired, since nothing re-offers it. */
   private enqueueExpiryPings(before: RoomState, after: RoomState, now: number): void {
     const { channelId, messageId, roomId } = after;
@@ -1072,148 +890,6 @@ export class MapRoomDO extends DurableObject<Env> {
     }
   }
 
-  private async flushExpiryPings(stickyRepostRooms: Set<string>): Promise<void> {
-    const due = this.ctx.storage.sql
-      .exec<PendingExpiryPingRow>(
-        "SELECT id, channel_id, room_id, spot_index, offered_name, offered_user_id, expires_at, next_retry_at, attempts FROM pending_expiry_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
-        Date.now()
-      )
-      .toArray();
-    const drop = (id: string) =>
-      this.ctx.storage.sql.exec("DELETE FROM pending_expiry_pings WHERE id = ?", id);
-
-    for (const ping of due) {
-      if (Date.now() < this.getBlockedUntil()) return;
-      // Runs again for the retry after an unarchive, which can outlast the deadline or the Leader
-      const send = async (): Promise<string | null> => {
-        const latest = this.loadState();
-        const spot = latest?.spots[ping.spot_index];
-        // The offer must still be lapsed when the ping arrives, and someone must be leading
-        if (
-          Date.now() >= ping.expires_at ||
-          latest?.roomId !== ping.room_id ||
-          latest.status !== "active" ||
-          !latest.leaderId ||
-          !spot ||
-          spot.pendingOffer ||
-          (spot.occupant !== null &&
-            (spot.occupant.id === ping.offered_user_id ||
-              // Someone was seated since the ping was queued, so the Leader has already acted
-              (spot.spotSeatedAt ?? spot.seatedAt ?? 0) >= ping.expires_at - EXPIRY_PING_MAX_AGE_MS))
-        ) {
-          return null;
-        }
-        const mentionId = /^\d{15,22}$/.test(latest.leaderId) ? latest.leaderId : null;
-        const leaderName = latest.leader?.ign || latest.leader?.name || latest.leaderName || "";
-        const leader = mentionId ? `<@${mentionId}>` : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
-        const content = `⏰ ${leader} — **${ping.offered_name}** didn't claim **${spot.index + 1} · ${sanitizeLabel(spot.label, 24)}** in time.${spot.occupant ? "" : " The spot is open again."}`;
-        return this.discord.sendNotice(ping.channel_id, content, mentionId ? [mentionId] : [], ping.id);
-      };
-      try {
-        const messageId = await this.withUnarchive(ping.channel_id, send);
-        if (messageId === null) {
-          drop(ping.id);
-          continue;
-        }
-        this.ctx.storage.transactionSync(() => {
-          drop(ping.id);
-          this.ctx.storage.sql.exec(
-            "INSERT OR IGNORE INTO pending_deletes (message_id, channel_id, next_retry_at) VALUES (?, ?, ?)",
-            messageId,
-            ping.channel_id,
-            Date.now() + PING_TTL_MS
-          );
-        });
-        stickyRepostRooms.add(ping.room_id);
-        this.lastBoardActivityAt = 0;
-      } catch (err) {
-        const status = err instanceof DiscordApiError ? err.status : 0;
-        if (err instanceof DiscordApiError && status === 429) {
-          const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-          this.ctx.storage.transactionSync(() => {
-            this.setBlockedUntil(retryAt);
-            this.ctx.storage.sql.exec(
-              "UPDATE pending_expiry_pings SET next_retry_at = ? WHERE id = ?",
-              retryAt,
-              ping.id
-            );
-          });
-          return;
-        }
-        if ((status >= 400 && status < 500) || ping.attempts + 1 >= MAX_SYNC_ATTEMPTS) {
-          drop(ping.id);
-          console.error("Dropping offer expiry ping:", err);
-          continue;
-        }
-        const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
-        this.ctx.storage.sql.exec(
-          "UPDATE pending_expiry_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
-          Date.now() + delayMs,
-          ping.attempts + 1,
-          ping.id
-        );
-      }
-    }
-  }
-
-  /** Removes notices that have been up long enough. */
-  private async flushDueDeletes(): Promise<void> {
-    const due = this.ctx.storage.sql
-      .exec<{ message_id: string; channel_id: string; attempts: number }>(
-        "SELECT message_id, channel_id, attempts FROM pending_deletes WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
-        Date.now()
-      )
-      .toArray();
-    const drop = (messageId: string) =>
-      this.ctx.storage.sql.exec("DELETE FROM pending_deletes WHERE message_id = ?", messageId);
-
-    for (const row of due) {
-      if (Date.now() < this.getBlockedUntil()) return;
-      try {
-        await this.withUnarchive(row.channel_id, () =>
-          this.discord.deleteChannelMessageOrThrow(row.channel_id, row.message_id)
-        );
-        drop(row.message_id);
-      } catch (err) {
-        const status = err instanceof DiscordApiError ? err.status : 0;
-        if (err instanceof DiscordApiError && status === 429) {
-          const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-          this.ctx.storage.transactionSync(() => {
-            this.setBlockedUntil(retryAt);
-            this.ctx.storage.sql.exec(
-              "UPDATE pending_deletes SET next_retry_at = ? WHERE message_id = ?",
-              retryAt,
-              row.message_id
-            );
-          });
-          return;
-        }
-        // 404 means it is already gone; other 4xx will not succeed later either
-        if ((status >= 400 && status < 500) || row.attempts + 1 >= MAX_SYNC_ATTEMPTS) {
-          drop(row.message_id);
-          if (status !== 404) console.error("Giving up deleting a notice:", err);
-          continue;
-        }
-        const delayMs = BACKOFF_MS[Math.min(row.attempts, BACKOFF_MS.length - 1)] ?? 5000;
-        this.ctx.storage.sql.exec(
-          "UPDATE pending_deletes SET next_retry_at = ?, attempts = ? WHERE message_id = ?",
-          Date.now() + delayMs,
-          row.attempts + 1,
-          row.message_id
-        );
-      }
-    }
-  }
-
-  private getDuePendingEdits(now: number): PendingEditRow[] {
-    return this.ctx.storage.sql
-      .exec<PendingEditRow>(
-        "SELECT message_id, channel_id, room_id, revision, state_json, legacy_payload_json, next_retry_at, attempts FROM pending_edits WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
-        now
-      )
-      .toArray();
-  }
-
   private async resolveDiscordMentionId(
     guildId: string | undefined,
     world: string,
@@ -1234,15 +910,6 @@ export class MapRoomDO extends DurableObject<Env> {
     } catch {
       return null;
     }
-  }
-
-  private getDuePendingPings(now: number): PendingPingRow[] {
-    return this.ctx.storage.sql
-      .exec<PendingPingRow>(
-        "SELECT id, channel_id, room_id, spot_index, user_id, seated_at, spot_label, map_name, ch, expires_at, next_retry_at, attempts FROM pending_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
-        now
-      )
-      .toArray();
   }
 
   private getEarliestPendingRetry(): number | null {
@@ -1427,574 +1094,49 @@ export class MapRoomDO extends DurableObject<Env> {
     return this.syncPromise;
   }
 
-  /** Runs a channel write, unarchiving the thread and retrying once if Discord says it is archived. */
-  private async withUnarchive<T>(channelId: string, write: () => Promise<T>): Promise<T> {
-    try {
-      return await write();
-    } catch (err) {
-      if (
-        err instanceof DiscordApiError &&
-        err.status === 400 &&
-        err.discordCode === DISCORD_THREAD_ARCHIVED_CODE &&
-        (await this.discord.unarchiveThread(channelId))
-      ) {
-        return await write();
+  private buildSyncHost(): DiscordSyncHost {
+    return {
+      storage: this.ctx.storage,
+      discord: this.discord,
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+      loadState: () => this.loadState(),
+      saveState: (state) => this.saveState(state),
+      normalizeState: (raw) => normalizeRoomState(raw),
+      getBlockedUntil: () => this.getBlockedUntil(),
+      setBlockedUntil: (until) => this.setBlockedUntil(until),
+      getMessageAttachment: (messageId) => this.getMessageAttachment(messageId),
+      saveMessageAttachment: (messageId, attId, attFilename, rev, now, retryAfter) =>
+        this.saveMessageAttachment(messageId, attId, attFilename, rev, now, retryAfter),
+      getPendingEditRevision: (messageId) => this.getPendingEditRevision(messageId),
+      enqueueBoardEdit: (state, now) => this.enqueueBoardEdit(state, now),
+      resolveDiscordMentionId: (guildId, world, user) =>
+        this.resolveDiscordMentionId(guildId, world, user),
+      tryRenderBoardImage: (state) => this.tryRenderBoardImage(state),
+      postBoardWithAmbiguousRetry: (channelId, payload, file) =>
+        this.postBoardWithAmbiguousRetry(channelId, payload, file),
+      rescheduleAlarm: () => this.rescheduleAlarm(),
+      isSyncDirty: () => this.syncDirty,
+      setSyncDirty: (dirty) => {
+        this.syncDirty = dirty;
+      },
+      isStickyBumpRequested: () => this.stickyBumpRequested,
+      setStickyBumpRequested: (requested) => {
+        this.stickyBumpRequested = requested;
+      },
+      isBumpImageRetryRequested: () => this.bumpImageRetryRequested,
+      setBumpImageRetryRequested: (requested) => {
+        this.bumpImageRetryRequested = requested;
+      },
+      getLastBoardActivityAt: () => this.lastBoardActivityAt,
+      setLastBoardActivityAt: (at) => {
+        this.lastBoardActivityAt = at;
       }
-      throw err;
-    }
-  }
-
-  private async editWithArchivedRecovery(
-    entry: PendingEditRow,
-    payload: DiscordMessagePayload,
-    file?: FileUpload
-  ): Promise<DiscordMessageResult> {
-    return this.withUnarchive(entry.channel_id, () =>
-      this.discord.editChannelMessage(entry.channel_id, entry.message_id, payload, file)
-    );
-  }
-
-  private async editWithImageFallback(
-    entry: PendingEditRow,
-    snapshot: RoomState,
-    payload: DiscordMessagePayload,
-    file: FileUpload | undefined,
-    hasImagePayload: boolean
-  ): Promise<{
-    result: DiscordMessageResult;
-    /** The PNG that ended up on the message, if this edit uploaded one. */
-    uploadedFile?: FileUpload;
-    /** Set when the edit fell back to text-only. */
-    imageCooldown?: number;
-  }> {
-    let imageError: unknown;
-    try {
-      const result = await this.editWithArchivedRecovery(entry, payload, file);
-      return { result, uploadedFile: file };
-    } catch (err) {
-      if (!hasImagePayload || !isRecoverableImage4xx(err)) throw err;
-      imageError = err;
-    }
-
-    // A rejected kept attachment (stale ID) says nothing about uploads, so try a fresh PNG first
-    if (!file && snapshot.status === "active") {
-      logImageFallback(imageError, "keep-attachment PATCH rejected; retrying with fresh PNG");
-      const freshFile = await this.tryRenderBoardImage(snapshot);
-      if (freshFile) {
-        try {
-          const fresh = buildBoardPayload(snapshot, { attachmentFilename: freshFile.filename });
-          const result = await this.editWithArchivedRecovery(entry, fresh, freshFile);
-          return { result, uploadedFile: freshFile };
-        } catch (err) {
-          if (!isRecoverableImage4xx(err)) throw err;
-          imageError = err;
-        }
-      }
-    }
-
-    // Text-only + attachments: [] so queue state is never dropped
-    logImageFallback(imageError);
-    const textOnly = buildBoardPayload(snapshot, { clearAttachments: true });
-    const result = await this.editWithArchivedRecovery(entry, textOnly);
-    return { result, imageCooldown: imageCooldownMs(imageError) };
+    };
   }
 
   private async runSyncLoop(): Promise<void> {
-    // Hoisted across drain iterations so each message skips a superseded render at most once before sending
-    const skippedOnce = new Set<string>();
-    const stickyRepostRooms = new Set<string>();
     try {
-      do {
-        while (this.syncDirty) {
-          this.syncDirty = false;
-          const now = Date.now();
-          if (now < this.getBlockedUntil()) {
-            break;
-          }
-
-          let hitRateLimit = false;
-
-          // 1. Drain due promotion / soft-claim offer pings FIRST so sticky board repost lands directly below the ping
-          const duePings = this.getDuePendingPings(now);
-          for (const ping of duePings) {
-            if (Date.now() < this.getBlockedUntil()) {
-              hitRateLimit = true;
-              break;
-            }
-            const latest = this.loadState();
-            const spot = latest?.spots[ping.spot_index];
-            const matchesSeated =
-              spot?.occupant?.id === ping.user_id && spot?.seatedAt === ping.seated_at;
-            const matchesOffer =
-              spot?.pendingOffer?.user.id === ping.user_id &&
-              spot?.pendingOffer?.offeredAt === ping.seated_at &&
-              Date.now() < spot.pendingOffer.expiresAt;
-            const stillValid =
-              Date.now() < ping.expires_at &&
-              latest !== null &&
-              latest.roomId === ping.room_id &&
-              latest.status === "active" &&
-              (matchesSeated || matchesOffer);
-
-            if (!stillValid) {
-              this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
-              continue;
-            }
-
-            try {
-              const targetUser = matchesOffer ? spot!.pendingOffer!.user : spot!.occupant;
-              const mentionId = await this.resolveDiscordMentionId(latest.guildId, latest.world, targetUser);
-              const offerExpiresAt = matchesOffer ? spot!.pendingOffer!.expiresAt : null;
-              const spotOccupied = matchesOffer && Boolean(spot!.occupant);
-              if (mentionId) {
-                await this.discord.sendPromotionPing(
-                  ping.channel_id,
-                  mentionId,
-                  ping.spot_label,
-                  latest.mapName,
-                  latest.ch,
-                  ping.id,
-                  false,
-                  offerExpiresAt,
-                  spotOccupied
-                );
-              } else {
-                const displayName = sanitizeLabel(targetUser?.ign || targetUser?.name || "Player", 32) || "Player";
-                const headline = spotOccupied ? "you're up next for" : "your spot is up on";
-                const content =
-                  offerExpiresAt !== null
-                    ? `**${displayName}** ${headline} **${ping.spot_label}** at **${latest.mapName} (Ch. ${latest.ch})**! Claim your spot on MapleLounge (expires <t:${Math.floor(offerExpiresAt / 1000)}:R>).`
-                    : `**${displayName}** your spot is up! You're on **${ping.spot_label}** at **${latest.mapName} (Ch. ${latest.ch})**.`;
-                await this.discord.sendNotice(ping.channel_id, content, [], ping.id);
-              }
-              this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
-              stickyRepostRooms.add(ping.room_id);
-              // The ping now sits below the board, even if this loop ends before reposting it
-              this.lastBoardActivityAt = 0;
-            } catch (err) {
-              if (
-                err instanceof DiscordApiError &&
-                err.status >= 400 &&
-                err.status < 500 &&
-                err.status !== 429
-              ) {
-                this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
-                continue;
-              }
-              if (err instanceof DiscordApiError && err.status === 429) {
-                const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-                this.ctx.storage.transactionSync(() => {
-                  this.setBlockedUntil(retryAt);
-                  this.ctx.storage.sql.exec(
-                    "UPDATE pending_pings SET next_retry_at = MAX(next_retry_at, ?) WHERE id = ?",
-                    retryAt,
-                    ping.id
-                  );
-                });
-                hitRateLimit = true;
-                break;
-              }
-              const nextAttempts = ping.attempts + 1;
-              if (nextAttempts >= MAX_SYNC_ATTEMPTS) {
-                this.ctx.storage.sql.exec("DELETE FROM pending_pings WHERE id = ?", ping.id);
-                console.error("Exhausted retries sending promotion ping:", err);
-                continue;
-              }
-              const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
-              this.ctx.storage.sql.exec(
-                "UPDATE pending_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
-                Date.now() + delayMs,
-                nextAttempts,
-                ping.id
-              );
-            }
-          }
-
-          if (!hitRateLimit) {
-            await this.flushLeaderClaimPings(stickyRepostRooms);
-          }
-
-          if (!hitRateLimit) {
-            await this.flushExpiryPings(stickyRepostRooms);
-          }
-
-          if (hitRateLimit || Date.now() < this.getBlockedUntil()) {
-            break;
-          }
-
-          await this.flushDueDeletes();
-          if (Date.now() < this.getBlockedUntil()) {
-            break;
-          }
-
-          // 2. Drain due board edits (with sticky-at-bottom repost when pinged, bumped, or scrolled past)
-          const dueEdits = this.getDuePendingEdits(Date.now());
-          for (const entry of dueEdits) {
-            if (Date.now() < this.getBlockedUntil()) {
-              hitRateLimit = true;
-              break;
-            }
-
-            // Backward-compatible drain for preserved PR 1 legacy pending_edits rows
-            if (!entry.state_json && entry.legacy_payload_json) {
-              const legacyPayload = JSON.parse(entry.legacy_payload_json) as DiscordMessagePayload;
-              try {
-                await this.editWithArchivedRecovery(entry, legacyPayload);
-                this.ctx.storage.sql.exec(
-                  "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
-                  entry.message_id,
-                  entry.revision
-                );
-              } catch (err) {
-                if (err instanceof DiscordApiError && err.status === 404) {
-                  this.ctx.storage.sql.exec(
-                    "DELETE FROM pending_edits WHERE message_id = ?",
-                    entry.message_id
-                  );
-                  continue;
-                }
-                if (isRecoverableImage4xx(err)) {
-                  this.ctx.storage.sql.exec(
-                    "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
-                    entry.message_id,
-                    entry.revision
-                  );
-                  continue;
-                }
-                if (err instanceof DiscordApiError && err.status === 429) {
-                  const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-                  this.ctx.storage.transactionSync(() => {
-                    this.setBlockedUntil(retryAt);
-                    this.ctx.storage.sql.exec(
-                      "UPDATE pending_edits SET next_retry_at = MAX(next_retry_at, ?) WHERE message_id = ?",
-                      retryAt,
-                      entry.message_id
-                    );
-                  });
-                  hitRateLimit = true;
-                  break;
-                }
-                const nextAttempts = entry.attempts + 1;
-                const delayMs = BACKOFF_MS[Math.min(entry.attempts, BACKOFF_MS.length - 1)] ?? 300000;
-                this.ctx.storage.sql.exec(
-                  "UPDATE pending_edits SET next_retry_at = ?, attempts = ? WHERE message_id = ? AND revision = ?",
-                  Date.now() + delayMs,
-                  nextAttempts,
-                  entry.message_id,
-                  entry.revision
-                );
-              }
-              continue;
-            }
-
-            if (!entry.state_json) {
-              this.ctx.storage.sql.exec(
-                "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
-                entry.message_id,
-                entry.revision
-              );
-              continue;
-            }
-
-            const snapshot = normalizeRoomState(JSON.parse(entry.state_json) as RoomState);
-            const msgMeta = this.getMessageAttachment(entry.message_id);
-            const lastRenderedRev =
-              msgMeta?.rendered_visual_revision ?? snapshot.lastRenderedVisualRevision;
-            const keepId = msgMeta ? msgMeta.attachment_id : snapshot.lastAttachmentId;
-            const keepFilename = msgMeta
-              ? msgMeta.attachment_filename
-              : snapshot.lastAttachmentFilename;
-            const imageRetryAfter = msgMeta?.image_retry_after ?? 0;
-            const imageOnCooldown = Date.now() < imageRetryAfter;
-
-            const liveBefore = this.loadState();
-            const isCurrentActiveBoard =
-              snapshot.status === "active" &&
-              liveBefore !== null &&
-              liveBefore.status === "active" &&
-              liveBefore.roomId === entry.room_id &&
-              liveBefore.messageId === entry.message_id;
-
-            const forceRepost =
-              isCurrentActiveBoard &&
-              (this.stickyBumpRequested || stickyRepostRooms.has(entry.room_id));
-            const recentlyActive = Date.now() - this.lastBoardActivityAt < STICKY_CHECK_THROTTLE_MS;
-            const checkLatest = isCurrentActiveBoard && !forceRepost && !recentlyActive;
-
-            // Render when reposting fresh board, or when visual state advanced (or missing attachment)
-            // Bump is an explicit ask for a fresh board, so it retries the image during the cooldown
-            const bumped = isCurrentActiveBoard && this.bumpImageRetryRequested;
-            const canRender = snapshot.status === "active" && (!imageOnCooldown || bumped);
-            const visualStale =
-              snapshot.visualRevision > lastRenderedRev || !keepId || !keepFilename;
-            const renderNow = canRender && (forceRepost || visualStale);
-            const [latestMsgId, earlyFile] = await Promise.all([
-              checkLatest ? this.discord.getLatestChannelMessageId(entry.channel_id) : null,
-              renderNow ? this.tryRenderBoardImage(snapshot) : undefined
-            ]);
-            const shouldStickyRepost =
-              forceRepost || (latestMsgId !== null && latestMsgId !== entry.message_id);
-            const needsRender = canRender && (shouldStickyRepost || visualStale);
-
-            let file = earlyFile;
-            if (needsRender) {
-              // Only a board that just turned out to be scrolled up still needs its image
-              if (!renderNow) file = await this.tryRenderBoardImage(snapshot);
-              const currentPendingRev = this.getPendingEditRevision(entry.message_id);
-              if (currentPendingRev === null) {
-                continue;
-              }
-              if (currentPendingRev !== entry.revision && !skippedOnce.has(entry.message_id)) {
-                skippedOnce.add(entry.message_id);
-                this.syncDirty = true;
-                continue;
-              }
-            }
-
-            // Consumed only once this revision is really being sent, not on a superseded skip
-            if (bumped) this.bumpImageRetryRequested = false;
-
-            if (shouldStickyRepost) {
-              const postNonce = `${entry.room_id}-b${entry.revision}`;
-              const postPayload: DiscordMessagePayload = {
-                ...(file
-                  ? buildBoardPayload(snapshot, { attachmentFilename: file.filename })
-                  : buildBoardPayload(snapshot)),
-                nonce: postNonce,
-                enforce_nonce: true
-              };
-              try {
-                let posted: DiscordMessageResult;
-                let fellBackToTextOnly = false;
-                let imageCooldown = 0;
-                try {
-                  posted = await this.postBoardWithAmbiguousRetry(entry.channel_id, postPayload, file);
-                } catch (err) {
-                  if (file && isRecoverableImage4xx(err)) {
-                    logImageFallback(err);
-                    const textOnly: DiscordMessagePayload = {
-                      ...buildBoardPayload(snapshot),
-                      nonce: postNonce,
-                      enforce_nonce: true
-                    };
-                    posted = await this.postBoardWithAmbiguousRetry(entry.channel_id, textOnly);
-                    fellBackToTextOnly = true;
-                    imageCooldown = imageCooldownMs(err);
-                  } else {
-                    throw err;
-                  }
-                }
-
-                const finishedAt = Date.now();
-                const oldMessageId = entry.message_id;
-                const uploadedOk = Boolean(file) && !fellBackToTextOnly && Boolean(posted.attachmentId);
-                const nextAttId = uploadedOk ? posted.attachmentId : null;
-                const nextAttFilename = uploadedOk ? (posted.attachmentFilename ?? file!.filename) : null;
-                const nextRenderedRev = uploadedOk ? snapshot.visualRevision : 0;
-                const nextImageRetryAfter = fellBackToTextOnly ? finishedAt + imageCooldown : 0;
-
-                this.ctx.storage.transactionSync(() => {
-                  this.ctx.storage.sql.exec(
-                    "DELETE FROM pending_edits WHERE message_id = ?",
-                    oldMessageId
-                  );
-                  this.saveMessageAttachment(
-                    posted.id,
-                    nextAttId,
-                    nextAttFilename,
-                    nextRenderedRev,
-                    finishedAt,
-                    nextImageRetryAfter
-                  );
-                  const current = this.loadState();
-                  if (current && current.roomId === entry.room_id && current.messageId === oldMessageId) {
-                    current.messageId = posted.id;
-                    current.lastAttachmentId = nextAttId;
-                    current.lastAttachmentFilename = nextAttFilename;
-                    current.lastRenderedVisualRevision = nextRenderedRev;
-                    this.saveState(current);
-                    if (current.revision > entry.revision) {
-                      this.enqueueBoardEdit(current, finishedAt);
-                      this.syncDirty = true;
-                    }
-                  }
-                });
-
-                this.lastBoardActivityAt = finishedAt;
-                this.stickyBumpRequested = false;
-                stickyRepostRooms.delete(entry.room_id);
-                skippedOnce.delete(oldMessageId);
-                if (posted.id !== oldMessageId) {
-                  this.ctx.waitUntil(this.discord.deleteChannelMessage(entry.channel_id, oldMessageId));
-                }
-                continue;
-              } catch (err) {
-                if (err instanceof DiscordApiError && err.status === 429) {
-                  // The bump was only delayed, so it keeps its image retry
-                  if (bumped) this.bumpImageRetryRequested = true;
-                  const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-                  this.ctx.storage.transactionSync(() => {
-                    this.setBlockedUntil(retryAt);
-                    this.ctx.storage.sql.exec(
-                      "UPDATE pending_edits SET next_retry_at = MAX(next_retry_at, ?) WHERE message_id = ?",
-                      retryAt,
-                      entry.message_id
-                    );
-                  });
-                  hitRateLimit = true;
-                  break;
-                }
-                console.warn("Sticky repost failed; falling back to in-place PATCH:", err);
-              }
-            }
-
-            let payload: DiscordMessagePayload;
-            let clearedImage = false;
-            let hasImagePayload = false;
-
-            if (file) {
-              payload = buildBoardPayload(snapshot, { attachmentFilename: file.filename });
-              hasImagePayload = true;
-            } else if (
-              // Also covers a failed render: an outdated map beats wiping the one on the card
-              keepId &&
-              keepFilename &&
-              (snapshot.status === "active" || snapshot.visualRevision === lastRenderedRev)
-            ) {
-              payload = buildBoardPayload(snapshot, {
-                keepAttachmentId: keepId,
-                keepAttachmentFilename: keepFilename
-              });
-              hasImagePayload = true;
-            } else {
-              payload = buildBoardPayload(snapshot, { clearAttachments: true });
-              clearedImage = true;
-            }
-
-            try {
-              const {
-                result: edited,
-                uploadedFile,
-                imageCooldown
-              } = await this.editWithImageFallback(
-                entry,
-                snapshot,
-                payload,
-                file,
-                hasImagePayload
-              );
-              const finishedAt = Date.now();
-              this.ctx.storage.transactionSync(() => {
-                this.ctx.storage.sql.exec(
-                  "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
-                  entry.message_id,
-                  entry.revision
-                );
-
-                // Discord's response is the truth: it may rotate the ID or silently drop the image,
-                // and a null here makes the next edit upload a fresh one
-                let nextAttId: string | null = null;
-                let nextAttFilename: string | null = null;
-                let nextRenderedRev = lastRenderedRev;
-                let nextImageRetryAfter = imageRetryAfter;
-
-                if (imageCooldown !== undefined) {
-                  nextImageRetryAfter = finishedAt + imageCooldown;
-                } else if (!clearedImage && edited.attachmentId) {
-                  nextAttId = edited.attachmentId;
-                  nextAttFilename =
-                    edited.attachmentFilename ?? uploadedFile?.filename ?? keepFilename;
-                  if (uploadedFile) {
-                    nextRenderedRev = Math.max(lastRenderedRev, snapshot.visualRevision);
-                    nextImageRetryAfter = 0;
-                  }
-                }
-
-                this.saveMessageAttachment(
-                  entry.message_id,
-                  nextAttId,
-                  nextAttFilename,
-                  nextRenderedRev,
-                  finishedAt,
-                  nextImageRetryAfter
-                );
-
-                const current = this.loadState();
-                if (current && current.roomId === entry.room_id && current.messageId === entry.message_id) {
-                  current.lastAttachmentId = nextAttId;
-                  current.lastAttachmentFilename = nextAttFilename;
-                  current.lastRenderedVisualRevision = nextRenderedRev;
-                  this.saveState(current);
-                }
-              });
-              // Only a check that saw the board at the bottom may restart the window: edits alone
-              // must not keep a buried board from ever being checked
-              if (isCurrentActiveBoard && checkLatest && latestMsgId === entry.message_id) {
-                this.lastBoardActivityAt = finishedAt;
-              }
-              skippedOnce.delete(entry.message_id);
-            } catch (err) {
-              if (err instanceof DiscordApiError && err.status === 404) {
-                // Deleted inside the throttle window: redo with the check, which can repost it
-                if (isCurrentActiveBoard && !forceRepost && recentlyActive) {
-                  this.lastBoardActivityAt = 0;
-                  this.syncDirty = true;
-                  continue;
-                }
-                this.ctx.storage.transactionSync(() => {
-                  this.ctx.storage.sql.exec(
-                    "DELETE FROM pending_edits WHERE message_id = ?",
-                    entry.message_id
-                  );
-                  const current = this.loadState();
-                  if (current && current.roomId === entry.room_id && current.status === "active") {
-                    this.saveState(expireRoom(current, Date.now()));
-                  }
-                });
-                continue;
-              }
-              if (
-                err instanceof DiscordApiError &&
-                err.status >= 400 &&
-                err.status < 500 &&
-                err.status !== 429
-              ) {
-                this.ctx.storage.sql.exec(
-                  "DELETE FROM pending_edits WHERE message_id = ? AND revision = ?",
-                  entry.message_id,
-                  entry.revision
-                );
-                console.error("Permanent 4xx syncing board message:", err);
-                continue;
-              }
-              if (err instanceof DiscordApiError && err.status === 429) {
-                const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
-                this.ctx.storage.transactionSync(() => {
-                  this.setBlockedUntil(retryAt);
-                  this.ctx.storage.sql.exec(
-                    "UPDATE pending_edits SET next_retry_at = MAX(next_retry_at, ?) WHERE message_id = ?",
-                    retryAt,
-                    entry.message_id
-                  );
-                });
-                hitRateLimit = true;
-                break;
-              }
-
-              const nextAttempts = entry.attempts + 1;
-              const delayMs = BACKOFF_MS[Math.min(entry.attempts, BACKOFF_MS.length - 1)] ?? 300000;
-              this.ctx.storage.sql.exec(
-                "UPDATE pending_edits SET next_retry_at = ?, attempts = ? WHERE message_id = ? AND revision = ?",
-                Date.now() + delayMs,
-                nextAttempts,
-                entry.message_id,
-                entry.revision
-              );
-            }
-          }
-        }
-        await this.rescheduleAlarm();
-      } while (this.syncDirty && Date.now() >= this.getBlockedUntil());
+      await runDiscordSyncLoop(this.buildSyncHost());
     } finally {
       this.syncInFlight = false;
       this.syncPromise = null;
