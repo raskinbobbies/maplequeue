@@ -743,9 +743,12 @@ describe("seated players who are also waiting", () => {
   it("omits their own spot from the queue dropdown", () => {
     const state = room();
     const panel = buildQueuePreferencePayload(state, "x", state.queue[0]!.preferredSpots, undefined, 3, "1");
-    const options = (panel.components[0]!.components as DiscordComponent[])[0]!.options as Array<{ label: string; value: string; default?: boolean }>;
+    const select = (panel.components[0]!.components as DiscordComponent[])[0]!;
+    const options = select.options as Array<{ label: string; value: string; default?: boolean }>;
     expect(options.map((o) => o.value)).toEqual(["any", "1", "2", "3", "4"]);
-    expect(options.filter((o) => o.default).map((o) => o.label)).toEqual(["Any Other Spot (fastest)"]);
+    expect(options[0]!.label).toBe("Any Other Spot (fastest)");
+    expect(options.filter((o) => o.default)).toEqual([]);
+    expect(select.placeholder).toBe("Which other spot(s) do you prefer? (default: Any)");
   });
 
   it("asks what to leave, and lists them once in Manage Players", () => {
@@ -869,6 +872,16 @@ describe("optional queue training duration on Discord", () => {
     expect(trainOptions.find((o) => o.value === "120")?.default).toBe(true);
     expect(trainOptions.find((o) => o.value === "none")?.default).toBe(false);
 
+    // When no specific spot or duration is set, neither dropdown pre-selects a default so the question placeholder displays
+    const defaultQueued = mustOk(joinQueue(base, u("3", "AnyWaiter"), 2_500));
+    const defaultPanel = buildQueuePreferencePayload(defaultQueued, "Joined", undefined, undefined, 3_000, "3");
+    const spotSelect = (defaultPanel.components[0]!.components as DiscordComponent[])[0]!;
+    const defaultTrainSelect = (defaultPanel.components[1]!.components as DiscordComponent[])[0]!;
+    expect(spotSelect.placeholder).toContain("Which spot(s)");
+    expect((spotSelect.options as Array<{ default?: boolean }>).every((o) => !o.default)).toBe(true);
+    expect(defaultTrainSelect.placeholder).toContain("How long do you want to train?");
+    expect((defaultTrainSelect.options as Array<{ default?: boolean }>).every((o) => !o.default)).toBe(true);
+
     const board = JSON.stringify(buildBoardPayload(queued).components);
     expect(board).toContain("~2h");
   });
@@ -889,6 +902,11 @@ describe("optional queue training duration on Discord", () => {
     const json = JSON.stringify(payload.components);
     expect(json).toContain("↑ Offer Next");
     expect(json).toContain("mq:r1:fill_next:0");
+    // Occupied Offer Next buttons stay uniform Secondary (style 2) even when leavingAt is set
+    const withLeaving = { ...room, spots: room.spots.map((s, i) => (i === 0 ? { ...s, leavingAt: 60_000 } : s)) };
+    const leavingComponents = JSON.stringify(buildBoardPayload(withLeaving).components);
+    expect(leavingComponents).toContain('"style":2,"label":"↑ Offer Next"');
+    expect(leavingComponents).not.toContain('"style":1,"label":"↑ Offer Next"');
     // Offering via allowOccupied pre-offers spot 0 to Waiter while Lead remains seated
     const offered = mustOk(offerSpot(room, 0, "1", false, 3_000, undefined, true));
     expect(offered.spots[0]?.occupant?.id).toBe("1");

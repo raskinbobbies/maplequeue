@@ -120,7 +120,7 @@ export function buildQueuePreferencePayload(
       label: own ? "Any Other Spot (fastest)" : "Any Spot (fastest)",
       value: "any",
       description: "Queue for the first open platform",
-      default: anyChosen
+      default: false
     },
     ...others.map((s) => ({
       label: truncateCodePoints(`${s.index + 1} · ${s.label}`, 100),
@@ -149,7 +149,7 @@ export function buildQueuePreferencePayload(
       label: "Not sure / Skip",
       value: "none",
       description: "Leave planned training duration unset",
-      default: currentTrain === null
+      default: false
     },
     ...TRAIN_DURATION_PRESETS.map((mins) => ({
       label: formatTrainDuration(mins),
@@ -166,7 +166,9 @@ export function buildQueuePreferencePayload(
         {
           type: 3, // StringSelect (multi-select)
           custom_id: buildCustomId(state.roomId, "qpref"),
-          placeholder: "Choose preferred spot(s)...",
+          placeholder: own
+            ? "Which other spot(s) do you prefer? (default: Any)"
+            : "Which spot(s) do you prefer? (default: Any spot)",
           min_values: 1,
           max_values: options.length,
           options
@@ -179,7 +181,7 @@ export function buildQueuePreferencePayload(
         {
           type: 3, // StringSelect (single-select)
           custom_id: buildCustomId(state.roomId, "qtrain"),
-          placeholder: "Optional: How long do you want to train?",
+          placeholder: "How long do you want to train? (optional)",
           min_values: 1,
           max_values: 1,
           options: trainOptions
@@ -429,7 +431,7 @@ function renderBoard(
           components: [{ type: 10, content: seatedLine + rest }],
           accessory: {
             type: 2, // Button
-            style: spot.leavingAt != null ? 1 : 2, // Highlight when occupant set a leaving time
+            style: 2, // Secondary (uniform across all occupied spots)
             label: "↑ Offer Next",
             custom_id: buildCustomId(state.roomId, "fill_next", spot.index)
           }
