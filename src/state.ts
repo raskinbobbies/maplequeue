@@ -743,10 +743,11 @@ export function expirePendingOffers(state: RoomState, now: number): RoomState | 
   const next = cloneState(state);
   for (const spot of next.spots) {
     if (spot.pendingOffer && now >= spot.pendingOffer.expiresAt) {
+      const expiredUserId = spot.pendingOffer.user.id;
       spot.pendingOffer = null;
+      dropAbsentClaim(next, expiredUserId);
     }
   }
-  dropAbsentClaim(next);
   bumpRevision(next, now, true);
   return next;
 }
@@ -1126,7 +1127,7 @@ export function claimSpot(
   // Same as a replacement in seatOrMoveUser: a Leader keeps the role
   if (displaced) {
     recordRecentPlayer(next, displaced);
-    dropAbsentClaim(next);
+    dropAbsentClaim(next, displaced.id);
   }
   recordRecentPlayer(next, seatedUser);
   bumpRevision(next, now, true);
@@ -1244,7 +1245,7 @@ export function seatOrMoveUser(
   // A replaced occupant leaves the party; a Leader keeps the role, as on leaving
   if (displaced) {
     recordRecentPlayer(next, displaced);
-    dropAbsentClaim(next);
+    dropAbsentClaim(next, displaced.id);
   }
   recordRecentPlayer(next, targetUser);
   bumpRevision(next, now, true);
@@ -1568,13 +1569,14 @@ export function removeUser(
 
 function settleDeparture(state: RoomState, departing: UserRef | null): void {
   if (departing?.ign) recordRecentPlayer(state, departing);
-  dropAbsentClaim(state);
+  dropAbsentClaim(state, departing?.id);
 }
 
-/** A requester who leaves the room withdraws their Leadership request. */
-function dropAbsentClaim(state: RoomState): void {
+/** A requester who explicitly leaves or is removed from the room withdraws their Leadership request. */
+function dropAbsentClaim(state: RoomState, departingId?: string | null): void {
   const claim = state.pendingLeaderClaim;
-  if (claim && !findRoomUser(state, claim.requester.id)) state.pendingLeaderClaim = null;
+  if (!claim || !departingId || claim.requester.id !== departingId) return;
+  if (!findRoomUser(state, claim.requester.id)) state.pendingLeaderClaim = null;
 }
 
 /** bumpRevision re-reads the Leader from their room entry, so that entry must carry the proof. */
