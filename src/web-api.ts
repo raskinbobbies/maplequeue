@@ -1589,8 +1589,11 @@ export async function handleWebApiRequest(
         verifiedToken?: string | null;
       };
       preferredSpots?: number[];
+      trainMinutes?: number | null;
       spotIndex?: number | null;
       targetUserId?: string;
+      anchorUserId?: string;
+      position?: unknown;
       /** What `leave` / `remove` drops; everything when omitted. */
       scope?: unknown;
       targetIgn?: unknown;
@@ -1838,24 +1841,88 @@ export async function handleWebApiRequest(
           actor
         };
         break;
-      case "join":
+      case "join": {
+        let trainMinutes: number | null | undefined;
+        if (body.trainMinutes !== undefined) {
+          if (body.trainMinutes === null || body.trainMinutes === 0) {
+            trainMinutes = null;
+          } else if (
+            typeof body.trainMinutes === "number" &&
+            Number.isInteger(body.trainMinutes) &&
+            body.trainMinutes >= 1 &&
+            body.trainMinutes <= MAX_ETA_MINUTES
+          ) {
+            trainMinutes = body.trainMinutes;
+          } else {
+            return jsonWithCors(
+              request,
+              { ok: false, error: `Training duration must be 1–${MAX_ETA_MINUTES} minutes.` },
+              400
+            );
+          }
+        }
         cmd = {
           type: "join",
           interactionId,
           roomId: state.roomId,
           actor,
-          preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined
+          preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
+          ...(trainMinutes !== undefined ? { trainMinutes } : {})
         };
         break;
-      case "set_pref":
+      }
+      case "set_pref": {
+        let trainMinutes: number | null | undefined;
+        if (body.trainMinutes !== undefined) {
+          if (body.trainMinutes === null || body.trainMinutes === 0) {
+            trainMinutes = null;
+          } else if (
+            typeof body.trainMinutes === "number" &&
+            Number.isInteger(body.trainMinutes) &&
+            body.trainMinutes >= 1 &&
+            body.trainMinutes <= MAX_ETA_MINUTES
+          ) {
+            trainMinutes = body.trainMinutes;
+          } else {
+            return jsonWithCors(
+              request,
+              { ok: false, error: `Training duration must be 1–${MAX_ETA_MINUTES} minutes.` },
+              400
+            );
+          }
+        }
         cmd = {
           type: "set_pref",
           interactionId,
           roomId: state.roomId,
           actorId: actor.id,
-          preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : []
+          preferredSpots: Array.isArray(body.preferredSpots)
+            ? body.preferredSpots
+            : trainMinutes !== undefined
+              ? undefined
+              : [],
+          ...(trainMinutes !== undefined ? { trainMinutes } : {})
         };
         break;
+      }
+      case "reorder_queue": {
+        const position = body.position === "before" || body.position === "after" ? body.position : null;
+        if (!body.targetUserId || !body.anchorUserId || !position) {
+          return jsonWithCors(request, { ok: false, error: "Invalid reorder request." }, 400);
+        }
+        cmd = {
+          type: "reorder_queue",
+          interactionId,
+          roomId: state.roomId,
+          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
+          anchorUserId: resolveRealRoomUserId(state, body.anchorUserId),
+          position,
+          actorId: actor.id,
+          actor: authActor,
+          isMod
+        };
+        break;
+      }
       case "leave":
         cmd = {
           type: "leave",

@@ -13,10 +13,12 @@ import {
   expirePendingLeaderClaim,
   expirePendingOffers,
   expireRoom,
+  formatTrainDuration,
   isLeaderPlayer,
   isRoomLeader,
   moveToQueue,
   refreshUserInRoom,
+  reorderQueue,
   stepDownLeader,
   joinQueue,
   leaveRoom,
@@ -1472,5 +1474,80 @@ describe("seated players queueing for other spots", () => {
     expect(prefsOf(resize(hopRoom(), 3), "a")).toEqual([0, 2]);
     const picky = mustOk(updateQueuePreference(hopRoom(), "a", [4], 3100));
     expect(resize(picky, 3).queue).toHaveLength(0);
+  });
+});
+
+describe("optional queue training duration", () => {
+  const T = 50_000;
+
+  it("formats durations concisely and stores/updates/clears trainMinutes without losing FIFO rank", () => {
+    expect(formatTrainDuration(30)).toBe("~30m");
+    expect(formatTrainDuration(60)).toBe("~1h");
+    expect(formatTrainDuration(90)).toBe("~1h 30m");
+    expect(formatTrainDuration(120)).toBe("~2h");
+
+    let room = mustOk(joinQueue(makeRoom(T), u("2", "Two"), T, [1], 90));
+    room = mustOk(joinQueue(room, u("3", "Three"), T + 10));
+    expect(room.queue[0]).toMatchObject({ preferredSpots: [1], trainMinutes: 90 });
+
+    // Update only trainMinutes while keeping spot preferences and FIFO rank
+    const updated = updateQueuePreference(room, "2", undefined, T + 20, 120);
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) throw new Error();
+    expect(updated.visualChanged).toBe(false);
+    expect(updated.state.queue[0]).toMatchObject({ preferredSpots: [1], trainMinutes: 120 });
+    expect(updated.state.queue.map((q) => q.user.id)).toEqual(["2", "3"]);
+
+    // Clear trainMinutes with null
+    const cleared = mustOk(updateQueuePreference(updated.state, "2", undefined, T + 30, null));
+    expect(cleared.queue[0]?.trainMinutes).toBeUndefined();
+    expect(cleared.queue[0]?.preferredSpots).toEqual([1]);
+  });
+
+  it("carries trainMinutes through offer -> claim and direct seat into leavingAt", () => {
+    let room = mustOk(joinQueue(makeRoom(T), u("2", "Two"), T, undefined, 120));
+    room = mustOk(offerSpot(room, 0, "1", false, T + 1000));
+    expect(room.spots[0]?.pendingOffer?.trainMinutes).toBe(120);
+    const claimed = mustOk(claimSpot(room, 0, u("2", "Two"), false, T + 5000));
+    expect(claimed.spots[0]?.leavingAt).toBe(T + 5000 + 120 * 60_000);
+
+    // Direct seat from waitlist also pre-fills leavingAt
+    const directRoom = mustOk(joinQueue(makeRoom(T), u("3", "Three"), T, undefined, 60));
+    const seated = mustOk(seatOrMoveUser(directRoom, "3", 1, "1", false, T + 2000));
+    expect(seated.spots[1]?.leavingAt).toBe(T + 2000 + 60 * 60_000);
+
+    // Existing leavingAt on a seated player wins over queue trainMinutes when moving via claim
+    let hop = mustOk(setSpotEta(claimed, 0, 30, "1", false, T + 6000));
+    const existingEta = hop.spots[0]!.leavingAt!;
+    hop = mustOk(joinQueue(hop, u("2", "Two"), T + 7000, [1], 180));
+    hop = mustOk(offerSpot(hop, 1, "1", false, T + 8000, "2"));
+    const moved = mustOk(claimSpot(hop, 1, u("2", "Two"), false, T + 9000));
+    expect(moved.spots[1]?.leavingAt).toBe(existingEta);
+  });
+});
+
+describe("reordering the waitlist", () => {
+  const T = 60_000;
+  const queuedRoom = () => {
+    let room = makeRoom(T);
+    room = mustOk(joinQueue(room, u("a", "Alice"), T + 1));
+    room = mustOk(joinQueue(room, u("b", "Bob"), T + 2));
+    room = mustOk(joinQueue(room, u("c", "Carol"), T + 3));
+    return room;
+  };
+
+  it("moves a waitlisted player before or after another waiter", () => {
+    const before = mustOk(reorderQueue(queuedRoom(), "c", "a", "before", "1", false, T + 10));
+    expect(before.queue.map((q) => q.user.id)).toEqual(["c", "a", "b"]);
+
+    const after = mustOk(reorderQueue(before, "c", "b", "after", "1", false, T + 20));
+    expect(after.queue.map((q) => q.user.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("rejects non-leaders, self-reorders, and missing users", () => {
+    const room = queuedRoom();
+    expect(reorderQueue(room, "c", "a", "before", "a", false, T + 10).ok).toBe(false);
+    expect(reorderQueue(room, "a", "a", "before", "1", false, T + 10).ok).toBe(false);
+    expect(reorderQueue(room, "missing", "a", "before", "1", false, T + 10).ok).toBe(false);
   });
 });

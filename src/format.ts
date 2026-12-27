@@ -4,6 +4,7 @@ import {
   LEADER_CLAIM_COOLDOWN_ERROR,
   leaderClaimBlocker,
   formatLeavingIn,
+  formatTrainDuration,
   isLeaderPlayer,
   isRoomLeader,
   opaqueRoomUserId,
@@ -13,7 +14,8 @@ import type { MapPreset, RoomState, Spot } from "./types.ts";
 import {
   DISCORD_EPHEMERAL,
   DISCORD_IS_COMPONENTS_V2,
-  ETA_PRESET_MINUTES
+  ETA_PRESET_MINUTES,
+  TRAIN_DURATION_PRESETS
 } from "./types.ts";
 import { buildCustomId, isGuestUserId, sanitizeNote, truncateCodePoints } from "./discord-security.ts";
 import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
@@ -108,11 +110,10 @@ export function buildQueuePreferencePayload(
   components: DiscordComponent[];
 } {
   const own = userId ? state.spots.find((s) => s.occupant?.id === userId) : undefined;
+  const qEntry = userId ? state.queue.find((q) => q.user.id === userId) : undefined;
   const others = state.spots.filter((s) => s !== own);
   const chosen = new Set(currentPrefs ?? []);
-  const anyChosen = own
-    ? Boolean(state.queue.find((q) => q.user.id === userId)?.anyOtherSpot)
-    : chosen.size === 0;
+  const anyChosen = own ? Boolean(qEntry?.anyOtherSpot) : chosen.size === 0;
   const prefSet = anyChosen ? new Set<number>() : chosen;
   const options: Array<{ label: string; value: string; description: string; default?: boolean }> = [
     {
@@ -142,6 +143,22 @@ export function buildQueuePreferencePayload(
     }))
   ];
 
+  const currentTrain = qEntry?.trainMinutes ?? null;
+  const trainOptions: Array<{ label: string; value: string; description: string; default?: boolean }> = [
+    {
+      label: "Not sure / Skip",
+      value: "none",
+      description: "Leave planned training duration unset",
+      default: currentTrain === null
+    },
+    ...TRAIN_DURATION_PRESETS.map((mins) => ({
+      label: formatTrainDuration(mins),
+      value: String(mins),
+      description: `Plan to train for about ${formatTrainDuration(mins).slice(1)}`,
+      default: currentTrain === mins
+    }))
+  ];
+
   const rows: DiscordComponent[] = [
     {
       type: 1,
@@ -153,6 +170,19 @@ export function buildQueuePreferencePayload(
           min_values: 1,
           max_values: options.length,
           options
+        }
+      ]
+    },
+    {
+      type: 1,
+      components: [
+        {
+          type: 3, // StringSelect (single-select)
+          custom_id: buildCustomId(state.roomId, "qtrain"),
+          placeholder: "Optional: How long do you want to train?",
+          min_values: 1,
+          max_values: 1,
+          options: trainOptions
         }
       ]
     }
@@ -302,11 +332,16 @@ function renderBoard(
     });
   }
 
+  const hasEligibleWaiter = (spot: Spot): boolean =>
+    state.queue.some(
+      (q) =>
+        q.user.id !== spot.occupant?.id &&
+        (!q.preferredSpots?.length || q.preferredSpots.includes(spot.index))
+    );
+
   const interactiveSpotRows =
     state.status === "active"
-      ? state.spots.filter(
-          (s) => Boolean(s.pendingOffer) || (!s.occupant && state.queue.length > 0)
-        ).length
+      ? state.spots.filter((s) => Boolean(s.pendingOffer) || hasEligibleWaiter(s)).length
       : 0;
   // Keep worst-case 8-open-spot custom boards safely within Discord's 40-component cap
   const includeDividers = interactiveSpotRows < 7;
@@ -344,9 +379,10 @@ function renderBoard(
   });
 
   const waiterLine = (rank: number, entry: RoomState["queue"][number]): string => {
+    const train = entry.trainMinutes ? ` · ${formatTrainDuration(entry.trainMinutes)}` : "";
     const since =
       state.status === "active" ? ` · <t:${Math.floor(entry.joinedAt / 1000)}:R>` : "";
-    return `\`#${rank}\` ${formatBoardUser(entry.user)}${since}`;
+    return `\`#${rank}\` ${formatBoardUser(entry.user)}${train}${since}`;
   };
   const ranked = state.queue.map((entry, i) => ({ entry, rank: i + 1 }));
   const anyWaiters = ranked.filter((w) => !w.entry.preferredSpots?.length);
@@ -386,6 +422,18 @@ function renderBoard(
             `${seatedLine}\n↳ ⏳ Offered to ${formatBoardUser(offer.user)} · expires <t:${Math.floor(offer.expiresAt / 1000)}:R>${rest}`
           )
         );
+      } else if (state.status === "active" && hasEligibleWaiter(spot)) {
+        flushOccupied();
+        containerChildren.push({
+          type: 9, // Section
+          components: [{ type: 10, content: seatedLine + rest }],
+          accessory: {
+            type: 2, // Button
+            style: spot.leavingAt != null ? 1 : 2, // Highlight when occupant set a leaving time
+            label: "↑ Offer Next",
+            custom_id: buildCustomId(state.roomId, "fill_next", spot.index)
+          }
+        });
       } else {
         occupiedBuffer.push(seatedLine + rest);
       }
@@ -619,9 +667,10 @@ function listRoomPlayers(state: RoomState) {
     }
   }
   state.queue.forEach((q, i) => {
+    const train = q.trainMinutes ? ` · ${formatTrainDuration(q.trainMinutes)}` : "";
     players.push({
       user: q.user,
-      where: `Waitlist #${i + 1} · Wants: ${formatPreferredSpots(q.preferredSpots, state.spots)}`
+      where: `Waitlist #${i + 1} · Wants: ${formatPreferredSpots(q.preferredSpots, state.spots)}${train}`
     });
   });
   const byId = new Map<string, (typeof players)[number]>();
@@ -1273,11 +1322,11 @@ export function buildDiscordHelpText(): string {
     "Already verified on [ClassicRank](<https://classicrank.com>)? Linking your IGN verifies you instantly. Otherwise run `/map verify` and whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",
     "",
     "**Party Leader controls**",
-    "• On the board: **↑ Offer #1**, **Manage Players** (add in-game guests, seat, queue, pass Leader, remove), **📌 Bump**.",
+    "• On the board: **↑ Offer #1** / **↑ Offer Next**, **Manage Players** (add in-game guests, seat, queue, pass Leader, remove), **📌 Bump**.",
     "• **Map Settings:** edit channel (1–40) or spots, pass leadership or step down, bump or end the map.",
     "• **⏰ Leaving in~:** seated players can share when they're leaving (Leader/Mods can set it for anyone seated).",
     "• The Leader stays Leader even after leaving their spot or the queue.",
-    "• **Leader AFK?** A seated player uses **Map Settings → Request Leadership** (60s unless the Leader keeps it).",
+    "• **Leader AFK?** Anyone with a linked IGN uses **Map Settings → Request Leadership** (3m unless the Leader keeps it).",
     "• **🌐 Open in Web:** drag-and-drop buddies, move pins, add one-line spot notes (like `Rec. Lv 55+`).",
     "",
     "**Sync a web room**",

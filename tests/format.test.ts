@@ -850,3 +850,48 @@ describe("board header Web room link", () => {
     }
   });
 });
+
+describe("optional queue training duration on Discord", () => {
+  it("adds a qtrain select row to the preference panel and shows duration on waiter lines", () => {
+    const preset = resolvePreset("pd3")!;
+    const base = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Lead"), now: 1
+    });
+    const queued = mustOk(joinQueue(base, u("2", "Waiter"), 2_000, [0], 120));
+    expect(parseCustomId("mq:r1:qtrain")).toEqual({ roomId: "r1", action: "qtrain" });
+
+    const panel = buildQueuePreferencePayload(queued, "Joined", queued.queue[0]!.preferredSpots, undefined, 3_000, "2");
+    expect(panel.components).toHaveLength(2);
+    const trainSelect = (panel.components[1]!.components as DiscordComponent[])[0]!;
+    expect(trainSelect.custom_id).toBe("mq:r1:qtrain");
+    const trainOptions = trainSelect.options as Array<{ value: string; default?: boolean }>;
+    expect(trainOptions.find((o) => o.value === "120")?.default).toBe(true);
+    expect(trainOptions.find((o) => o.value === "none")?.default).toBe(false);
+
+    const board = JSON.stringify(buildBoardPayload(queued).components);
+    expect(board).toContain("~2h");
+  });
+
+  it("shows ↑ Offer Next on occupied spots when eligible waiters exist and stays within Discord limits", () => {
+    const preset = resolvePreset("pd3")!;
+    let room = seatCreator(
+      createRoom({
+        roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+        shortName: preset.shortName, ch: 15, world: "Windia", spots: preset.spots, creator: u("1", "Lead"), now: 1
+      }),
+      1
+    );
+    room = mustOk(joinQueue(room, u("2", "Waiter"), 2_000));
+    expect(parseCustomId("mq:r1:fill_next:0")).toEqual({ roomId: "r1", action: "fill_next", arg: "0" });
+
+    const payload = buildBoardPayload(room);
+    const json = JSON.stringify(payload.components);
+    expect(json).toContain("↑ Offer Next");
+    expect(json).toContain("mq:r1:fill_next:0");
+    // Offering via allowOccupied pre-offers spot 0 to Waiter while Lead remains seated
+    const offered = mustOk(offerSpot(room, 0, "1", false, 3_000, undefined, true));
+    expect(offered.spots[0]?.occupant?.id).toBe("1");
+    expect(offered.spots[0]?.pendingOffer?.user.id).toBe("2");
+  });
+});

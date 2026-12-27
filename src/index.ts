@@ -1708,7 +1708,7 @@ async function handleComponent(
         type: 4,
         data: buildQueuePreferencePayload(
           state,
-          `${res.reply}\nWant specific spot(s)? Pick below (or leave as **${seated ? "Any Other Spot" : "Any Spot"}**):`,
+          `${res.reply}\nOptional: pick preferred spot(s) or how long you want to train below (or leave as **${seated ? "Any Other Spot" : "Any Spot"}**):`,
           inQueue.preferredSpots,
           webUrl,
           Date.now(),
@@ -1736,14 +1736,29 @@ async function handleComponent(
     return ephemeralReply(res.reply);
   }
 
-  if (parsed.action === "fill" || parsed.action === "claim") {
+  if (parsed.action === "qtrain") {
+    const raw = interaction.data?.values?.[0] ?? "none";
+    const trainMinutes =
+      raw === "none" ? null : /^\d+$/.test(raw) ? Number(raw) : null;
+    const res = await sendRoomCommand(stub, {
+      type: "set_pref",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      actorId: linkedActor.id,
+      trainMinutes
+    });
+    return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "fill" || parsed.action === "fill_next" || parsed.action === "claim") {
     const spotIndex = Number(parsed.arg);
     const res = await sendRoomCommand(stub, {
-      type: parsed.action,
+      type: parsed.action === "claim" ? "claim" : "fill",
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
       spotIndex,
+      ...(parsed.action === "fill_next" ? { allowOccupied: true } : {}),
       actor: linkedActor,
       isMod
     });

@@ -180,7 +180,7 @@ export function buildCustomId(
   return id;
 }
 
-const ACTIONS_WITH_INDEX = new Set(["fill", "take", "claim"]);
+const ACTIONS_WITH_INDEX = new Set(["fill", "fill_next", "take", "claim"]);
 const ACTIONS_WITH_SLUG = new Set([
   "open_modal",
   "offer_to",
@@ -201,6 +201,7 @@ const ACTIONS_NO_ARG = new Set([
   "join",
   "leave",
   "qpref",
+  "qtrain",
   "open_web",
   "manage",
   "manage_back",
