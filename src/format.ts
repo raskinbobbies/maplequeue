@@ -269,18 +269,13 @@ function renderBoard(
   const nextOpening =
     nextOpeningAt != null ? ` · next opening <t:${nextOpeningAt}:t> (<t:${nextOpeningAt}:R>)` : "";
   // Angle brackets stop Discord from unfurling a link preview
-  const webLine = state.webCode ? `\n🌐 <${buildWebRoomUrl(state.webCode)}>` : "";
-
-  const containerChildren: DiscordComponent[] = [
-    {
-      type: 10, // TextDisplay
-      content:
-        `## ${state.mapName}\n` +
-        `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening}` +
-        webLine +
-        claimLine
-    }
-  ];
+  const containerChildren: DiscordComponent[] = [];
+  if (state.webCode) {
+    containerChildren.push({
+      type: 10, // TextDisplay — keep only the shareable web link above the map image
+      content: `🌐 <${buildWebRoomUrl(state.webCode)}>`
+    });
+  }
 
   const attachments: Array<{ id: string | number; filename?: string }> = [];
   if (opts.attachmentFilename) {
@@ -320,7 +315,13 @@ function renderBoard(
     containerChildren.push({ type: 14, divider: true, spacing: 1 }); // Separator
   }
 
-  let occupiedBuffer: string[] = [`👑 Leader: ${leaderDisplay}`];
+  const boardInfo = [
+    `## ${state.mapName}`,
+    `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening}`,
+    `👑 Leader: ${leaderDisplay}`
+  ];
+  if (claimLine) boardInfo.push(claimLine.trimStart());
+  let occupiedBuffer: string[] = [boardInfo.join("\n")];
   const flushOccupied = () => {
     if (occupiedBuffer.length > 0) {
       containerChildren.push({
