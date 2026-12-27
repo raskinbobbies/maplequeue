@@ -1268,13 +1268,14 @@ describe("Discord ClassicRank verification", () => {
     const { upstream, link, slash, press, edits, claims, profiles } = await setup();
     await link();
     await slash("verify");
-    expect(edits.at(-1)?.content).toContain("`/w Scanner`");
+    expect(edits.at(-1)?.content).toContain("```\n/w Scanner\n```");
+    expect(edits.at(-1)?.content).toContain(`\`\`\`\n${code}\n\`\`\``);
     expect(edits.at(-1)?.content).toContain("two separate lines");
     expect(JSON.stringify(edits.at(-1)?.components)).toContain(`mq:verify:check:${code}`);
     expect(JSON.stringify(edits.at(-1)?.components)).toContain(`mq:verify:swap:${code}`);
 
     expect((await press("swap")).type).toBe(6);
-    expect(edits.at(-1)?.content).toContain("`/w Other`");
+    expect(edits.at(-1)?.content).toContain("```\n/w Other\n```");
 
     upstream.poll = () =>
       Response.json({
@@ -1330,8 +1331,8 @@ describe("Discord ClassicRank verification", () => {
       broken();
       await press(action);
       const last = edits.at(-1)!;
-      expect(last.content).toContain("`/w Scanner`");
-      expect(last.content).toContain(code);
+      expect(last.content).toContain("```\n/w Scanner\n```");
+      expect(last.content).toContain(`\`\`\`\n${code}\n\`\`\``);
       expect(last.content.split("⚠️")).toHaveLength(2);
       expect(last.components).toBeUndefined();
     }

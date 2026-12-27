@@ -511,9 +511,9 @@ function verifyPendingReply(
   return {
     content:
       `**Verify ${ign} (${world}) — in-game whisper**\n` +
-      `From **${ign}** in game, send these as **two separate lines**:\n` +
-      `1. Send \`/w ${data.scanner}\` + Enter\n` +
-      `2. Send \`${code}\` + Enter\n` +
+      `From **${ign}** in game, send these as **two separate lines** (copy each box + Enter):\n` +
+      `1.\n\`\`\`\n/w ${data.scanner}\n\`\`\`\n` +
+      `2.\n\`\`\`\n${code}\n\`\`\`\n` +
       `Then press **Check Verification**.${expiry}` +
       (notice ? `\n⚠️ ${notice}` : ""),
     components: [
