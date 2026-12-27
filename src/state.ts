@@ -1540,6 +1540,29 @@ export function addGuestPlayer(
   }
   const qIdx = state.queue.findIndex((q) => matchesUser(q.user));
   if (qIdx !== -1 && !alreadySeated) {
+    if (spotIndex === null) {
+      const existing = state.queue[qIdx]!;
+      const existingPrefs = existing.preferredSpots ?? [];
+      const reqPrefs = normalizePreferredSpots(preferredSpots, state.spots.length);
+      if (existingPrefs.length > 0 && (reqPrefs.length === 0 || reqPrefs.some((p) => !existingPrefs.includes(p)))) {
+        const next = cloneState(state);
+        const merged = reqPrefs.length === 0 ? [] : normalizePreferredSpots([...existingPrefs, ...reqPrefs], next.spots.length);
+        const beforeVis = visibleQueueSignature(next);
+        next.queue[qIdx] = {
+          ...next.queue[qIdx]!,
+          ...(merged.length > 0 ? { preferredSpots: merged } : {})
+        };
+        if (merged.length === 0) delete next.queue[qIdx]!.preferredSpots;
+        const visualChanged = beforeVis !== visibleQueueSignature(next);
+        bumpRevision(next, now, visualChanged);
+        return {
+          ok: true,
+          state: next,
+          visualChanged,
+          reply: `Updated ${formatUserMention(existing.user)} at **#${qIdx + 1}** (${formatQueuePrefs(next, merged, false)}).`
+        };
+      }
+    }
     return {
       ok: false,
       error: `**${guest.ign || guest.name}** is already **#${qIdx + 1}** in the waitlist.`
