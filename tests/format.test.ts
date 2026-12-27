@@ -832,21 +832,24 @@ describe("board header Web room link", () => {
     });
     return { ...base, webCode };
   };
-  const header = (state: RoomState) =>
-    (buildBoardPayload(state, { attachmentFilename: "map-r1.png" }).components[0]!.components as DiscordComponent[])[0]!
-      .content as string;
   const link = "🌐 <https://maplelounge.app/#queue/BCDFGH>";
 
-  it("shows only the shareable link above the image on active and closed boards, with map info below", () => {
-    expect(header(room("BCDFGH"))).toBe(link);
-    expect(header({ ...room("BCDFGH"), status: "closed" })).toBe(link);
-    const children = buildBoardPayload(room("BCDFGH"), { attachmentFilename: "map-r1.png" }).components[0]!
-      .components as DiscordComponent[];
+  it("places the shareable link directly under the map title on active and closed boards", () => {
+    for (const state of [room("BCDFGH"), { ...room("BCDFGH"), status: "closed" as const }]) {
+      const children = buildBoardPayload(state, { attachmentFilename: "map-r1.png" }).components[0]!
+        .components as DiscordComponent[];
+      expect(children[0]!.type).toBe(12); // MediaGallery at top
+      expect(children[1]!.type).toBe(14); // Separator below image
+      const info = children[2]!.content as string;
+      expect(info).toContain(`## Perilous Descent III · Ch. 1 · Windia\n${link}\n`);
+      expect(info).toContain("👑 Leader:");
+    }
+  });
+
+  it("omits a leading separator on text-only boards without an image", () => {
+    const children = buildBoardPayload(room("BCDFGH")).components[0]!.components as DiscordComponent[];
     expect(children[0]!.type).toBe(10);
-    expect(children[1]!.type).toBe(12);
-    const belowImage = JSON.stringify(children.slice(2));
-    expect(belowImage).toContain("## Perilous Descent III · Ch. 1 · Windia");
-    expect(belowImage).toContain("👑 Leader:");
+    expect(children[0]!.content as string).toContain(`## Perilous Descent III · Ch. 1 · Windia\n${link}\n`);
   });
 
   it("omits the link on boards without a code", () => {
