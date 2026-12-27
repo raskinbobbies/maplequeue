@@ -1579,4 +1579,13 @@ describe("leader queuing an already-seated player for another spot", () => {
     // Cannot queue for their own seated spot
     expect(moveToQueue(base, "1", [0], "1", false, T + 20, true).ok).toBe(false);
   });
+
+  it("lets addGuestPlayer(spotIndex=null) add another spot to an already-waiting unseated player without losing rank", () => {
+    const base = makeRoom(T);
+    const first = mustOk(addGuestPlayer(base, { id: "guest_tal1", name: "Tal1", ign: "Tal1", avatar: null }, null, "1", false, T + 10, [2]));
+    const second = mustOk(addGuestPlayer(first, { id: "guest_other", name: "Other", ign: "Other", avatar: null }, null, "1", false, T + 20, [1]));
+    const merged = mustOk(addGuestPlayer(second, { id: "guest_tal1", name: "Tal1", ign: "Tal1", avatar: null }, null, "1", false, T + 30, [1]));
+    expect(merged.queue).toHaveLength(2);
+    expect(merged.queue[0]).toMatchObject({ user: { ign: "Tal1" }, preferredSpots: [1, 2] });
+  });
 });
