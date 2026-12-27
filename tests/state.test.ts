@@ -754,6 +754,11 @@ describe("AFK Leader takeover", () => {
     // Still in the room after moving to the waitlist
     expect(mustOk(removeUser(mustOk(moveToQueue(requested(), "2", [], "1", false, T)), "3", "1", false, T)).pendingLeaderClaim).toBeTruthy();
 
+    // A non-queued requester's pending leadership claim survives other players leaving or being removed
+    const outsiderPending = mustOk(claimLeader(trio(), player("9", "Outsider"), false, T));
+    expect(mustOk(leaveRoom(outsiderPending, "2", T)).pendingLeaderClaim?.requester.id).toBe("9");
+    expect(mustOk(removeUser(outsiderPending, "3", "1", false, T)).pendingLeaderClaim?.requester.id).toBe("9");
+
     // Even if the requester is no longer seated or queued, expiry still transfers leadership to them
     const gone = requested();
     gone.spots[1]!.occupant = null;
