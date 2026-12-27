@@ -144,7 +144,8 @@ describe("format and Discord limits", () => {
     room = mustOk(joinQueue(room, { id: "2", name: "DiscordAimie", ign: "AimieIGN", avatar: null }, 1100));
 
     const boardJson = JSON.stringify(buildBoardPayload(room).components);
-    expect(boardJson).toContain("Leader: **RaskinRobbi**");
+    expect(boardJson).toContain("👑 Leader: **RaskinRobbi**");
+    expect(boardJson.indexOf("👑 Leader: **RaskinRobbi**")).toBeLessThan(boardJson.indexOf("**1 ·"));
     expect(boardJson).toContain("**RaskinRobbi** 👑");
     expect(boardJson).toContain("**AimieIGN**");
     expect(boardJson).not.toContain("<@1>");
@@ -795,7 +796,7 @@ describe("board header next opening", () => {
     (buildBoardPayload(room).components[0]!.components as DiscordComponent[])[0]!.content as string;
   const opening = (minutes: number) => {
     const t = Math.floor((NOW + minutes * 60_000) / 1000);
-    return `**Full party** · next opening <t:${t}:t> (<t:${t}:R>) · Leader:`;
+    return `**Full party** · next opening <t:${t}:t> (<t:${t}:R>)`;
   };
 
   it("shows the earliest leave time on a full party", () => {

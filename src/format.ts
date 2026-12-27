@@ -276,7 +276,7 @@ function renderBoard(
       type: 10, // TextDisplay
       content:
         `## ${state.mapName}\n` +
-        `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening} · Leader: ${leaderDisplay}` +
+        `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening}` +
         webLine +
         claimLine
     }
@@ -320,7 +320,7 @@ function renderBoard(
     containerChildren.push({ type: 14, divider: true, spacing: 1 }); // Separator
   }
 
-  let occupiedBuffer: string[] = [];
+  let occupiedBuffer: string[] = [`👑 Leader: ${leaderDisplay}`];
   const flushOccupied = () => {
     if (occupiedBuffer.length > 0) {
       containerChildren.push({
