@@ -2,6 +2,7 @@ import type { PresetSpot, RoomState } from "./types.ts";
 import { MAX_SPOTS } from "./types.ts";
 import { resolvePreset } from "./presets.ts";
 import { MAP_PNG_ASSETS } from "./map-assets.ts";
+import { signHmacJsonToken, verifyHmacJsonToken } from "./tokens.ts";
 
 export const EDITOR_TOKEN_TTL_MS = 10 * 60 * 1000;
 
@@ -14,48 +15,13 @@ export interface EditorTokenPayload {
   exp: number; // unix ms expiry
 }
 
-function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function base64UrlDecode(str: string): Uint8Array | null {
-  if (!str || !/^[A-Za-z0-9_-]+$/.test(str)) return null;
-  const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
-  try {
-    const bin = atob(padded);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  } catch {
-    return null;
-  }
-}
-
-async function importHmacKey(secret: string): Promise<CryptoKey> {
-  const keyData = new TextEncoder().encode(`maplequeue-editor-v1:${secret}`);
-  return crypto.subtle.importKey(
-    "raw",
-    keyData,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign", "verify"]
-  );
-}
+const EDITOR_TOKEN_OPTS = { domain: "maplequeue-editor-v1", maxLength: 512 } as const;
 
 export async function signEditorToken(
   payload: EditorTokenPayload,
   secret: string
 ): Promise<string> {
-  const key = await importHmacKey(secret);
-  const body = base64UrlEncode(new TextEncoder().encode(JSON.stringify(payload)));
-  const sig = new Uint8Array(
-    await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body))
-  );
-  return `${body}.${base64UrlEncode(sig)}`;
+  return signHmacJsonToken(payload, secret, EDITOR_TOKEN_OPTS);
 }
 
 export async function verifyEditorToken(
@@ -63,40 +29,24 @@ export async function verifyEditorToken(
   secret: string,
   now: number = Date.now()
 ): Promise<EditorTokenPayload | null> {
-  if (!token || token.length > 512) return null;
-  const dot = token.indexOf(".");
-  if (dot <= 0 || dot !== token.lastIndexOf(".")) return null;
-  const bodyB64 = token.slice(0, dot);
-  const sigB64 = token.slice(dot + 1);
-  const sigBytes = base64UrlDecode(sigB64);
-  const bodyBytes = base64UrlDecode(bodyB64);
-  if (!sigBytes || !bodyBytes) return null;
-
-  try {
-    const key = await importHmacKey(secret);
-    const ok = await crypto.subtle.verify(
-      "HMAC",
-      key,
-      sigBytes,
-      new TextEncoder().encode(bodyB64)
-    );
-    if (!ok) return null;
-    const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as Partial<EditorTokenPayload>;
-    if (
-      typeof parsed.g !== "string" ||
-      typeof parsed.c !== "string" ||
-      typeof parsed.r !== "string" ||
-      typeof parsed.u !== "string" ||
-      (parsed.m !== 0 && parsed.m !== 1) ||
-      typeof parsed.exp !== "number" ||
-      now >= parsed.exp
-    ) {
-      return null;
-    }
-    return parsed as EditorTokenPayload;
-  } catch {
+  const parsed = (await verifyHmacJsonToken(
+    token,
+    secret,
+    EDITOR_TOKEN_OPTS
+  )) as Partial<EditorTokenPayload> | null;
+  if (
+    !parsed ||
+    typeof parsed.g !== "string" ||
+    typeof parsed.c !== "string" ||
+    typeof parsed.r !== "string" ||
+    typeof parsed.u !== "string" ||
+    (parsed.m !== 0 && parsed.m !== 1) ||
+    typeof parsed.exp !== "number" ||
+    now >= parsed.exp
+  ) {
     return null;
   }
+  return parsed as EditorTokenPayload;
 }
 
 export function editorHeaders(contentType = "text/html; charset=utf-8"): Record<string, string> {

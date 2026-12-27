@@ -148,7 +148,6 @@ export interface Env {
   DISCORD_PUBLIC_KEY: string;
   DISCORD_BOT_TOKEN: string;
   DISCORD_APPLICATION_ID: string;
-  GEMINI_API_KEY?: string;
   CLASSICRANK_API_KEY?: string;
 }
 

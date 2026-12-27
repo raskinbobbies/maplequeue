@@ -53,6 +53,7 @@ import {
   verifyVerifyHandoffToken,
   type VerifiedIgnRecord
 } from "./verify.ts";
+import { signHmacJsonToken, verifyHmacJsonToken } from "./tokens.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export { buildDiscordWebRoomCode, generateDiscordRoomCode, generateWebRoomCode };
@@ -122,34 +123,9 @@ export interface DirectoryRoomEntry {
   expiresAt: number;
 }
 
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function base64UrlToBytes(input: string): Uint8Array | null {
-  if (!/^[A-Za-z0-9_-]+$/.test(input)) return null;
-  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (input.length % 4)) % 4);
-  try {
-    const bin = atob(padded);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  } catch {
-    return null;
-  }
-}
-
-async function importWebHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(`maplequeue-web-v1:${secret}`),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign", "verify"]
-  );
-}
+const WEB_TOKEN_OPTS = { domain: "maplequeue-web-v1" } as const;
+// The signedPrefix keeps check tokens and room tokens from ever validating as each other
+const CHECK_TOKEN_OPTS = { domain: "maplequeue-web-v1", signedPrefix: "verify-check:" } as const;
 
 // Positional form of the same claims, so a Discord link button can also carry a handoff token
 function compactWebPayload(p: WebRoomTokenPayload): unknown[] {
@@ -183,13 +159,7 @@ export async function signWebToken(
   secret: string,
   compact = false
 ): Promise<string> {
-  const json = JSON.stringify(compact ? compactWebPayload(payload) : payload);
-  const payloadB64 = bytesToBase64Url(new TextEncoder().encode(json));
-  const key = await importWebHmacKey(secret);
-  const sig = new Uint8Array(
-    await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payloadB64))
-  );
-  return `${payloadB64}.${bytesToBase64Url(sig)}`;
+  return signHmacJsonToken(compact ? compactWebPayload(payload) : payload, secret, WEB_TOKEN_OPTS);
 }
 
 export async function verifyWebToken(
@@ -198,53 +168,34 @@ export async function verifyWebToken(
   now = Date.now(),
   { allowExpired = false } = {}
 ): Promise<WebRoomTokenPayload | null> {
-  if (!token || !secret) return null;
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const [payloadB64, sigB64] = parts;
-  if (!payloadB64 || !sigB64) return null;
-  const sigBytes = base64UrlToBytes(sigB64);
-  if (!sigBytes || sigBytes.length !== 32) return null;
-  const key = await importWebHmacKey(secret);
-  const valid = await crypto.subtle.verify(
-    "HMAC",
-    key,
-    sigBytes,
-    new TextEncoder().encode(payloadB64)
-  );
-  if (!valid) return null;
-  const payloadBytes = base64UrlToBytes(payloadB64);
-  if (!payloadBytes) return null;
-  try {
-    const parsed = expandWebPayload(JSON.parse(new TextDecoder().decode(payloadBytes)));
-    if (
-      !parsed ||
-      typeof parsed.code !== "string" ||
-      typeof parsed.doName !== "string" ||
-      typeof parsed.r !== "string" ||
-      typeof parsed.u !== "string" ||
-      typeof parsed.name !== "string" ||
-      typeof parsed.exp !== "number" ||
-      (!allowExpired && now > parsed.exp)
-    ) {
-      return null;
-    }
-    return {
-      code: parsed.code,
-      doName: parsed.doName,
-      r: parsed.r,
-      u: parsed.u,
-      name: parsed.name,
-      ign: parsed.ign ?? null,
-      photo: parsed.photo ?? null,
-      ...(typeof parsed.level === "number" ? { level: parsed.level } : {}),
-      v: parsed.v === 1 ? 1 : 0,
-      m: parsed.m === 1 ? 1 : 0,
-      exp: parsed.exp
-    };
-  } catch {
+  const raw = await verifyHmacJsonToken(token, secret, WEB_TOKEN_OPTS);
+  if (!raw) return null;
+  const parsed = expandWebPayload(raw);
+  if (
+    !parsed ||
+    typeof parsed.code !== "string" ||
+    typeof parsed.doName !== "string" ||
+    typeof parsed.r !== "string" ||
+    typeof parsed.u !== "string" ||
+    typeof parsed.name !== "string" ||
+    typeof parsed.exp !== "number" ||
+    (!allowExpired && now > parsed.exp)
+  ) {
     return null;
   }
+  return {
+    code: parsed.code,
+    doName: parsed.doName,
+    r: parsed.r,
+    u: parsed.u,
+    name: parsed.name,
+    ign: parsed.ign ?? null,
+    photo: parsed.photo ?? null,
+    ...(typeof parsed.level === "number" ? { level: parsed.level } : {}),
+    v: parsed.v === 1 ? 1 : 0,
+    m: parsed.m === 1 ? 1 : 0,
+    exp: parsed.exp
+  };
 }
 
 const CHECK_TOKEN_TTL_MS = 60 * 60 * 1000;
@@ -258,16 +209,8 @@ export interface VerifyCheckTokenPayload {
   exp: number;
 }
 
-// The prefix keeps check tokens and room tokens from ever validating as each other
-function checkTokenData(payloadB64: string): Uint8Array {
-  return new TextEncoder().encode(`verify-check:${payloadB64}`);
-}
-
 export async function signVerifyCheckToken(payload: VerifyCheckTokenPayload, secret: string): Promise<string> {
-  const payloadB64 = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
-  const key = await importWebHmacKey(secret);
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, checkTokenData(payloadB64)));
-  return `${payloadB64}.${bytesToBase64Url(sig)}`;
+  return signHmacJsonToken(payload, secret, CHECK_TOKEN_OPTS);
 }
 
 export async function verifyVerifyCheckToken(
@@ -275,30 +218,22 @@ export async function verifyVerifyCheckToken(
   secret: string,
   now = Date.now()
 ): Promise<VerifyCheckTokenPayload | null> {
-  const parts = token.split(".");
-  if (!secret || parts.length !== 2) return null;
-  const [payloadB64, sigB64] = parts as [string, string];
-  const sig = base64UrlToBytes(sigB64);
-  const payloadBytes = base64UrlToBytes(payloadB64);
-  if (!payloadBytes || !sig || sig.length !== 32) return null;
-  const key = await importWebHmacKey(secret);
-  if (!(await crypto.subtle.verify("HMAC", key, sig, checkTokenData(payloadB64)))) return null;
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as Partial<VerifyCheckTokenPayload>;
-    if (
-      typeof parsed?.ref !== "string" ||
-      typeof parsed.ownerId !== "string" ||
-      typeof parsed.ign !== "string" ||
-      (parsed.world !== "Windia" && parsed.world !== "Zenith") ||
-      typeof parsed.exp !== "number" ||
-      now > parsed.exp
-    ) {
-      return null;
-    }
-    return parsed as VerifyCheckTokenPayload;
-  } catch {
+  const parsed = (await verifyHmacJsonToken(
+    token,
+    secret,
+    CHECK_TOKEN_OPTS
+  )) as Partial<VerifyCheckTokenPayload> | null;
+  if (
+    typeof parsed?.ref !== "string" ||
+    typeof parsed.ownerId !== "string" ||
+    typeof parsed.ign !== "string" ||
+    (parsed.world !== "Windia" && parsed.world !== "Zenith") ||
+    typeof parsed.exp !== "number" ||
+    now > parsed.exp
+  ) {
     return null;
   }
+  return parsed as VerifyCheckTokenPayload;
 }
 
 function newVerifyRef(): string {

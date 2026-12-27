@@ -13,6 +13,3 @@ DISCORD_BOT_TOKEN=your_test_bot_token
 
 # Optional: only needed for live ClassicRank lookups/verification (tests stub it).
 CLASSICRANK_API_KEY=
-
-# Optional: only needed when testing server-side Gemini verification.
-GEMINI_API_KEY=

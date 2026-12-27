@@ -1,162 +1,101 @@
 import { clearClassicRankCache } from "../src/classicrank.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  detectImageMime,
-  evaluateVisionPayload,
-  generateVerifyCode,
-  isAllowedDiscordAttachmentUrl,
-  parseBase64DataUrl,
   isVerifiedOwner,
   signVerifiedIgnToken,
   signVerifyHandoffToken,
   verifyVerifyHandoffToken,
   HANDOFF_TOKEN_TTL_MS,
-  verifyScreenshotWithGemini,
   verifyVerifiedIgnToken
 } from "../src/verify.ts";
+import { signEditorToken, verifyEditorToken } from "../src/editor.ts";
 import worker from "../src/index.ts";
 import { signVerifyCheckToken, signWebToken, verifyVerifyCheckToken, verifyWebToken } from "../src/web-api.ts";
 import { createRoom } from "../src/state.ts";
 import type { Env, RoomState } from "../src/types.ts";
 
-const TINY_PNG_B64 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
-const TINY_PNG_URI = `data:image/png;base64,${TINY_PNG_B64}`;
-const TINY_PNG_BYTES = Uint8Array.from(atob(TINY_PNG_B64), (c) => c.charCodeAt(0));
-
 import { createRoomNamespace } from "./shims/sqlite-state.ts";
 
-describe("speech-bubble IGN verification & 1-to-1 lock", () => {
-  it("validates codes, image MIME types, Discord attachment hosts, vision rules, and HMAC tokens", async () => {
-    expect(generateVerifyCode()).toMatch(/^ML-\d{4}$/);
-    expect(detectImageMime(TINY_PNG_BYTES)).toBe("image/png");
-    expect(detectImageMime(new Uint8Array([0x00, 0x01, 0x02, 0x03, 0, 0, 0, 0, 0, 0, 0, 0]))).toBeNull();
-    expect(parseBase64DataUrl(TINY_PNG_URI)?.mime).toBe("image/png");
-    expect(parseBase64DataUrl("data:image/svg+xml;base64,PHN2Zz4=")).toBeNull();
+describe("IGN verification & HMAC tokens", () => {
+  it("round-trips all HMAC token types, rejects tampering, and prevents cross-type validation", async () => {
+    const exp = Date.now() + 60_000;
+    const secret = "secret-1";
 
-    expect(isAllowedDiscordAttachmentUrl("https://cdn.discordapp.com/attachments/1/2/shot.png")).toBe(true);
-    expect(isAllowedDiscordAttachmentUrl("https://media.discordapp.net/attachments/1/2/shot.png")).toBe(true);
-    expect(isAllowedDiscordAttachmentUrl("https://evil.example.com/shot.png")).toBe(false);
-    expect(isAllowedDiscordAttachmentUrl("http://cdn.discordapp.com/attachments/1/2/shot.png")).toBe(false);
-
-    expect(
-      evaluateVisionPayload(
-        {
-          isGameScreenshot: true,
-          sameCharacter: true,
-          detectedNameplate: "RaskinRobbi",
-          detectedSpeech: "ML-4829"
-        },
-        "raskinrobbi",
-        "ML-4829"
-      ).ok
-    ).toBe(true);
-
-    expect(
-      evaluateVisionPayload(
-        {
-          isGameScreenshot: false,
-          sameCharacter: true,
-          detectedNameplate: "RaskinRobbi",
-          detectedSpeech: "ML-4829"
-        },
-        "RaskinRobbi",
-        "ML-4829"
-      ).ok
-    ).toBe(false);
-
-    expect(
-      evaluateVisionPayload(
-        {
-          isGameScreenshot: true,
-          sameCharacter: true,
-          detectedNameplate: "WrongGuy",
-          detectedSpeech: "ML-4829"
-        },
-        "RaskinRobbi",
-        "ML-4829"
-      ).ok
-    ).toBe(false);
-
-    expect(
-      evaluateVisionPayload(
-        {
-          isGameScreenshot: true,
-          sameCharacter: true,
-          detectedNameplate: "RaskinRobbi",
-          detectedSpeech: "hello world"
-        },
-        "RaskinRobbi",
-        "ML-4829"
-      ).ok
-    ).toBe(false);
-
-    // Gemini fallback from 429 on 3.5-flash-lite -> 200 on 3.1-flash-lite
-    const modelsCalled: string[] = [];
-    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      modelsCalled.push(url);
-      expect((init?.headers as Record<string, string>)["x-goog-api-key"]).toBe("test-gemini-key");
-      if (url.includes("gemini-3.5-flash-lite")) {
-        return new Response("rate limited", { status: 429 });
-      }
-      return Response.json({
-        candidates: [
-          {
-            content: {
-              parts: [
-                {
-                  text: JSON.stringify({
-                    isGameScreenshot: true,
-                    sameCharacter: true,
-                    detectedNameplate: "RaskinRobbi",
-                    detectedSpeech: "ML-4829",
-                    reason: ""
-                  })
-                }
-              ]
-            }
-          }
-        ]
-      });
-    }) as unknown as typeof fetch;
-
-    const visRes = await verifyScreenshotWithGemini(
-      TINY_PNG_BYTES,
-      "image/png",
-      "RaskinRobbi",
-      "ML-4829",
-      "test-gemini-key",
-      mockFetch
+    const verifiedTok = await signVerifiedIgnToken(
+      { ign: "RaskinRobbi", world: "Windia", ownerId: "web:owner1", verifiedAt: 1000, exp },
+      secret
     );
-    expect(visRes.ok).toBe(true);
-    expect(modelsCalled).toHaveLength(2);
+    expect((await verifyVerifiedIgnToken(verifiedTok, secret))?.ign).toBe("RaskinRobbi");
+    expect(await verifyVerifiedIgnToken(verifiedTok + "x", secret)).toBeNull();
+    expect(await verifyVerifiedIgnToken(verifiedTok, "wrong-secret")).toBeNull();
 
-    // Missing API key fails gracefully
-    const noKey = await verifyScreenshotWithGemini(
-      TINY_PNG_BYTES,
-      "image/png",
-      "RaskinRobbi",
-      "ML-4829",
-      undefined
+    const handoffTok = await signVerifyHandoffToken(
+      { d: "12345", ign: "RaskinRobbi", w: "Windia", exp },
+      secret
     );
-    expect(noKey.ok).toBe(false);
-    expect(noKey.reason).toContain("GEMINI_API_KEY");
+    expect(handoffTok.startsWith("mlh1.")).toBe(true);
+    expect((await verifyVerifyHandoffToken(handoffTok, secret))?.d).toBe("12345");
+    expect(await verifyVerifyHandoffToken(verifiedTok, secret)).toBeNull();
+    expect(await verifyVerifiedIgnToken(handoffTok, secret)).toBeNull();
 
-    // Verified IGN HMAC token round-trip & tamper rejection
-    const tok = await signVerifiedIgnToken(
-      {
-        ign: "RaskinRobbi",
-        world: "Windia",
-        ownerId: "web:owner1",
-        verifiedAt: 1000,
-        exp: Date.now() + 60_000
-      },
-      "secret-1"
+    const editorTok = await signEditorToken(
+      { g: "g1", c: "c1", r: "r1", u: "u1", m: 1, exp },
+      secret
     );
-    const verified = await verifyVerifiedIgnToken(tok, "secret-1");
-    expect(verified?.ign).toBe("RaskinRobbi");
-    expect(await verifyVerifiedIgnToken(tok + "x", "secret-1")).toBeNull();
+    expect((await verifyEditorToken(editorTok, secret))?.r).toBe("r1");
+    expect(await verifyEditorToken(editorTok + "x", secret)).toBeNull();
+    expect(await verifyWebToken(editorTok, secret)).toBeNull();
+
+    const webTok = await signWebToken(
+      { code: "abc123", doName: "web:abc123", r: "w_abc123", u: "web_1", name: "Lead", ign: "Lead", level: 61, v: 1, m: 0, exp },
+      secret,
+      true
+    );
+    const verifiedWeb = await verifyWebToken(webTok, secret);
+    expect(verifiedWeb?.level).toBe(61);
+    expect(await verifyVerifyCheckToken(webTok, secret)).toBeNull();
+
+    const checkTok = await signVerifyCheckToken(
+      { ref: "mlchk_1", ownerId: "web:owner1", ign: "RaskinRobbi", world: "Windia", exp },
+      secret
+    );
+    expect((await verifyVerifyCheckToken(checkTok, secret))?.ref).toBe("mlchk_1");
+    expect(await verifyWebToken(checkTok, secret)).toBeNull();
+
+    // Non-string runtime inputs and malformed/unauthenticated tokens return null without throwing
+    expect(await verifyVerifiedIgnToken(123 as unknown as string, secret)).toBeNull();
+    expect(await verifyEditorToken({} as unknown as string, secret)).toBeNull();
+    expect(await verifyWebToken("!!!not-base64!!!." + "A".repeat(43), secret)).toBeNull();
+
+    // Fixed wire-format vectors pin domain separation, prefixes, and compact encoding against accidental drift
+    const fixedSecret = "fixed-secret";
+    const fixedExp = 4102444800000;
+    const expectedVectors = {
+      verified: "eyJpZ24iOiJIZXJvIiwid29ybGQiOiJXaW5kaWEiLCJvd25lcklkIjoid2ViOm8xIiwidmVyaWZpZWRBdCI6MTAwMCwiZXhwIjo0MTAyNDQ0ODAwMDAwfQ.oHmEeA446JvG3w2iX1-7jE9uv1slCaP0Tws-eMn-_G8",
+      handoff: "mlh1.eyJkIjoiNDIiLCJpZ24iOiJIZXJvIiwidyI6IldpbmRpYSIsImV4cCI6NDEwMjQ0NDgwMDAwMH0.n0Wwb_JTyUn9l2C0XchqfEfH07cEKiKRcKv2vEP4BYs",
+      editor: "eyJnIjoiZzEiLCJjIjoiYzEiLCJyIjoicjEiLCJ1IjoidTEiLCJtIjoxLCJleHAiOjQxMDI0NDQ4MDAwMDB9.hUqbXWX68y8g-Gv-0kHQw4o0-a_km6xGnpnP_QCfTTo",
+      web: "eyJjb2RlIjoiYWJjMTIzIiwiZG9OYW1lIjoid2ViOmFiYzEyMyIsInIiOiJ3X2FiYzEyMyIsInUiOiJ3ZWJfMSIsIm5hbWUiOiJIZXJvIiwiaWduIjoiSGVybyIsInYiOjEsIm0iOjAsImV4cCI6NDEwMjQ0NDgwMDAwMH0.Y0Bg2v_hduziZGRxZVW61roPFWayFNwG2yy3uGM6hSk",
+      webCompact: "WyJhYmMxMjMiLCJ3ZWI6YWJjMTIzIiwid19hYmMxMjMiLCJ3ZWJfMSIsbnVsbCwiSGVybyIsbnVsbCwxLDAsNDEwMjQ0NDgwMDAwMF0.B1DsYZnlJbUcrjZk0Sl-2humEdKnTrJdr54w4bK234I",
+      check: "eyJyZWYiOiJtbGNoa18xIiwib3duZXJJZCI6IndlYjpvMSIsImlnbiI6Ikhlcm8iLCJ3b3JsZCI6IldpbmRpYSIsImV4cCI6NDEwMjQ0NDgwMDAwMH0.zNZaa7yY26MI3VBJhsP59iVqfOc3RC3RxxL34SvhcD4"
+    };
+    expect(
+      await signVerifiedIgnToken({ ign: "Hero", world: "Windia", ownerId: "web:o1", verifiedAt: 1000, exp: fixedExp }, fixedSecret)
+    ).toBe(expectedVectors.verified);
+    expect(
+      await signVerifyHandoffToken({ d: "42", ign: "Hero", w: "Windia", exp: fixedExp }, fixedSecret)
+    ).toBe(expectedVectors.handoff);
+    expect(
+      await signEditorToken({ g: "g1", c: "c1", r: "r1", u: "u1", m: 1, exp: fixedExp }, fixedSecret)
+    ).toBe(expectedVectors.editor);
+    expect(
+      await signWebToken({ code: "abc123", doName: "web:abc123", r: "w_abc123", u: "web_1", name: "Hero", ign: "Hero", v: 1, m: 0, exp: fixedExp }, fixedSecret, false)
+    ).toBe(expectedVectors.web);
+    expect(
+      await signWebToken({ code: "abc123", doName: "web:abc123", r: "w_abc123", u: "web_1", name: "Hero", ign: "Hero", v: 1, m: 0, exp: fixedExp }, fixedSecret, true)
+    ).toBe(expectedVectors.webCompact);
+    expect(
+      await signVerifyCheckToken({ ref: "mlchk_1", ownerId: "web:o1", ign: "Hero", world: "Windia", exp: fixedExp }, fixedSecret)
+    ).toBe(expectedVectors.check);
   });
 
   it("enforces 1-to-1 IGN lock after Web whisper verification and attaches verified badge to owner", async () => {
@@ -292,7 +231,7 @@ describe("speech-bubble IGN verification & 1-to-1 lock", () => {
       expect(started.code).toBe("LOUNGE-ABC123");
 
       // 2. The retired screenshot endpoint answers with a clear upgrade message
-      const oldRes = await post("submit", { ...who, imageDataUrl: TINY_PNG_URI });
+      const oldRes = await post("submit", { ...who, imageDataUrl: "data:image/png;base64,AA==" });
       expect(oldRes.status).toBe(410);
 
       // Polling after the whisper returns a signed verifiedToken
