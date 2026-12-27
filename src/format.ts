@@ -332,11 +332,16 @@ function renderBoard(
     });
   }
 
+  const hasEligibleWaiter = (spot: Spot): boolean =>
+    state.queue.some(
+      (q) =>
+        q.user.id !== spot.occupant?.id &&
+        (!q.preferredSpots?.length || q.preferredSpots.includes(spot.index))
+    );
+
   const interactiveSpotRows =
     state.status === "active"
-      ? state.spots.filter(
-          (s) => Boolean(s.pendingOffer) || (!s.occupant && state.queue.length > 0)
-        ).length
+      ? state.spots.filter((s) => Boolean(s.pendingOffer) || hasEligibleWaiter(s)).length
       : 0;
   // Keep worst-case 8-open-spot custom boards safely within Discord's 40-component cap
   const includeDividers = interactiveSpotRows < 7;
@@ -417,6 +422,18 @@ function renderBoard(
             `${seatedLine}\n↳ ⏳ Offered to ${formatBoardUser(offer.user)} · expires <t:${Math.floor(offer.expiresAt / 1000)}:R>${rest}`
           )
         );
+      } else if (state.status === "active" && hasEligibleWaiter(spot)) {
+        flushOccupied();
+        containerChildren.push({
+          type: 9, // Section
+          components: [{ type: 10, content: seatedLine + rest }],
+          accessory: {
+            type: 2, // Button
+            style: spot.leavingAt != null ? 1 : 2, // Highlight when occupant set a leaving time
+            label: "↑ Offer Next",
+            custom_id: buildCustomId(state.roomId, "fill_next", spot.index)
+          }
+        });
       } else {
         occupiedBuffer.push(seatedLine + rest);
       }
@@ -1305,11 +1322,11 @@ export function buildDiscordHelpText(): string {
     "Already verified on [ClassicRank](<https://classicrank.com>)? Linking your IGN verifies you instantly. Otherwise run `/map verify` and whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",
     "",
     "**Party Leader controls**",
-    "• On the board: **↑ Offer #1**, **Manage Players** (add in-game guests, seat, queue, pass Leader, remove), **📌 Bump**.",
+    "• On the board: **↑ Offer #1** / **↑ Offer Next**, **Manage Players** (add in-game guests, seat, queue, pass Leader, remove), **📌 Bump**.",
     "• **Map Settings:** edit channel (1–40) or spots, pass leadership or step down, bump or end the map.",
     "• **⏰ Leaving in~:** seated players can share when they're leaving (Leader/Mods can set it for anyone seated).",
     "• The Leader stays Leader even after leaving their spot or the queue.",
-    "• **Leader AFK?** A seated player uses **Map Settings → Request Leadership** (60s unless the Leader keeps it).",
+    "• **Leader AFK?** Anyone with a linked IGN uses **Map Settings → Request Leadership** (3m unless the Leader keeps it).",
     "• **🌐 Open in Web:** drag-and-drop buddies, move pins, add one-line spot notes (like `Rec. Lv 55+`).",
     "",
     "**Sync a web room**",

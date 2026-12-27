@@ -1083,7 +1083,8 @@ export function offerSpot(
   actorId: LeaderActor,
   isMod: boolean,
   now: number,
-  targetUserId?: string
+  targetUserId?: string,
+  allowOccupied = false
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -1093,8 +1094,9 @@ export function offerSpot(
   }
   const spot = state.spots[spotIndex];
   if (!spot) return { ok: false, error: "That platform no longer exists." };
-  // Only a named player can be lined up behind an occupant, so a repeated "Offer #1" click is harmless
-  if (spot.occupant && !targetUserId) {
+  // An open-spot "Offer #1" click refuses an already-occupied spot so double-clicks never pre-offer by mistake;
+  // explicit targetUserId or occupied-spot "Offer Next" (allowOccupied) lines #1 up behind the occupant.
+  if (spot.occupant && !targetUserId && !allowOccupied) {
     return { ok: false, error: `**${spot.index + 1} · ${spot.label}** is already taken.` };
   }
   if (spot.pendingOffer && now < spot.pendingOffer.expiresAt) {

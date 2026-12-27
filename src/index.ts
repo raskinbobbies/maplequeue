@@ -1750,14 +1750,15 @@ async function handleComponent(
     return ephemeralReply(res.reply);
   }
 
-  if (parsed.action === "fill" || parsed.action === "claim") {
+  if (parsed.action === "fill" || parsed.action === "fill_next" || parsed.action === "claim") {
     const spotIndex = Number(parsed.arg);
     const res = await sendRoomCommand(stub, {
-      type: parsed.action,
+      type: parsed.action === "claim" ? "claim" : "fill",
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
       spotIndex,
+      ...(parsed.action === "fill_next" ? { allowOccupied: true } : {}),
       actor: linkedActor,
       isMod
     });

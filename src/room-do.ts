@@ -157,6 +157,7 @@ export type RoomCommand =
       sourceMessageId?: string;
       spotIndex: number;
       targetUserId?: string;
+      allowOccupied?: boolean;
       actor: UserRef;
       isMod: boolean;
     }
@@ -3338,7 +3339,15 @@ export class MapRoomDO extends DurableObject<Env> {
         outcome = leaveRoom(current, cmd.actor ?? cmd.actorId, now, cmd.scope);
         break;
       case "fill":
-        outcome = offerSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now, cmd.targetUserId);
+        outcome = offerSpot(
+          current,
+          cmd.spotIndex,
+          cmd.actor,
+          cmd.isMod,
+          now,
+          cmd.targetUserId,
+          Boolean(cmd.allowOccupied)
+        );
         break;
       case "claim":
         outcome = claimSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now);
