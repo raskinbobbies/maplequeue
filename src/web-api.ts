@@ -1,5 +1,5 @@
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
-import { MAX_CHANNEL, MAX_ETA_MINUTES } from "./types.ts";
+import { MAX_CHANNEL } from "./types.ts";
 import { MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import { MAP_PNG_ASSETS } from "./map-assets.ts";
 import {
@@ -15,7 +15,7 @@ import {
   type ClassicRankVerification,
   type ClassicRankVerifyFailure
 } from "./classicrank.ts";
-import { isGuestUserId, sanitizeLabel, sanitizeNote } from "./discord-security.ts";
+import { sanitizeLabel } from "./discord-security.ts";
 import {
   buildDiscordWebRoomCode,
   generateDiscordRoomCode,
@@ -26,12 +26,7 @@ import {
   ETA_FORBIDDEN_ERROR,
   REOPEN_FORBIDDEN_ERROR,
   ETA_STALE_ERROR,
-  findVerifiedTwin,
-  sameVerifiedUser,
   formatLeavingIn,
-  ignLeaderId,
-  isIgnUserId,
-  isRoomLeader,
   LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR,
   LEADER_CLAIM_COOLDOWN_ERROR,
   LEADER_CLAIM_JOIN_ERROR,
@@ -39,10 +34,7 @@ import {
   LEADER_CLAIM_OWN_PENDING_ERROR,
   LEADER_CLAIM_PENDING_ERROR,
   LEADER_CLAIM_SEATED_ERROR,
-  listKnownPlayers,
-  withProof,
   opaqueRoomUserId,
-  resolveRealRoomUserId,
   serializeRoomForWeb
 } from "./state.ts";
 import {
@@ -53,17 +45,57 @@ import {
   verifyVerifyHandoffToken,
   type VerifiedIgnRecord
 } from "./verify.ts";
-import { signHmacJsonToken, verifyHmacJsonToken } from "./tokens.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
+import {
+  CHECK_TOKEN_TTL_MS,
+  WEB_TOKEN_TTL_MS,
+  claimVerifiedIgn,
+  createIgnLookup,
+  getDirectoryStub,
+  isWebUserId,
+  lookupVerifiedIgn,
+  persistLateLeaderProof,
+  prefetchPassOwnership,
+  releaseAllVerifiedIgnsForOwner,
+  releaseVerifiedIgn,
+  resolveLeaderTarget,
+  resolveLiveVerifiedIgn,
+  resolveWebActionActor,
+  resolveWebIgnOwnership,
+  signVerifyCheckToken,
+  signWebToken,
+  verifyVerifyCheckToken,
+  verifyWebToken,
+  type LeaderTarget,
+  type VerifyCheckTokenPayload,
+  type WebRoomTokenPayload
+} from "./web-auth.ts";
+import { buildWebActionCommand, hasInvalidCoords, type WebActionBody } from "./web-actions.ts";
 
-export { buildDiscordWebRoomCode, generateDiscordRoomCode, generateWebRoomCode };
+export {
+  buildDiscordWebRoomCode,
+  generateDiscordRoomCode,
+  generateWebRoomCode,
+  WEB_TOKEN_TTL_MS,
+  claimVerifiedIgn,
+  getDirectoryStub,
+  lookupVerifiedIgn,
+  releaseAllVerifiedIgnsForOwner,
+  releaseVerifiedIgn,
+  resolveLeaderTarget,
+  signVerifyCheckToken,
+  signWebToken,
+  verifyVerifyCheckToken,
+  verifyWebToken,
+  type LeaderTarget,
+  type VerifyCheckTokenPayload,
+  type WebRoomTokenPayload
+};
 
 export const WEB_APP_ORIGIN = "https://maplelounge.app";
-export const WEB_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 // Only "web:" owners, case-sensitive: the DO's device cap matches on the lowercase prefix
 const WEB_OWNER_ID_RE = /^web:[A-Za-z0-9_-]{4,52}$/;
 const DISCORD_LINK_URL_MAX = 512;
-const PHOTO_PREFIX = "https://classicrank.com/photos/";
 
 const ALLOWED_ORIGINS = new Set([
   "https://maplelounge.app",
@@ -90,20 +122,6 @@ export function corsHeaders(request: Request): Record<string, string> {
   };
 }
 
-export interface WebRoomTokenPayload {
-  code: string;
-  doName: string;
-  r: string; // roomId
-  u: string; // userId
-  name: string;
-  ign?: string | null;
-  photo?: string | null;
-  level?: number | null;
-  v?: 0 | 1; // verified IGN badge
-  m: 0 | 1; // isMod / web leader override
-  exp: number;
-}
-
 export interface DirectoryRoomEntry {
   code: string;
   doName: string;
@@ -121,119 +139,6 @@ export interface DirectoryRoomEntry {
   status: "active" | "closed";
   updatedAt: number;
   expiresAt: number;
-}
-
-const WEB_TOKEN_OPTS = { domain: "maplequeue-web-v1" } as const;
-// The signedPrefix keeps check tokens and room tokens from ever validating as each other
-const CHECK_TOKEN_OPTS = { domain: "maplequeue-web-v1", signedPrefix: "verify-check:" } as const;
-
-// Positional form of the same claims, so a Discord link button can also carry a handoff token
-function compactWebPayload(p: WebRoomTokenPayload): unknown[] {
-  const photo = p.photo?.startsWith(PHOTO_PREFIX) ? p.photo.slice(PHOTO_PREFIX.length) : p.photo ?? null;
-  const name = p.name === p.ign ? null : p.name;
-  return p.level != null
-    ? [p.code, p.doName, p.r, p.u, name, p.ign ?? null, photo, p.v ?? 0, p.m, p.exp, p.level]
-    : [p.code, p.doName, p.r, p.u, name, p.ign ?? null, photo, p.v ?? 0, p.m, p.exp];
-}
-
-function expandWebPayload(raw: unknown): Partial<WebRoomTokenPayload> | null {
-  if (!Array.isArray(raw)) return raw as Partial<WebRoomTokenPayload> | null;
-  const [code, doName, r, u, name, ign, photo, v, m, exp, level] = raw;
-  return {
-    code,
-    doName,
-    r,
-    u,
-    name: name ?? ign,
-    ign,
-    photo: typeof photo === "string" && photo.length > 0 && !photo.includes("://") ? PHOTO_PREFIX + photo : photo,
-    ...(typeof level === "number" ? { level } : {}),
-    v,
-    m,
-    exp
-  };
-}
-
-export async function signWebToken(
-  payload: WebRoomTokenPayload,
-  secret: string,
-  compact = false
-): Promise<string> {
-  return signHmacJsonToken(compact ? compactWebPayload(payload) : payload, secret, WEB_TOKEN_OPTS);
-}
-
-export async function verifyWebToken(
-  token: string | null | undefined,
-  secret: string,
-  now = Date.now(),
-  { allowExpired = false } = {}
-): Promise<WebRoomTokenPayload | null> {
-  const raw = await verifyHmacJsonToken(token, secret, WEB_TOKEN_OPTS);
-  if (!raw) return null;
-  const parsed = expandWebPayload(raw);
-  if (
-    !parsed ||
-    typeof parsed.code !== "string" ||
-    typeof parsed.doName !== "string" ||
-    typeof parsed.r !== "string" ||
-    typeof parsed.u !== "string" ||
-    typeof parsed.name !== "string" ||
-    typeof parsed.exp !== "number" ||
-    (!allowExpired && now > parsed.exp)
-  ) {
-    return null;
-  }
-  return {
-    code: parsed.code,
-    doName: parsed.doName,
-    r: parsed.r,
-    u: parsed.u,
-    name: parsed.name,
-    ign: parsed.ign ?? null,
-    photo: parsed.photo ?? null,
-    ...(typeof parsed.level === "number" ? { level: parsed.level } : {}),
-    v: parsed.v === 1 ? 1 : 0,
-    m: parsed.m === 1 ? 1 : 0,
-    exp: parsed.exp
-  };
-}
-
-const CHECK_TOKEN_TTL_MS = 60 * 60 * 1000;
-
-/** Binds one whisper check to the caller that started it; the ClassicRank ref never leaves the server unsigned. */
-export interface VerifyCheckTokenPayload {
-  ref: string;
-  ownerId: string;
-  ign: string;
-  world: World;
-  exp: number;
-}
-
-export async function signVerifyCheckToken(payload: VerifyCheckTokenPayload, secret: string): Promise<string> {
-  return signHmacJsonToken(payload, secret, CHECK_TOKEN_OPTS);
-}
-
-export async function verifyVerifyCheckToken(
-  token: string,
-  secret: string,
-  now = Date.now()
-): Promise<VerifyCheckTokenPayload | null> {
-  const parsed = (await verifyHmacJsonToken(
-    token,
-    secret,
-    CHECK_TOKEN_OPTS
-  )) as Partial<VerifyCheckTokenPayload> | null;
-  if (
-    typeof parsed?.ref !== "string" ||
-    typeof parsed.ownerId !== "string" ||
-    typeof parsed.ign !== "string" ||
-    (parsed.world !== "Windia" && parsed.world !== "Zenith") ||
-    typeof parsed.exp !== "number" ||
-    now > parsed.exp
-  ) {
-    return null;
-  }
-  return parsed as VerifyCheckTokenPayload;
 }
 
 function newVerifyRef(): string {
@@ -287,299 +192,6 @@ export function extractWebRoomCode(input: string): string | null {
   const bare = trimmed.replace(/^#/, "");
   if (/^[a-z0-9_-]{4,24}$/i.test(bare)) return bare.toLowerCase();
   return null;
-}
-
-export function getDirectoryStub(env: Env): DurableObjectStub {
-  return env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName("global:web_directory"));
-}
-
-/** `ok: false` means the read failed, which says nothing about whether the IGN is claimed. */
-async function readVerifiedIgn(
-  env: Env,
-  ign: string,
-  world: World
-): Promise<{ ok: true; record: VerifiedIgnRecord | null } | { ok: false }> {
-  if (!ign) return { ok: true, record: null };
-  try {
-    const res = await getDirectoryStub(env).fetch(
-      `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}`
-    );
-    if (!res.ok) return { ok: false };
-    const data = (await res.json()) as { record?: VerifiedIgnRecord | null };
-    return { ok: true, record: data.record ?? null };
-  } catch {
-    return { ok: false };
-  }
-}
-
-export async function lookupVerifiedIgn(
-  env: Env,
-  ign: string,
-  world: World
-): Promise<VerifiedIgnRecord | null> {
-  const read = await readVerifiedIgn(env, ign, world);
-  return read.ok ? read.record : null;
-}
-
-/** `undefined` means the read failed; `null` means the IGN is confirmed unclaimed. */
-type IgnLookup = (ign: string, world: World) => Promise<VerifiedIgnRecord | null | undefined>;
-
-/**
- * One successful ownership read per character per request; a failed one is retried by the next
- * caller. Never shared between requests, so it cannot go stale.
- */
-function createIgnLookup(env: Env): IgnLookup {
-  const reads = new Map<string, Promise<VerifiedIgnRecord | null | undefined>>();
-  return (ign, world) => {
-    const key = `${world}:${ign.trim().toLowerCase()}`;
-    let read = reads.get(key);
-    if (!read) {
-      read = readVerifiedIgn(env, ign, world).then((res) => {
-        if (res.ok) return res.record;
-        reads.delete(key);
-        return undefined;
-      });
-      reads.set(key, read);
-    }
-    return read;
-  };
-}
-
-/** Starts a pass's ownership read before the room's world is known, so it can run beside `/state`. */
-async function prefetchPassOwnership(
-  env: Env,
-  lookupIgn: IgnLookup,
-  verifiedToken: string | null | undefined
-): Promise<void> {
-  const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
-  if (tok) await lookupIgn(tok.ign, tok.world);
-}
-
-export async function claimVerifiedIgn(
-  env: Env,
-  ign: string,
-  world: World,
-  ownerId: string,
-  options: { force?: boolean; requireOwnerId?: string } = {}
-): Promise<{ ok: true; record: VerifiedIgnRecord } | { ok: false; error: string; status: number }> {
-  const res = await getDirectoryStub(env).fetch("https://room.internal/verified-ign", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ign, world, ownerId, verifiedAt: Date.now(), ...options })
-  });
-  const data = (await res.json()) as { ok?: boolean; record?: VerifiedIgnRecord; error?: string };
-  if (!res.ok || !data.ok || !data.record) {
-    return { ok: false, error: data.error ?? "IGN is already verified by another player.", status: res.status };
-  }
-  return { ok: true, record: data.record };
-}
-
-export async function releaseVerifiedIgn(
-  env: Env,
-  ign: string,
-  world: World,
-  ownerId: string,
-  force = false
-): Promise<void> {
-  await getDirectoryStub(env)
-    .fetch(
-      `https://room.internal/verified-ign?ign=${encodeURIComponent(ign)}&world=${encodeURIComponent(world)}&ownerId=${encodeURIComponent(ownerId)}${force ? "&force=1" : ""}`,
-      { method: "DELETE" }
-    )
-    .catch(() => {});
-}
-
-export async function releaseAllVerifiedIgnsForOwner(
-  env: Env,
-  ownerId: string
-): Promise<void> {
-  if (!ownerId) return;
-  const res = await getDirectoryStub(env).fetch(
-    `https://room.internal/verified-ign?ownerId=${encodeURIComponent(ownerId)}&all=1`,
-    { method: "DELETE" }
-  );
-  if (!res.ok) {
-    throw new Error(`Verified IGN release failed: ${res.status}`);
-  }
-}
-
-export type LeaderTarget = { targetUserId: string } | { targetUser: UserRef } | { error: string };
-
-/** Browser session IDs. Case-sensitive, so no other spelling slips past the `web_` checks. */
-function isWebUserId(id: unknown): id is string {
-  return typeof id === "string" && /^web_[A-Za-z0-9_-]{2,48}$/.test(id);
-}
-
-/** Web verification owners are `web:<browser id>`; that browser ID is the room user ID. */
-function ownerIdForUser(userId: string): string {
-  return userId.startsWith("web_") ? `web:${userId}` : `discord:${userId}`;
-}
-
-/**
- * Turns a picked player or a typed IGN into a `pass_leader` target, re-checking ownership live.
- * A typed IGN must exist on ClassicRank and goes to its verified owner; unproven, it only goes to
- * the one player in the room using it, else an `ign_*` placeholder.
- */
-export async function resolveLeaderTarget(
-  env: Env,
-  state: RoomState,
-  input: { userId: string } | { ign: string },
-  lookupIgn: IgnLookup = createIgnLookup(env)
-): Promise<LeaderTarget> {
-  const known = listKnownPlayers(state);
-  const isPlaceholder = (u: UserRef): boolean => isGuestUserId(u.id) || isIgnUserId(u.id);
-  let canonical: string;
-  let photo: string | null;
-  if ("userId" in input) {
-    const userId = resolveRealRoomUserId(state, input.userId);
-    const match = known.find((u) => u.id === userId);
-    if (!match) return { targetUserId: userId };
-    if (!isPlaceholder(match)) {
-      if (!match.ign) return { targetUserId: userId };
-      const rec = await lookupIgn(match.ign, state.world);
-      return {
-        targetUser: withProof(match, state.world, isVerifiedOwner(rec, ownerIdForUser(userId)))
-      };
-    }
-    canonical = match.ign || match.name;
-    photo = match.maplePhotoUrl ?? null;
-  } else {
-    const seen = known.find((u) => u.ign?.toLowerCase() === input.ign.toLowerCase());
-    const lookup = await lookupClassicRankCharacter(input.ign, state.world, fetch, env.CLASSICRANK_API_KEY);
-    if (!lookup.ok && (lookup.reason === "not_found" || lookup.reason === "invalid_ign")) {
-      return { error: `Character "${input.ign}" was not found in ${state.world} on ClassicRank.` };
-    }
-    canonical = lookup.ok ? lookup.character.ign : seen?.ign || input.ign;
-    photo = seen?.maplePhotoUrl ?? (lookup.ok ? lookup.character.photoUrl : null);
-  }
-
-  const rec = await lookupIgn(canonical, state.world);
-  const lower = canonical.toLowerCase();
-  const roomUsers = [
-    ...state.spots.flatMap((s) => (s.occupant ? [s.occupant] : [])),
-    ...state.spots.flatMap((s) => (s.pendingOffer ? [s.pendingOffer.user] : [])),
-    ...state.queue.map((q) => q.user)
-  ];
-  let id: string | undefined;
-  if (rec) {
-    const discordOwner = (rec.ownerIds ?? [rec.ownerId]).find((o) => o.startsWith("discord:"));
-    id = discordOwner
-      ? discordOwner.slice("discord:".length)
-      : // A browser playing another character must not receive the role as that character
-        known.find(
-          (u) =>
-            u.id.startsWith("web_") &&
-            isVerifiedOwner(rec, ownerIdForUser(u.id)) &&
-            roomUsers.every((r) => r.id !== u.id || r.ign?.toLowerCase() === lower) &&
-            u.ign?.toLowerCase() === lower
-        )?.id;
-  } else if ("ign" in input) {
-    const inRoom = roomUsers.filter((u) => (u.ign || u.name).toLowerCase() === lower);
-    const real = new Map(inRoom.filter((u) => !isPlaceholder(u)).map((u) => [u.id, u]));
-    const [only] = real.values();
-    // A guest of the same name, a second match or another world's account is too ambiguous
-    if (
-      real.size === 1 &&
-      !inRoom.some((u) => isGuestUserId(u.id)) &&
-      (!only!.world || only!.world === state.world)
-    ) {
-      id = only!.id;
-    }
-  }
-  const base = id ? known.find((u) => u.id === id) : undefined;
-  const target: UserRef = {
-    id: id ?? ignLeaderId(canonical),
-    name: base?.name ?? canonical,
-    avatar: base?.avatar ?? null,
-    ign: canonical,
-    maplePhotoUrl: photo ?? base?.maplePhotoUrl ?? null,
-    ...(base?.level != null ? { level: base.level } : {})
-  };
-  return { targetUser: withProof(target, state.world, Boolean(rec)) };
-}
-
-/** The IGN this token still owns in this world, checked live; null when displaced or revoked. */
-async function resolveLiveVerifiedIgn(
-  env: Env,
-  world: World,
-  verifiedToken: string | null | undefined,
-  lookupIgn: IgnLookup
-): Promise<string | null> {
-  const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
-  if (!tok || tok.world !== world) return null;
-  const rec = await lookupIgn(tok.ign, world);
-  return rec && isVerifiedOwner(rec, tok.ownerId) && rec.world === world ? rec.ign : null;
-}
-
-/**
- * A Leader who proves their IGN after creating the room becomes recognisable on other devices.
- * Returns true when the upgrade was sent to the room.
- */
-async function persistLateLeaderProof(
-  stub: DurableObjectStub,
-  state: RoomState,
-  actor: UserRef,
-  liveIgn: string | null
-): Promise<boolean> {
-  const leader = state.leader;
-  const ign = liveIgn?.toLowerCase();
-  if (
-    !ign ||
-    actor.id !== state.leaderId ||
-    leader?.verifiedWorld ||
-    actor.ign?.toLowerCase() !== ign ||
-    (leader?.ign ?? actor.ign).toLowerCase() !== ign
-  ) {
-    return false;
-  }
-  const res = await stub.fetch("https://room.internal/command", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      type: "refresh_user",
-      interactionId: `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}:verified`,
-      roomId: state.roomId,
-      // A web session carries no Discord avatar or name, so keep the ones already on the board
-      actor: {
-        ...actor,
-        name: leader?.name ?? actor.name,
-        avatar: leader?.avatar ?? actor.avatar ?? null,
-        maplePhotoUrl: leader?.maplePhotoUrl ?? actor.maplePhotoUrl ?? null,
-        verified: true,
-        verifiedWorld: state.world
-      }
-    } satisfies RoomCommand)
-  });
-  return res.ok;
-}
-
-async function resolveWebIgnOwnership(
-  env: Env,
-  ign: string,
-  world: World,
-  verifiedToken?: string | null,
-  lookupIgn: IgnLookup = createIgnLookup(env)
-): Promise<{ ok: true; verified: boolean } | { ok: false; status: 403 | 503; error: string }> {
-  const rec = await lookupIgn(ign, world);
-  // A failed read must not let another browser take a verified name
-  if (rec === undefined) {
-    return { ok: false, status: 503, error: "Could not verify IGN ownership right now. Please try again." };
-  }
-  if (!rec) return { ok: true, verified: false };
-  const tok = await verifyVerifiedIgnToken(verifiedToken, env.DISCORD_BOT_TOKEN);
-  if (
-    tok &&
-    isVerifiedOwner(rec, tok.ownerId) &&
-    tok.world === rec.world &&
-    tok.ign.toLowerCase() === rec.ign.toLowerCase()
-  ) {
-    return { ok: true, verified: true };
-  }
-  return {
-    ok: false,
-    status: 403,
-    error: `**${rec.ign}** (${rec.world}) is a ✓ Verified character owned by another player.`
-  };
 }
 
 export async function upsertDirectoryEntry(
@@ -682,13 +294,6 @@ const ERROR_STATUS = new Map<string, number>([
   [LEADER_CLAIM_PENDING_ERROR, 409],
   [LEADER_CLAIM_NONE_ERROR, 409]
 ]);
-
-/** Only real numbers: coercion would accept blanks, booleans and empty arrays. */
-function hasInvalidCoords(spots: ReadonlyArray<{ x?: unknown; y?: unknown } | null>): boolean {
-  return spots.some((s) =>
-    [s?.x, s?.y].some((v) => typeof v !== "number" || !Number.isFinite(v))
-  );
-}
 
 function extractBearerToken(request: Request, url: URL): string | null {
   const auth = request.headers.get("Authorization");
@@ -1523,37 +1128,9 @@ export async function handleWebApiRequest(
 
   // 8. Mutate room state (Web <-> Discord 2-way synced!)
   if (subAction === "action" && request.method === "POST") {
-    let body: {
-      action?: string;
-      actor?: {
-        id?: string;
-        ign?: string;
-        name?: string;
-        maplePhotoUrl?: string | null;
-        level?: number | null;
-        verifiedToken?: string | null;
-      };
-      preferredSpots?: number[];
-      trainMinutes?: number | null;
-      spotIndex?: number | null;
-      targetUserId?: string;
-      anchorUserId?: string;
-      position?: unknown;
-      keepSeat?: unknown;
-      queueOnly?: unknown;
-      mergePrefs?: unknown;
-      /** What `leave` / `remove` drops; everything when omitted. */
-      scope?: unknown;
-      targetIgn?: unknown;
-      guest?: { ign?: string; world?: string; maplePhotoUrl?: string | null; level?: number | null };
-      newCh?: number;
-      spots?: PresetSpot[];
-      minutes?: number | null;
-      expectedOccupantId?: unknown;
-      verifiedToken?: string | null;
-    };
+    let body: WebActionBody;
     try {
-      body = (await request.json()) as typeof body;
+      body = (await request.json()) as WebActionBody;
     } catch {
       return jsonWithCors(request, { ok: false, error: "Invalid JSON body." }, 400);
     }
@@ -1582,189 +1159,21 @@ export async function handleWebApiRequest(
       ? tokenPayload
       : null;
 
-    const liveIgn = await resolveLiveVerifiedIgn(env, state.world, verifiedToken, lookupIgn);
-    const liveClaim = liveIgn
-      ? { ign: liveIgn, verified: true, verifiedWorld: state.world }
-      : null;
-    // Self-service actions always need a room session; a proven Leader IGN only unlocks management
-    const SESSION_ONLY = ["join", "leave", "set_pref", "claim", "claim_leader", "adopt_guest"];
-
-    // Resolve actor identity strictly:
-    // - All privileged and existing-session actions REQUIRE an HMAC-signed room token (validTok).
-    // - Only room entry ("join" / "adopt_guest") may establish a new web session without a prior token, on web
-    //   and Discord-opened rooms alike, and can NEVER claim an ID that already belongs to any participant or
-    //   leader in the room.
-    let actor: UserRef;
-    let isMod = false;
-    let reissueToken = false;
-    const canEstablishSession =
-      body.action === "join" ||
-      body.action === "adopt_guest" ||
-      (body.action === "claim_leader" && Boolean(body.actor?.id || !liveClaim));
-    // Joining on an expired Discord link would seat the same person again, without their ID or Mod flag
-    if (canEstablishSession && !tokenPayload) {
-      const stale = await verifyWebToken(rawToken, env.DISCORD_BOT_TOKEN, Date.now(), { allowExpired: true });
-      if (stale && stale.code === code && stale.r === state.roomId && !stale.u.startsWith("web_")) {
-        return jsonWithCors(
-          request,
-          { ok: false, error: "Your Discord link has expired. Click Open in Web on the Discord board for a fresh link." },
-          401
-        );
-      }
+    const resolvedActor = await resolveWebActionActor({
+      env,
+      state,
+      code,
+      body,
+      rawToken,
+      tokenPayload,
+      validTok,
+      verifiedToken,
+      lookupIgn
+    });
+    if (!resolvedActor.ok) {
+      return jsonWithCors(request, resolvedActor.body, resolvedActor.status);
     }
-    if (validTok) {
-      isMod = validTok.m === 1;
-      const submittedIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
-      const isWebIdentityRefresh =
-        canEstablishSession &&
-        validTok.u.startsWith("web_") &&
-        Boolean(submittedIgn);
-      if (isWebIdentityRefresh) {
-        if (!IGN_RE.test(submittedIgn)) {
-          return jsonWithCors(
-            request,
-            { ok: false, error: "Link your MapleStory Classic IGN before joining." },
-            400
-          );
-        }
-        // Without a pass, a verified session keeping its IGN is checked against its own ownership
-        const stillOwns =
-          validTok.v === 1 &&
-          !verifiedToken &&
-          submittedIgn.toLowerCase() === (validTok.ign ?? validTok.name).toLowerCase() &&
-          isVerifiedOwner(
-            await lookupIgn(submittedIgn, state.world),
-            ownerIdForUser(validTok.u)
-          );
-        const ownership = stillOwns
-          ? ({ ok: true, verified: true } as const)
-          : await resolveWebIgnOwnership(env, submittedIgn, state.world, verifiedToken, lookupIgn);
-        if (!ownership.ok) {
-          return jsonWithCors(request, { ok: false, error: ownership.error }, ownership.status);
-        }
-        const nextIgn = sanitizeLabel(submittedIgn, 16) || "Player";
-        const nextPhoto =
-          body.actor?.maplePhotoUrl !== undefined
-            ? body.actor.maplePhotoUrl ?? null
-            : validTok.photo ?? null;
-        const nextLevel =
-          typeof body.actor?.level === "number"
-            ? body.actor.level
-            : validTok.level ?? null;
-        actor = {
-          id: validTok.u,
-          name: nextIgn,
-          avatar: null,
-          ign: nextIgn,
-          maplePhotoUrl: nextPhoto,
-          ...(nextLevel != null ? { level: nextLevel } : {}),
-          ...(ownership.verified ? { verified: true, verifiedWorld: state.world } : {})
-        };
-        reissueToken = true;
-      } else {
-        actor = {
-          id: validTok.u,
-          name: validTok.name,
-          avatar: null,
-          ign: validTok.ign ?? validTok.name,
-          maplePhotoUrl: validTok.photo ?? null,
-          ...(validTok.level != null ? { level: validTok.level } : {})
-        };
-      }
-      // `v` only records proof at issue time, so it is honoured only while ownership still holds
-      if (
-        validTok.v === 1 &&
-        !actor.verified &&
-        actor.ign &&
-        isVerifiedOwner(await lookupIgn(actor.ign, state.world), ownerIdForUser(actor.id))
-      ) {
-        actor = { ...actor, verified: true, verifiedWorld: state.world };
-      }
-    } else if (canEstablishSession) {
-      const rawIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
-      const rawId: unknown = body.actor?.id;
-      if (!rawId) {
-        return jsonWithCors(request, { ok: false, error: "Missing player session." }, 401);
-      }
-      if (!isWebUserId(rawId)) {
-        return jsonWithCors(request, { ok: false, error: "Invalid player session." }, 400);
-      }
-      const existingIds = new Set<string>();
-      if (state.leaderId) existingIds.add(state.leaderId);
-      if (state.pendingLeaderClaim) existingIds.add(state.pendingLeaderClaim.requester.id);
-      for (const s of state.spots) {
-        if (s.occupant) existingIds.add(s.occupant.id);
-        if (s.pendingOffer) existingIds.add(s.pendingOffer.user.id);
-      }
-      for (const q of state.queue) existingIds.add(q.user.id);
-      if (existingIds.has(rawId)) {
-        return jsonWithCors(
-          request,
-          { ok: false, error: "A signed room session token is required for this player." },
-          401
-        );
-      }
-      if (!IGN_RE.test(rawIgn)) {
-        return jsonWithCors(
-          request,
-          { ok: false, error: "Link your MapleStory Classic IGN before joining." },
-          400
-        );
-      }
-      const ownership = await resolveWebIgnOwnership(
-        env,
-        rawIgn,
-        state.world,
-        verifiedToken,
-        lookupIgn
-      );
-      if (!ownership.ok) {
-        return jsonWithCors(request, { ok: false, error: ownership.error }, ownership.status);
-      }
-      actor = {
-        id: rawId,
-        name: sanitizeLabel(rawIgn, 16) || "Player",
-        avatar: null,
-        ign: sanitizeLabel(rawIgn, 16) || null,
-        maplePhotoUrl: body.actor?.maplePhotoUrl ?? null,
-        ...(typeof body.actor?.level === "number" ? { level: body.actor.level } : {}),
-        ...(ownership.verified ? { verified: true, verifiedWorld: state.world } : {})
-      };
-    } else if (
-      liveClaim &&
-      ((!SESSION_ONLY.includes(body.action ?? "") && isRoomLeader(state, { id: "", ...liveClaim })) ||
-        // A verified participant on another device can leave or manage a leadership request
-        (((body.action === "leave" || body.action === "claim_leader" || body.action === "cancel_leader_claim") &&
-          findVerifiedTwin(state, { id: "", ...liveClaim })) ||
-          (body.action === "cancel_leader_claim" &&
-            sameVerifiedUser(state.pendingLeaderClaim?.requester, { id: "", ...liveClaim }, state.world))))
-    ) {
-      actor = {
-        id: `web_${crypto.randomUUID().slice(0, 12)}`,
-        name: liveClaim.ign,
-        avatar: null,
-        ...liveClaim
-      };
-    } else {
-      return jsonWithCors(
-        request,
-        {
-          ok: false,
-          canManage: false,
-          error:
-            state.source === "discord"
-              ? "A signed room session is required for this action. Join the queue or click Open in Web on Discord."
-              : "A signed room session is required for this action. Join the queue or reopen with your leader session."
-        },
-        verifiedToken ? 403 : 401
-      );
-    }
-
-    // Stored entries only gain a verified world from a live check of their own IGN
-    if (liveClaim && actor.ign?.toLowerCase() === liveClaim.ign.toLowerCase()) {
-      actor = { ...actor, verified: true, verifiedWorld: state.world };
-    }
-    const authActor: UserRef = liveClaim ? { ...actor, ...liveClaim } : actor;
+    const { actor, authActor, isMod, reissueToken, canEstablishSession, liveIgn } = resolvedActor;
 
     const scope = (["all", "seat", "queue", "offer"] as const).find((s) => s === body.scope);
     if (
@@ -1776,408 +1185,23 @@ export async function handleWebApiRequest(
     }
 
     const interactionId = `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
-    let cmd: RoomCommand | null = null;
-
     if (validTok) await persistLateLeaderProof(stub, state, actor, liveIgn);
 
-    switch (body.action) {
-      case "adopt_guest":
-        if (!actor.verified) {
-          return jsonWithCors(
-            request,
-            { ok: false, error: "Verify your IGN first to claim an in-game guest seat." },
-            403
-          );
-        }
-        cmd = {
-          type: "adopt_guest",
-          interactionId,
-          roomId: state.roomId,
-          actor
-        };
-        break;
-      case "join": {
-        let trainMinutes: number | null | undefined;
-        if (body.trainMinutes !== undefined) {
-          if (body.trainMinutes === null || body.trainMinutes === 0) {
-            trainMinutes = null;
-          } else if (
-            typeof body.trainMinutes === "number" &&
-            Number.isInteger(body.trainMinutes) &&
-            body.trainMinutes >= 1 &&
-            body.trainMinutes <= MAX_ETA_MINUTES
-          ) {
-            trainMinutes = body.trainMinutes;
-          } else {
-            return jsonWithCors(
-              request,
-              { ok: false, error: `Training duration must be 1–${MAX_ETA_MINUTES} minutes.` },
-              400
-            );
-          }
-        }
-        cmd = {
-          type: "join",
-          interactionId,
-          roomId: state.roomId,
-          actor,
-          preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
-          ...(trainMinutes !== undefined ? { trainMinutes } : {})
-        };
-        break;
-      }
-      case "set_pref": {
-        let trainMinutes: number | null | undefined;
-        if (body.trainMinutes !== undefined) {
-          if (body.trainMinutes === null || body.trainMinutes === 0) {
-            trainMinutes = null;
-          } else if (
-            typeof body.trainMinutes === "number" &&
-            Number.isInteger(body.trainMinutes) &&
-            body.trainMinutes >= 1 &&
-            body.trainMinutes <= MAX_ETA_MINUTES
-          ) {
-            trainMinutes = body.trainMinutes;
-          } else {
-            return jsonWithCors(
-              request,
-              { ok: false, error: `Training duration must be 1–${MAX_ETA_MINUTES} minutes.` },
-              400
-            );
-          }
-        }
-        cmd = {
-          type: "set_pref",
-          interactionId,
-          roomId: state.roomId,
-          actorId: actor.id,
-          preferredSpots: Array.isArray(body.preferredSpots)
-            ? body.preferredSpots
-            : trainMinutes !== undefined
-              ? undefined
-              : [],
-          ...(trainMinutes !== undefined ? { trainMinutes } : {})
-        };
-        break;
-      }
-      case "reorder_queue": {
-        const position = body.position === "before" || body.position === "after" ? body.position : null;
-        if (!body.targetUserId || !body.anchorUserId || !position) {
-          return jsonWithCors(request, { ok: false, error: "Invalid reorder request." }, 400);
-        }
-        cmd = {
-          type: "reorder_queue",
-          interactionId,
-          roomId: state.roomId,
-          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
-          anchorUserId: resolveRealRoomUserId(state, body.anchorUserId),
-          position,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      }
-      case "leave":
-        cmd = {
-          type: "leave",
-          interactionId,
-          roomId: state.roomId,
-          actorId: actor.id,
-          actor: authActor,
-          scope
-        };
-        break;
-      case "fill":
-        if (typeof body.spotIndex !== "number" || !Number.isInteger(body.spotIndex)) {
-          return jsonWithCors(request, { ok: false, error: "Invalid spot index." }, 400);
-        }
-        cmd = {
-          type: "fill",
-          interactionId,
-          roomId: state.roomId,
-          spotIndex: body.spotIndex,
-          targetUserId: body.targetUserId ? resolveRealRoomUserId(state, body.targetUserId) : undefined,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "claim":
-        if (typeof body.spotIndex !== "number" || !Number.isInteger(body.spotIndex)) {
-          return jsonWithCors(request, { ok: false, error: "Invalid spot index." }, 400);
-        }
-        cmd = {
-          type: "claim",
-          interactionId,
-          roomId: state.roomId,
-          spotIndex: body.spotIndex,
-          // The session's own identity: a token for another character must never take the seat
-          actor,
-          isMod
-        };
-        break;
-      case "claim_leader":
-        cmd = {
-          type: "claim_leader",
-          interactionId,
-          roomId: state.roomId,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "seat_move":
-        if (
-          typeof body.spotIndex !== "number" ||
-          !Number.isInteger(body.spotIndex) ||
-          !body.targetUserId
-        ) {
-          return jsonWithCors(request, { ok: false, error: "Invalid move request." }, 400);
-        }
-        cmd = {
-          type: "seat_move",
-          interactionId,
-          roomId: state.roomId,
-          spotIndex: body.spotIndex,
-          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "add_guest": {
-        const rawIgn = String(body.guest?.ign ?? "").trim();
-        if (!IGN_RE.test(rawIgn)) {
-          return jsonWithCors(
-            request,
-            { ok: false, error: "IGN must be 2–13 letters or numbers." },
-            400
-          );
-        }
-        let photoUrl = body.guest?.maplePhotoUrl ?? null;
-        let level = typeof body.guest?.level === "number" ? body.guest.level : null;
-        let resolvedIgn = rawIgn;
-        if (!photoUrl || level == null) {
-          const lookup = await lookupClassicRankCharacter(rawIgn, state.world, fetch, env.CLASSICRANK_API_KEY);
-          if (lookup.ok) {
-            resolvedIgn = lookup.character.ign;
-            photoUrl = photoUrl ?? lookup.character.photoUrl;
-            level = level ?? lookup.character.level;
-          }
-        }
-        const spotIndex =
-          typeof body.spotIndex === "number" && Number.isInteger(body.spotIndex)
-            ? body.spotIndex
-            : null;
-        cmd = {
-          type: "add_guest",
-          interactionId,
-          roomId: state.roomId,
-          guest: {
-            id: `guest_${resolvedIgn.toLowerCase()}`,
-            name: resolvedIgn,
-            avatar: null,
-            ign: resolvedIgn,
-            maplePhotoUrl: photoUrl,
-            ...(level != null ? { level } : {})
-          },
-          spotIndex,
-          preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      }
-      case "remove":
-        if (!body.targetUserId) {
-          return jsonWithCors(request, { ok: false, error: "Missing target user." }, 400);
-        }
-        cmd = {
-          type: "remove",
-          interactionId,
-          roomId: state.roomId,
-          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
-          scope,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "pass_leader": {
-        const targetIgn =
-          body.targetIgn === undefined ? undefined : String(body.targetIgn).trim();
-        if (targetIgn !== undefined && !IGN_RE.test(targetIgn)) {
-          return jsonWithCors(request, { ok: false, error: "IGN must be 2–13 letters or numbers." }, 400);
-        }
-        if (targetIgn === undefined && !body.targetUserId) {
-          return jsonWithCors(request, { ok: false, error: "Missing target leader." }, 400);
-        }
-        // No outbound lookups for callers who cannot pass Leadership anyway
-        if (!canManageRoom(state, authActor, isMod)) {
-          return jsonWithCors(
-            request,
-            { ok: false, error: "Only the Leader or a Mod can pass leadership." },
-            403
-          );
-        }
-        const target = await resolveLeaderTarget(
-          env,
-          state,
-          targetIgn !== undefined ? { ign: targetIgn } : { userId: body.targetUserId! },
-          lookupIgn
-        );
-        if ("error" in target) {
-          return jsonWithCors(request, { ok: false, error: target.error }, 400);
-        }
-        cmd = {
-          type: "pass_leader",
-          interactionId,
-          roomId: state.roomId,
-          ...target,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      }
-      case "cancel_leader_claim":
-        cmd = {
-          type: "cancel_leader_claim",
-          interactionId,
-          roomId: state.roomId,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "move_to_queue":
-        if (!body.targetUserId) {
-          return jsonWithCors(request, { ok: false, error: "Missing target user." }, 400);
-        }
-        cmd = {
-          type: "move_to_queue",
-          interactionId,
-          roomId: state.roomId,
-          targetUserId: resolveRealRoomUserId(state, body.targetUserId),
-          preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
-          ...(body.keepSeat === true ? { keepSeat: true } : {}),
-          ...(body.queueOnly === true ? { queueOnly: true } : {}),
-          ...(body.mergePrefs === true ? { mergePrefs: true } : {}),
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "step_down_leader":
-        cmd = {
-          type: "step_down_leader",
-          interactionId,
-          roomId: state.roomId,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "edit_ch": {
-        const newCh = Number(body.newCh);
-        if (!Number.isInteger(newCh) || newCh < 1 || newCh > MAX_CHANNEL) {
-          return jsonWithCors(
-            request,
-            { ok: false, error: `Channel must be 1–${MAX_CHANNEL}.` },
-            400
-          );
-        }
-        cmd = {
-          type: "edit_ch",
-          interactionId,
-          roomId: state.roomId,
-          newCh,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      }
-      case "edit_spots":
-        if (!Array.isArray(body.spots) || body.spots.length === 0) {
-          return jsonWithCors(request, { ok: false, error: "Provide 1–8 spots." }, 400);
-        }
-        if (hasInvalidCoords(body.spots)) {
-          return jsonWithCors(request, { ok: false, error: "Invalid spot coordinates." }, 400);
-        }
-        cmd = {
-          type: "edit_spots",
-          interactionId,
-          roomId: state.roomId,
-          spots: body.spots.map((s, idx) => ({
-            label: sanitizeLabel(String(s.label ?? ""), 24) || `Spot ${idx + 1}`,
-            x: Math.max(0.05, Math.min(0.95, Number(s.x))),
-            y: Math.max(0.05, Math.min(0.95, Number(s.y))),
-            ...(typeof s.note === "string" || s.note === null
-              ? { note: sanitizeNote(s.note) }
-              : {})
-          })),
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "set_eta": {
-        const { spotIndex, minutes } = body;
-        if (typeof spotIndex !== "number" || !Number.isInteger(spotIndex)) {
-          return jsonWithCors(request, { ok: false, error: "Missing or invalid spot." }, 400);
-        }
-        if (
-          minutes !== null &&
-          !(typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 0 && minutes <= MAX_ETA_MINUTES)
-        ) {
-          return jsonWithCors(
-            request,
-            { ok: false, error: `Leave time must be 1–${MAX_ETA_MINUTES} minutes (or clear).` },
-            400
-          );
-        }
-        const rawExpected = body.expectedOccupantId ?? undefined;
-        const expectedOccupantId = typeof rawExpected === "string" ? rawExpected.trim() : undefined;
-        if (rawExpected !== undefined && !expectedOccupantId) {
-          return jsonWithCors(request, { ok: false, error: "Invalid expected occupant." }, 400);
-        }
-        cmd = {
-          type: "set_eta",
-          interactionId,
-          roomId: state.roomId,
-          spotIndex,
-          minutes,
-          ...(expectedOccupantId ? { expectedOccupantId } : {}),
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      }
-      case "reopen":
-        cmd = {
-          type: "reopen",
-          interactionId,
-          roomId: state.roomId,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      case "close":
-        cmd = {
-          type: "close",
-          interactionId,
-          roomId: state.roomId,
-          actorId: actor.id,
-          actor: authActor,
-          isMod
-        };
-        break;
-      default:
-        return jsonWithCors(request, { ok: false, error: "Unsupported action." }, 400);
+    const built = await buildWebActionCommand({
+      env,
+      state,
+      body,
+      actor,
+      authActor,
+      isMod,
+      interactionId,
+      scope,
+      lookupIgn
+    });
+    if (!built.ok) {
+      return jsonWithCors(request, { ok: false, error: built.error }, built.status);
     }
+    const cmd = built.cmd;
 
     const cmdRes = await stub.fetch("https://room.internal/command", {
       method: "POST",
