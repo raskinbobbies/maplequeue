@@ -208,6 +208,7 @@ export type RoomCommand =
       roomId: string;
       targetUserId: string;
       preferredSpots?: number[];
+      keepSeat?: boolean;
       actorId: string;
       actor?: UserRef;
       isMod: boolean;
@@ -3393,7 +3394,8 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.preferredSpots,
           cmd.actor ?? cmd.actorId,
           cmd.isMod,
-          now
+          now,
+          Boolean(cmd.keepSeat)
         );
         break;
       case "step_down_leader":
