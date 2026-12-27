@@ -62,7 +62,7 @@ export async function verifyHmacJsonToken(
   secret: string,
   opts: HmacTokenOptions
 ): Promise<unknown | null> {
-  if (!token || !secret) return null;
+  if (typeof token !== "string" || !token || typeof secret !== "string" || !secret) return null;
   if (opts.maxLength != null && token.length > opts.maxLength) return null;
   const tokenPrefix = opts.tokenPrefix ?? "";
   if (tokenPrefix && !token.startsWith(tokenPrefix)) return null;
@@ -71,19 +71,21 @@ export async function verifyHmacJsonToken(
   if (dot <= 0 || dot !== rest.lastIndexOf(".")) return null;
   const payloadB64 = rest.slice(0, dot);
   const sigB64 = rest.slice(dot + 1);
+  // Reject invalid signature lengths and authenticate before decoding arbitrary payload bytes
   const sigBytes = base64UrlToBytes(sigB64);
-  const payloadBytes = base64UrlToBytes(payloadB64);
-  if (!payloadBytes || !sigBytes || sigBytes.length !== 32) return null;
-  const key = await importHmacKey(opts.domain, secret);
-  const signedData = `${opts.signedPrefix ?? ""}${payloadB64}`;
-  const valid = await crypto.subtle.verify(
-    "HMAC",
-    key,
-    sigBytes,
-    new TextEncoder().encode(signedData)
-  );
-  if (!valid) return null;
+  if (!sigBytes || sigBytes.length !== 32) return null;
   try {
+    const key = await importHmacKey(opts.domain, secret);
+    const signedData = `${opts.signedPrefix ?? ""}${payloadB64}`;
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      sigBytes,
+      new TextEncoder().encode(signedData)
+    );
+    if (!valid) return null;
+    const payloadBytes = base64UrlToBytes(payloadB64);
+    if (!payloadBytes) return null;
     return JSON.parse(new TextDecoder().decode(payloadBytes));
   } catch {
     return null;

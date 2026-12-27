@@ -280,7 +280,7 @@ describe("MapleLounge Web Queue API", () => {
     expect(codesJson.rooms[0]?.doName).toBeUndefined();
     expect(codesJson.rooms[0]?.roomId).toBeUndefined();
 
-    // 3f. POST /api/web/verify/start fails fast with 503 VERIFY_UNAVAILABLE when GEMINI_API_KEY is unset (M6)
+    // 3f. POST /api/web/verify/start fails fast with 503 VERIFY_UNAVAILABLE when CLASSICRANK_API_KEY is unset (M6)
     const verifyStartRes = await worker.fetch(
       new Request("https://queue.maplelounge.app/api/web/verify/start", {
         method: "POST",

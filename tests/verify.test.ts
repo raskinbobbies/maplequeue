@@ -61,6 +61,41 @@ describe("IGN verification & HMAC tokens", () => {
     );
     expect((await verifyVerifyCheckToken(checkTok, secret))?.ref).toBe("mlchk_1");
     expect(await verifyWebToken(checkTok, secret)).toBeNull();
+
+    // Non-string runtime inputs and malformed/unauthenticated tokens return null without throwing
+    expect(await verifyVerifiedIgnToken(123 as unknown as string, secret)).toBeNull();
+    expect(await verifyEditorToken({} as unknown as string, secret)).toBeNull();
+    expect(await verifyWebToken("!!!not-base64!!!." + "A".repeat(43), secret)).toBeNull();
+
+    // Fixed wire-format vectors pin domain separation, prefixes, and compact encoding against accidental drift
+    const fixedSecret = "fixed-secret";
+    const fixedExp = 4102444800000;
+    const expectedVectors = {
+      verified: "eyJpZ24iOiJIZXJvIiwid29ybGQiOiJXaW5kaWEiLCJvd25lcklkIjoid2ViOm8xIiwidmVyaWZpZWRBdCI6MTAwMCwiZXhwIjo0MTAyNDQ0ODAwMDAwfQ.oHmEeA446JvG3w2iX1-7jE9uv1slCaP0Tws-eMn-_G8",
+      handoff: "mlh1.eyJkIjoiNDIiLCJpZ24iOiJIZXJvIiwidyI6IldpbmRpYSIsImV4cCI6NDEwMjQ0NDgwMDAwMH0.n0Wwb_JTyUn9l2C0XchqfEfH07cEKiKRcKv2vEP4BYs",
+      editor: "eyJnIjoiZzEiLCJjIjoiYzEiLCJyIjoicjEiLCJ1IjoidTEiLCJtIjoxLCJleHAiOjQxMDI0NDQ4MDAwMDB9.hUqbXWX68y8g-Gv-0kHQw4o0-a_km6xGnpnP_QCfTTo",
+      web: "eyJjb2RlIjoiYWJjMTIzIiwiZG9OYW1lIjoid2ViOmFiYzEyMyIsInIiOiJ3X2FiYzEyMyIsInUiOiJ3ZWJfMSIsIm5hbWUiOiJIZXJvIiwiaWduIjoiSGVybyIsInYiOjEsIm0iOjAsImV4cCI6NDEwMjQ0NDgwMDAwMH0.Y0Bg2v_hduziZGRxZVW61roPFWayFNwG2yy3uGM6hSk",
+      webCompact: "WyJhYmMxMjMiLCJ3ZWI6YWJjMTIzIiwid19hYmMxMjMiLCJ3ZWJfMSIsbnVsbCwiSGVybyIsbnVsbCwxLDAsNDEwMjQ0NDgwMDAwMF0.B1DsYZnlJbUcrjZk0Sl-2humEdKnTrJdr54w4bK234I",
+      check: "eyJyZWYiOiJtbGNoa18xIiwib3duZXJJZCI6IndlYjpvMSIsImlnbiI6Ikhlcm8iLCJ3b3JsZCI6IldpbmRpYSIsImV4cCI6NDEwMjQ0NDgwMDAwMH0.zNZaa7yY26MI3VBJhsP59iVqfOc3RC3RxxL34SvhcD4"
+    };
+    expect(
+      await signVerifiedIgnToken({ ign: "Hero", world: "Windia", ownerId: "web:o1", verifiedAt: 1000, exp: fixedExp }, fixedSecret)
+    ).toBe(expectedVectors.verified);
+    expect(
+      await signVerifyHandoffToken({ d: "42", ign: "Hero", w: "Windia", exp: fixedExp }, fixedSecret)
+    ).toBe(expectedVectors.handoff);
+    expect(
+      await signEditorToken({ g: "g1", c: "c1", r: "r1", u: "u1", m: 1, exp: fixedExp }, fixedSecret)
+    ).toBe(expectedVectors.editor);
+    expect(
+      await signWebToken({ code: "abc123", doName: "web:abc123", r: "w_abc123", u: "web_1", name: "Hero", ign: "Hero", v: 1, m: 0, exp: fixedExp }, fixedSecret, false)
+    ).toBe(expectedVectors.web);
+    expect(
+      await signWebToken({ code: "abc123", doName: "web:abc123", r: "w_abc123", u: "web_1", name: "Hero", ign: "Hero", v: 1, m: 0, exp: fixedExp }, fixedSecret, true)
+    ).toBe(expectedVectors.webCompact);
+    expect(
+      await signVerifyCheckToken({ ref: "mlchk_1", ownerId: "web:o1", ign: "Hero", world: "Windia", exp: fixedExp }, fixedSecret)
+    ).toBe(expectedVectors.check);
   });
 
   it("enforces 1-to-1 IGN lock after Web whisper verification and attaches verified badge to owner", async () => {
