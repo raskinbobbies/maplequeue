@@ -209,6 +209,8 @@ export type RoomCommand =
       targetUserId: string;
       preferredSpots?: number[];
       keepSeat?: boolean;
+      queueOnly?: boolean;
+      mergePrefs?: boolean;
       actorId: string;
       actor?: UserRef;
       isMod: boolean;
@@ -3395,7 +3397,11 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.actor ?? cmd.actorId,
           cmd.isMod,
           now,
-          Boolean(cmd.keepSeat)
+          {
+            keepSeat: Boolean(cmd.keepSeat),
+            queueOnly: Boolean(cmd.queueOnly),
+            mergePrefs: Boolean(cmd.mergePrefs)
+          }
         );
         break;
       case "step_down_leader":

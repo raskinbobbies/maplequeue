@@ -12,6 +12,7 @@ import {
   buildIgnRequiredPayload,
   buildLauncherOpenModal,
   buildLauncherPayload,
+  buildLeaderRequestPayload,
   buildPlayerListPayload,
   buildPlayerPanelPayload,
   buildManagePanelPayload,
@@ -911,5 +912,19 @@ describe("optional queue training duration on Discord", () => {
     const offered = mustOk(offerSpot(room, 0, "1", false, 3_000, undefined, true));
     expect(offered.spots[0]?.occupant?.id).toBe("1");
     expect(offered.spots[0]?.pendingOffer?.user.id).toBe("2");
+  });
+
+  it("shows Cancel Request in Discord Map Settings for verified cross-device leadership requesters", () => {
+    const preset = resolvePreset("pd3")!;
+    const room = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots, creator: u("1", "Lead"), now: 1
+    });
+    const webRequester = { id: "web_abc", name: "Hero", ign: "Hero", avatar: null, verified: true, verifiedWorld: "Windia" as const };
+    room.pendingLeaderClaim = { requester: webRequester, requestedAt: 1000, expiresAt: 181_000 };
+    const discordSameUser = { id: "999", name: "Hero", ign: "Hero", avatar: null, verified: true, verifiedWorld: "Windia" as const };
+    const panel = buildLeaderRequestPayload(room, discordSameUser, 2000);
+    expect(JSON.stringify(panel.components)).toContain("cancel_leader_claim");
+    expect(panel.content).toContain("Your Leadership request is active");
   });
 });

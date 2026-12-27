@@ -1588,4 +1588,75 @@ describe("leader queuing an already-seated player for another spot", () => {
     expect(merged.queue).toHaveLength(2);
     expect(merged.queue[0]).toMatchObject({ user: { ign: "Tal1" }, preferredSpots: [1, 2] });
   });
+
+  it("council regressions: adoptGuestSeat migrates seat+queue atomically, addGuestPlayer protects distinct IGNs, moveToQueue guards queueOnly and merges prefs, and seated move preserves trainMinutes", () => {
+    // 1. adoptGuestSeat migrates both seated occupant and queued guest entry atomically
+    let room = makeRoom(T);
+    room = mustOk(addGuestPlayer(room, { id: "guest_alice", name: "Alice", ign: "Alice", avatar: null }, 0, "1", false, T + 10));
+    room = mustOk(addGuestPlayer(room, { id: "guest_alice", name: "Alice", ign: "Alice", avatar: null }, null, "1", false, T + 20, [1]));
+    const verifiedAlice = { id: "u_alice", name: "Alice", ign: "Alice", avatar: null, verified: true, verifiedWorld: "Windia" as const };
+    const adopted = adoptGuestSeat(room, verifiedAlice, T + 30)!;
+    expect(adopted.ok).toBe(true);
+    expect(adopted.state.spots[0]?.occupant?.id).toBe("u_alice");
+    expect(adopted.state.queue[0]?.user.id).toBe("u_alice");
+    // Offering spot 1 to Alice creates an offer rather than double-seating a stale guest ID
+    const offered = mustOk(offerSpot(adopted.state, 1, "1", false, T + 40));
+    expect(offered.spots[1]?.occupant).toBeNull();
+    expect(offered.spots[1]?.pendingOffer?.user.id).toBe("u_alice");
+
+    // 2. addGuestPlayer rejects overwriting a different unverified user in queue sharing IGN
+    let dupRoom = makeRoom(T);
+    dupRoom = mustOk(addGuestPlayer(dupRoom, { id: "guest_twin", name: "Twin", ign: "Twin", avatar: null }, 0, "1", false, T + 10));
+    dupRoom = mustOk(joinQueue(dupRoom, { id: "web_twin", name: "Twin", ign: "Twin", avatar: null }, T + 20, [1]));
+    expect(addGuestPlayer(dupRoom, { id: "guest_twin", name: "Twin", ign: "Twin", avatar: null }, null, "1", false, T + 30, [2]).ok).toBe(false);
+
+    // 3. addGuestPlayer rejects own-spot-only & duplicate no-ops on seated players, preserves anyOtherSpot
+    let seatedRoom = seatCreator(makeRoom(T), T); // 4-spot room, BabyMilo on spot 0
+    seatedRoom = mustOk(addGuestPlayer(seatedRoom, { id: "guest_babymilo", name: "BabyMilo", ign: "BabyMilo", avatar: null }, null, "1", false, T + 10, [1]));
+    expect(addGuestPlayer(seatedRoom, { id: "guest_babymilo", name: "BabyMilo", ign: "BabyMilo", avatar: null }, null, "1", false, T + 20, [0]).ok).toBe(false);
+    expect(addGuestPlayer(seatedRoom, { id: "guest_babymilo", name: "BabyMilo", ign: "BabyMilo", avatar: null }, null, "1", false, T + 20, [1]).ok).toBe(false);
+    const allOther = mustOk(addGuestPlayer(seatedRoom, { id: "guest_babymilo", name: "BabyMilo", ign: "BabyMilo", avatar: null }, null, "1", false, T + 30, [2, 3, 4]));
+    expect(allOther.queue[0]?.anyOtherSpot).toBe(true);
+
+    // 4. moveToQueue queueOnly rejects if target is seated or offered; keepSeat+mergePrefs merges instead of replacing
+    expect(moveToQueue(seatedRoom, "1", [2], "1", false, T + 40, { queueOnly: true }).ok).toBe(false);
+    const mergedMove = mustOk(moveToQueue(seatedRoom, "1", [2], "1", false, T + 50, { keepSeat: true, mergePrefs: true }));
+    expect(mergedMove.queue[0]?.preferredSpots).toEqual([1, 2]);
+
+    // 5. Direct seatOrMoveUser on seated waiter applies landed waiter's trainMinutes when leavingAt is unset
+    const withTrain = mustOk(updateQueuePreference(seatedRoom, "1", undefined, T + 60, 90));
+    const moved = mustOk(seatOrMoveUser(withTrain, "1", 1, "1", false, T + 70));
+    expect(moved.spots[1]?.leavingAt).toBe(T + 70 + 90 * 60_000);
+
+    // 6. updateQueuePreference saves trainMinutes onto an active pendingOffer if offered while prompt was open
+    const offerWaiter = mustOk(joinQueue(makeRoom(T), u("2", "Bob"), T + 10, [0]));
+    const offeredBob = mustOk(offerSpot(offerWaiter, 0, "1", false, T + 20));
+    const savedOnOffer = mustOk(updateQueuePreference(offeredBob, "2", undefined, T + 30, 120));
+    expect(savedOnOffer.spots[0]?.pendingOffer?.trainMinutes).toBe(120);
+
+    // 7. Stale keepSeat drag rejects if player is no longer seated (never cancels offer or overwrites queue prefs)
+    expect(moveToQueue(offeredBob, "2", [1], "1", false, T + 40, { keepSeat: true, mergePrefs: true }).ok).toBe(false);
+    expect(moveToQueue(offerWaiter, "2", [1], "1", false, T + 40, { keepSeat: true, mergePrefs: true }).ok).toBe(false);
+
+    // 8. Direct seated move onto an offered spot preserves pendingOffer.trainMinutes when leavingAt is unset
+    let seatedOffer = seatCreator(makeRoom(T), T); // BabyMilo on spot 0
+    seatedOffer = mustOk(joinQueue(seatedOffer, u("1", "BabyMilo"), T + 10, [1], 90));
+    seatedOffer = mustOk(offerSpot(seatedOffer, 1, "1", false, T + 20));
+    const directMoved = mustOk(seatOrMoveUser(seatedOffer, "1", 1, "1", false, T + 30));
+    expect(directMoved.spots[1]?.leavingAt).toBe(T + 30 + 90 * 60_000);
+
+    // 9. On a 2-spot custom map, an explicit single-spot queue choice does not auto-set anyOtherSpot
+    const twoSpot = seatCreator(
+      createRoom({
+        roomId: "r2", guildId: "g1", channelId: "c1", mapSlug: "custom", mapName: "Custom 2",
+        shortName: "C2", ch: 1, world: "Windia",
+        spots: [{ label: "A", x: 0.2, y: 0.2 }, { label: "B", x: 0.8, y: 0.8 }],
+        creator: u("1", "BabyMilo"), now: T
+      }),
+      T
+    );
+    const twoSpotQueued = mustOk(moveToQueue(twoSpot, "1", [1], "1", false, T + 10, { keepSeat: true, mergePrefs: true }));
+    expect(twoSpotQueued.queue[0]?.preferredSpots).toEqual([1]);
+    expect(twoSpotQueued.queue[0]?.anyOtherSpot).toBeUndefined();
+  });
 });

@@ -218,11 +218,16 @@ function releaseUnseatedWaiters(state: RoomState): void {
 }
 
 /** A player who lands on a platform they were waiting for is done waiting. */
-function dropLandedWaiter(state: RoomState, userId: string, spotIndex: number): void {
+function dropLandedWaiter(state: RoomState, userId: string, spotIndex: number): number | null {
   const qIdx = state.queue.findIndex((q) => q.user.id === userId);
-  if (qIdx === -1) return;
-  const prefs = state.queue[qIdx]!.preferredSpots ?? [];
-  if (prefs.length === 0 || prefs.includes(spotIndex)) state.queue.splice(qIdx, 1);
+  if (qIdx === -1) return null;
+  const entry = state.queue[qIdx]!;
+  const prefs = entry.preferredSpots ?? [];
+  if (prefs.length === 0 || prefs.includes(spotIndex)) {
+    state.queue.splice(qIdx, 1);
+    return entry.trainMinutes ?? null;
+  }
+  return null;
 }
 
 /** A replaced occupant may still be waiting for, or offered, another platform. */
@@ -885,57 +890,68 @@ export function adoptGuestSeat(
     Boolean(u && isGuestUserId(u.id) && (u.ign || u.name).toLowerCase() === ignLower);
 
   const next = cloneState(state);
-  const seated = next.spots.find((s) => matchesGuest(s.occupant));
-  if (seated && seated.occupant) {
-    seated.occupant = {
+  let adoptedSeat: Spot | null = null;
+  let adoptedOffer: Spot | null = null;
+  let adoptedQueue = false;
+  let adoptedUser: UserRef | null = null;
+  const adoptRef = (guest: UserRef): UserRef => {
+    const merged: UserRef = {
       ...actor,
-      maplePhotoUrl: actor.maplePhotoUrl ?? seated.occupant.maplePhotoUrl ?? null
+      maplePhotoUrl: actor.maplePhotoUrl ?? guest.maplePhotoUrl ?? null
     };
-    if (!next.leaderId) setLeader(next, actor);
-    recordRecentPlayer(next, seated.occupant);
-    bumpRevision(next, now, true);
+    adoptedUser = merged;
+    return merged;
+  };
+
+  // Atomically migrate all matching guest references (seat, offer, queue) so one character never holds two IDs
+  for (const spot of next.spots) {
+    if (matchesGuest(spot.occupant)) {
+      spot.occupant = adoptRef(spot.occupant!);
+      adoptedSeat ??= spot;
+    }
+    if (spot.pendingOffer && matchesGuest(spot.pendingOffer.user)) {
+      spot.pendingOffer.user = adoptRef(spot.pendingOffer.user);
+      adoptedOffer ??= spot;
+    }
+  }
+  for (const entry of next.queue) {
+    if (matchesGuest(entry.user)) {
+      entry.user = adoptRef(entry.user);
+      adoptedQueue = true;
+    }
+  }
+
+  if (!adoptedUser) return null;
+  if (adoptedSeat && !next.leaderId) {
+    setLeader(next, actor);
+  } else if (adoptedQueue && !adoptedOffer && !next.leaderId && !next.spots.some((s) => s.occupant !== null)) {
+    setLeader(next, actor);
+  }
+  recordRecentPlayer(next, adoptedUser);
+  bumpRevision(next, now, true);
+
+  if (adoptedSeat) {
     return {
       ok: true,
       state: next,
       visualChanged: true,
-      reply: `Linked your verified IGN **${actor.ign}** to **${seated.index + 1} · ${seated.label}**.`
+      reply: `Linked your verified IGN **${actor.ign}** to **${adoptedSeat.index + 1} · ${adoptedSeat.label}**.`
     };
   }
-
-  const offered = next.spots.find((s) => matchesGuest(s.pendingOffer?.user));
-  if (offered?.pendingOffer) {
-    offered.pendingOffer.user = {
-      ...actor,
-      maplePhotoUrl: actor.maplePhotoUrl ?? offered.pendingOffer.user.maplePhotoUrl ?? null
-    };
-    recordRecentPlayer(next, offered.pendingOffer.user);
-    bumpRevision(next, now, true);
+  if (adoptedOffer) {
     return {
       ok: true,
       state: next,
       visualChanged: true,
-      reply: `Linked your verified IGN **${actor.ign}** to your active offer on **${offered.index + 1} · ${offered.label}**.`
+      reply: `Linked your verified IGN **${actor.ign}** to your active offer on **${adoptedOffer.index + 1} · ${adoptedOffer.label}**.`
     };
   }
-
-  const qEntry = next.queue.find((q) => matchesGuest(q.user));
-  if (qEntry) {
-    qEntry.user = {
-      ...actor,
-      maplePhotoUrl: actor.maplePhotoUrl ?? qEntry.user.maplePhotoUrl ?? null
-    };
-    if (!next.leaderId && !next.spots.some((s) => s.occupant !== null)) setLeader(next, actor);
-    recordRecentPlayer(next, qEntry.user);
-    bumpRevision(next, now, true);
-    return {
-      ok: true,
-      state: next,
-      visualChanged: true,
-      reply: `Linked your verified IGN **${actor.ign}** to your queue spot.`
-    };
-  }
-
-  return null;
+  return {
+    ok: true,
+    state: next,
+    visualChanged: true,
+    reply: `Linked your verified IGN **${actor.ign}** to your queue spot.`
+  };
 }
 
 export function updateQueuePreference(
@@ -950,6 +966,32 @@ export function updateQueuePreference(
   }
   const qIdx = state.queue.findIndex((q) => q.user.id === userId);
   if (qIdx === -1) {
+    // If the Leader offered this player a spot while the train-time selector was open, save trainMinutes on the offer
+    if (preferredSpots === undefined && trainMinutes !== undefined) {
+      const offerIdx = state.spots.findIndex(
+        (s) => s.pendingOffer?.user.id === userId && now < s.pendingOffer.expiresAt
+      );
+      if (offerIdx !== -1) {
+        const next = cloneState(state);
+        const offer = next.spots[offerIdx]!.pendingOffer!;
+        const prevTrain = offer.trainMinutes ?? null;
+        const nextTrain = normalizeTrainMinutes(trainMinutes);
+        if (nextTrain !== prevTrain) {
+          if (nextTrain !== null) offer.trainMinutes = nextTrain;
+          else delete offer.trainMinutes;
+          bumpRevision(next, now, false);
+        }
+        return {
+          ok: true,
+          state: next,
+          visualChanged: false,
+          reply:
+            nextTrain !== null
+              ? `Saved your planned training time (**${formatTrainDuration(nextTrain)}**) for your pending spot offer.`
+              : "Cleared your planned training time for your pending spot offer."
+        };
+      }
+    }
     return { ok: false, error: "You are not currently in the waitlist." };
   }
   const next = cloneState(state);
@@ -1310,6 +1352,12 @@ export function seatOrMoveUser(
     }
     const displacedSeatedAt = dest.seatedAt;
     const displacedLeavingAt = dest.leavingAt ?? null;
+    const destOfferPlanned =
+      dest.pendingOffer?.user.id === targetUserId ? (dest.pendingOffer.trainMinutes ?? null) : null;
+    const displacedOfferPlanned =
+      displaced && fromSpot.pendingOffer?.user.id === displaced.id
+        ? (fromSpot.pendingOffer.trainMinutes ?? null)
+        : null;
     const reason = displaced ? "swapped" : "moved";
     recordSpotStint(next, fromSpot, now, reason);
     recordSpotStint(next, dest, now, reason);
@@ -1322,11 +1370,17 @@ export function seatOrMoveUser(
     fromSpot.occupant = displaced;
     fromSpot.seatedAt = displacedSeatedAt;
     fromSpot.leavingAt = displacedLeavingAt;
-    dropLandedWaiter(next, targetUserId, dest.index);
+    const destPlanned = dropLandedWaiter(next, targetUserId, dest.index) ?? destOfferPlanned;
+    if (dest.leavingAt == null && destPlanned) {
+      dest.leavingAt = now + destPlanned * 60_000;
+    }
     if (displaced) {
       // The swap partner may have been offered the very spot they now stand on
       if (fromSpot.pendingOffer?.user.id === displaced.id) fromSpot.pendingOffer = null;
-      dropLandedWaiter(next, displaced.id, fromSpot.index);
+      const displacedPlanned = dropLandedWaiter(next, displaced.id, fromSpot.index) ?? displacedOfferPlanned;
+      if (fromSpot.leavingAt == null && displacedPlanned) {
+        fromSpot.leavingAt = now + displacedPlanned * 60_000;
+      }
       recordRecentPlayer(next, displaced);
     }
     recordRecentPlayer(next, dest.occupant!);
@@ -1403,7 +1457,7 @@ export function moveToQueue(
   actor: LeaderActor,
   isMod: boolean,
   now: number,
-  keepSeat = false
+  keepSeatOrOpts: boolean | { keepSeat?: boolean; queueOnly?: boolean; mergePrefs?: boolean } = false
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -1411,11 +1465,22 @@ export function moveToQueue(
   if (!canManageRoom(state, actor, isMod)) {
     return { ok: false, error: "Only the Party Leader or a Mod can move or assign players." };
   }
+  const opts = typeof keepSeatOrOpts === "boolean" ? { keepSeat: keepSeatOrOpts } : keepSeatOrOpts;
+  const keepSeat = Boolean(opts.keepSeat);
+  const queueOnly = Boolean(opts.queueOnly);
+  const mergePrefs = Boolean(opts.mergePrefs);
   const next = cloneState(state);
   const beforeVis = visibleQueueSignature(next);
   const seated = next.spots.find((s) => s.occupant?.id === targetUserId);
   const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
   const user = seated?.occupant ?? offered?.pendingOffer?.user;
+
+  if (queueOnly && (seated || offered)) {
+    return { ok: false, error: "That player is already seated or has an active offer — check the roster." };
+  }
+  if (keepSeat && !seated) {
+    return { ok: false, error: "That player is no longer seated — check the roster." };
+  }
 
   if (keepSeat && seated && seated.occupant) {
     if (offered) {
@@ -1428,15 +1493,31 @@ export function moveToQueue(
     if (existing === -1 && next.queue.length >= MAX_QUEUE) {
       return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
     }
-    const wanted = queuePrefsFor(next, seated.occupant.id, preferredSpots);
-    if (!("prefs" in wanted)) return wanted;
+    const reqWanted = queuePrefsFor(next, seated.occupant.id, preferredSpots);
+    if (!("prefs" in reqWanted)) return reqWanted;
+    let finalPrefs = reqWanted.prefs;
+    let finalAnyOther = reqWanted.anyOther;
+    if (mergePrefs && existing !== -1) {
+      const prevEntry = next.queue[existing]!;
+      const prevPrefs = prevEntry.preferredSpots ?? [];
+      if (prevEntry.anyOtherSpot) {
+        finalPrefs = next.spots.filter((s) => s.index !== seated.index).map((s) => s.index);
+        finalAnyOther = true;
+      } else {
+        const merged = [...new Set([...prevPrefs, ...reqWanted.prefs])]
+          .filter((i) => i !== seated.index)
+          .sort((a, b) => a - b);
+        finalPrefs = merged;
+        finalAnyOther = reqWanted.anyOther || (merged.length > 1 && merged.length >= next.spots.length - 1);
+      }
+    }
     const rank = existing === -1 ? next.queue.length : existing;
     const existingTrain = existing !== -1 ? next.queue[existing]?.trainMinutes : null;
     next.queue[rank] = {
       user: seated.occupant,
       joinedAt: next.queue[rank]?.joinedAt ?? now,
-      ...(wanted.prefs.length > 0 ? { preferredSpots: wanted.prefs } : {}),
-      ...(wanted.anyOther ? { anyOtherSpot: true } : {}),
+      ...(finalPrefs.length > 0 ? { preferredSpots: finalPrefs } : {}),
+      ...(finalAnyOther ? { anyOtherSpot: true } : {}),
       ...(existingTrain ? { trainMinutes: existingTrain } : {})
     };
     recordRecentPlayer(next, seated.occupant);
@@ -1446,7 +1527,7 @@ export function moveToQueue(
       ok: true,
       state: next,
       visualChanged,
-      reply: `Queued ${formatUserMention(seated.occupant)} for ${formatQueuePrefs(next, wanted.prefs, wanted.anyOther)} (**#${rank + 1}**) while staying on **${seated.index + 1} · ${seated.label}**.`
+      reply: `Queued ${formatUserMention(seated.occupant)} for ${formatQueuePrefs(next, finalPrefs, finalAnyOther)} (**#${rank + 1}**) while staying on **${seated.index + 1} · ${seated.label}**.`
     };
   }
 
@@ -1572,24 +1653,52 @@ export function addGuestPlayer(
   const next = cloneState(state);
   if (alreadySeated && spotIndex === null && alreadySeated.occupant) {
     const seatedUser = alreadySeated.occupant;
-    if (qIdx === -1 && next.queue.length >= MAX_QUEUE) {
+    // Match the seated player's own queue entry by exact ID; reject if a different user in queue shares the IGN
+    const ownQIdx = next.queue.findIndex((q) => q.user.id === seatedUser.id);
+    if (ownQIdx === -1 && qIdx !== -1) {
+      return {
+        ok: false,
+        error: `**${guest.ign || guest.name}** already matches another player at **#${qIdx + 1}** in the waitlist.`
+      };
+    }
+    if (ownQIdx === -1 && next.queue.length >= MAX_QUEUE) {
       return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
     }
-    const existingPrefs = qIdx !== -1 ? next.queue[qIdx]!.preferredSpots ?? [] : [];
-    const mergedRaw =
-      qIdx !== -1 && Array.isArray(preferredSpots) && preferredSpots.length > 0 && existingPrefs.length > 0
-        ? [...new Set([...existingPrefs, ...preferredSpots])]
-        : preferredSpots;
-    const wanted = queuePrefsFor(next, seatedUser.id, mergedRaw);
-    if (!("prefs" in wanted)) return wanted;
+    const reqWanted = queuePrefsFor(next, seatedUser.id, preferredSpots);
+    if (!("prefs" in reqWanted)) return reqWanted;
+
+    let finalPrefs = reqWanted.prefs;
+    let finalAnyOther = reqWanted.anyOther;
+    if (ownQIdx !== -1) {
+      const existingEntry = next.queue[ownQIdx]!;
+      const existingPrefs = existingEntry.preferredSpots ?? [];
+      if (existingEntry.anyOtherSpot) {
+        return {
+          ok: false,
+          error: `**${seatedUser.ign || seatedUser.name}** is already **#${ownQIdx + 1}** in the waitlist for **Any other spot**.`
+        };
+      }
+      if (!reqWanted.anyOther && reqWanted.prefs.every((p) => existingPrefs.includes(p))) {
+        return {
+          ok: false,
+          error: `**${seatedUser.ign || seatedUser.name}** is already **#${ownQIdx + 1}** in the waitlist for ${formatQueuePrefs(next, existingPrefs, false)}.`
+        };
+      }
+      const merged = reqWanted.anyOther
+        ? next.spots.filter((s) => s.index !== alreadySeated.index).map((s) => s.index)
+        : [...new Set([...existingPrefs, ...reqWanted.prefs])].filter((i) => i !== alreadySeated.index).sort((a, b) => a - b);
+      finalPrefs = merged;
+      finalAnyOther = reqWanted.anyOther || (merged.length > 1 && merged.length >= next.spots.length - 1);
+    }
+
     const beforeVis = visibleQueueSignature(next);
-    const rank = qIdx === -1 ? next.queue.length : qIdx;
-    const existingTrain = qIdx !== -1 ? next.queue[qIdx]?.trainMinutes : null;
+    const rank = ownQIdx === -1 ? next.queue.length : ownQIdx;
+    const existingTrain = ownQIdx !== -1 ? next.queue[ownQIdx]?.trainMinutes : null;
     next.queue[rank] = {
       user: seatedUser,
       joinedAt: next.queue[rank]?.joinedAt ?? now,
-      ...(wanted.prefs.length > 0 ? { preferredSpots: wanted.prefs } : {}),
-      ...(wanted.anyOther ? { anyOtherSpot: true } : {}),
+      ...(finalPrefs.length > 0 ? { preferredSpots: finalPrefs } : {}),
+      ...(finalAnyOther ? { anyOtherSpot: true } : {}),
       ...(existingTrain ? { trainMinutes: existingTrain } : {})
     };
     recordRecentPlayer(next, seatedUser);
@@ -1599,7 +1708,7 @@ export function addGuestPlayer(
       ok: true,
       state: next,
       visualChanged,
-      reply: `Queued ${formatUserMention(seatedUser)} at **#${rank + 1}** (${formatQueuePrefs(next, wanted.prefs, wanted.anyOther)}) while staying on **${alreadySeated.index + 1} · ${alreadySeated.label}**.`
+      reply: `Queued ${formatUserMention(seatedUser)} at **#${rank + 1}** (${formatQueuePrefs(next, finalPrefs, finalAnyOther)}) while staying on **${alreadySeated.index + 1} · ${alreadySeated.label}**.`
     };
   }
   if (spotIndex !== null) {
