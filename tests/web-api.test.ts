@@ -1051,6 +1051,17 @@ describe("web Leader claims and verification", () => {
     );
     expect(claimed.body).toMatchObject({ ok: true, canManage: true });
     expect(claimed.body.state.leader.ign).toBe("Bravo");
+
+    // A non-queued web visitor with an IGN can also establish a session and claim vacant leadership directly
+    await room.act({ action: "step_down_leader" }, { Authorization: `Bearer ${joined.body.sessionToken}` });
+    const directClaim = await room.act(
+      { action: "claim_leader", actor: { id: "web_charlie", ign: "Charlie" } },
+      {}
+    );
+    expect(directClaim.status).toBe(200);
+    expect(directClaim.body).toMatchObject({ ok: true, canManage: true });
+    expect(directClaim.body.sessionToken).toBeTruthy();
+    expect(directClaim.body.state.leader.ign).toBe("Charlie");
   });
 
   it("keeps the offered player seated and Leader when their claim carries another character's proof", async () => {

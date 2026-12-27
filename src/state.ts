@@ -418,6 +418,21 @@ export function syncLeader(state: RoomState): void {
 }
 
 /** The entry this verified character already holds under another device's ID. */
+export function sameVerifiedUser(
+  a: UserRef | null | undefined,
+  b: LeaderActor,
+  world: World
+): boolean {
+  if (!a || typeof b === "string" || !a.ign || !b.ign) return false;
+  return Boolean(
+    a.verified &&
+      a.verifiedWorld === world &&
+      b.verified === true &&
+      b.verifiedWorld === world &&
+      a.ign.toLowerCase() === b.ign.toLowerCase()
+  );
+}
+
 export function findVerifiedTwin(state: RoomState, actor: LeaderActor): UserRef | null {
   if (typeof actor === "string" || !actor.ign) return null;
   if (actor.verified !== true || actor.verifiedWorld !== state.world) return null;
@@ -1678,9 +1693,6 @@ export function claimLeader(
   // Taking over from an active Leader is a timed request they can decline
   if (!isMod && state.leaderId) return requestLeader(state, actor, now);
   const participant = findRoomUser(state, actor.id) ?? findVerifiedTwin(state, actor);
-  if (!isMod && !participant) {
-    return { ok: false, error: LEADER_CLAIM_JOIN_ERROR };
-  }
   const claimant = participant ? { ...participant } : actor;
   const displayName = claimant.ign || claimant.name;
   if (state.leaderId === claimant.id && state.leaderName === displayName) {
@@ -1719,13 +1731,15 @@ export function leaderClaimBlocker(state: RoomState, actor: LeaderActor, now: nu
   const id = actorUserId(actor);
   if (isRoomLeader(state, actor)) return LEADER_CLAIM_ALREADY_LEADER_ERROR;
   const participant = findRoomUser(state, id) ?? findVerifiedTwin(state, actor);
-  if (!participant) return LEADER_CLAIM_JOIN_ERROR;
+  const claimantId = participant ? participant.id : id;
   if (state.leaderClaimCooldownUntil && now < state.leaderClaimCooldownUntil) {
     return LEADER_CLAIM_COOLDOWN_ERROR;
   }
   const claim = state.pendingLeaderClaim;
   if (claim && claim.expiresAt > now) {
-    return claim.requester.id === participant.id ? LEADER_CLAIM_OWN_PENDING_ERROR : LEADER_CLAIM_PENDING_ERROR;
+    const isOwn =
+      claim.requester.id === claimantId || sameVerifiedUser(claim.requester, actor, state.world);
+    return isOwn ? LEADER_CLAIM_OWN_PENDING_ERROR : LEADER_CLAIM_PENDING_ERROR;
   }
   return null;
 }
@@ -1761,7 +1775,8 @@ export function cancelLeaderClaim(
   const keeps = canManageRoom(state, actor, isMod);
   const requesterMatch =
     claim.requester.id === actorUserId(actor) ||
-    findVerifiedTwin(state, actor)?.id === claim.requester.id;
+    findVerifiedTwin(state, actor)?.id === claim.requester.id ||
+    sameVerifiedUser(claim.requester, actor, state.world);
   if (!keeps && !requesterMatch) {
     return { ok: false, error: LEADER_CLAIM_CANCEL_FORBIDDEN_ERROR };
   }
@@ -1790,15 +1805,11 @@ export function expirePendingLeaderClaim(
   }
   const next = cloneState(state);
   next.pendingLeaderClaim = null;
-  const entry = findRoomUser(next, claim.requester.id);
-  if (!entry) {
-    bumpRevision(next, now, false);
-    return { state: next, changed: true, visualChanged: false };
-  }
-  setLeader(next, entry);
+  const winner = findRoomUser(next, claim.requester.id) ?? claim.requester;
+  setLeader(next, winner);
   next.leaderClaimCooldownUntil = null;
   bumpRevision(next, now, true);
-  recordRecentPlayer(next, next.leader ?? entry);
+  recordRecentPlayer(next, next.leader ?? winner);
   return { state: next, changed: true, visualChanged: true };
 }
 
