@@ -303,15 +303,7 @@ function renderBoard(
   const nextOpeningAt = leaveTimes.length ? Math.floor(Math.min(...leaveTimes) / 1000) : null;
   const nextOpening =
     nextOpeningAt != null ? ` · next opening <t:${nextOpeningAt}:t> (<t:${nextOpeningAt}:R>)` : "";
-  // Angle brackets stop Discord from unfurling a link preview
   const containerChildren: DiscordComponent[] = [];
-  if (state.webCode) {
-    containerChildren.push({
-      type: 10, // TextDisplay — keep only the shareable web link above the map image
-      content: `🌐 <${buildWebRoomUrl(state.webCode)}>`
-    });
-  }
-
   const attachments: Array<{ id: string | number; filename?: string }> = [];
   if (opts.attachmentFilename) {
     attachments.push({ id: 0, filename: opts.attachmentFilename });
@@ -351,12 +343,14 @@ function renderBoard(
   // Keep worst-case 8-open-spot custom boards safely within Discord's 40-component cap
   const includeDividers = interactiveSpotRows < 7;
 
-  if (includeDividers) {
+  if (includeDividers && containerChildren.length > 0) {
     containerChildren.push({ type: 14, divider: true, spacing: 1 }); // Separator
   }
 
+  // Angle brackets stop Discord from unfurling a link preview
   const boardInfo = [
     `## ${state.mapName} · Ch. ${state.ch} · ${state.world}`,
+    ...(state.webCode ? [`🌐 <${buildWebRoomUrl(state.webCode)}>`] : []),
     `${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening}`,
     `👑 Leader: ${leaderDisplay}`
   ];
