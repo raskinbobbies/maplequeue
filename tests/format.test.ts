@@ -840,7 +840,7 @@ describe("board header Web room link", () => {
     expect(children[0]!.type).toBe(10);
     expect(children[1]!.type).toBe(12);
     const belowImage = JSON.stringify(children.slice(2));
-    expect(belowImage).toContain("## Perilous Descent III");
+    expect(belowImage).toContain("## Perilous Descent III · Ch. 1 · Windia");
     expect(belowImage).toContain("👑 Leader:");
   });
 
