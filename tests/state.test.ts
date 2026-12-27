@@ -1633,5 +1633,30 @@ describe("leader queuing an already-seated player for another spot", () => {
     const offeredBob = mustOk(offerSpot(offerWaiter, 0, "1", false, T + 20));
     const savedOnOffer = mustOk(updateQueuePreference(offeredBob, "2", undefined, T + 30, 120));
     expect(savedOnOffer.spots[0]?.pendingOffer?.trainMinutes).toBe(120);
+
+    // 7. Stale keepSeat drag rejects if player is no longer seated (never cancels offer or overwrites queue prefs)
+    expect(moveToQueue(offeredBob, "2", [1], "1", false, T + 40, { keepSeat: true, mergePrefs: true }).ok).toBe(false);
+    expect(moveToQueue(offerWaiter, "2", [1], "1", false, T + 40, { keepSeat: true, mergePrefs: true }).ok).toBe(false);
+
+    // 8. Direct seated move onto an offered spot preserves pendingOffer.trainMinutes when leavingAt is unset
+    let seatedOffer = seatCreator(makeRoom(T), T); // BabyMilo on spot 0
+    seatedOffer = mustOk(joinQueue(seatedOffer, u("1", "BabyMilo"), T + 10, [1], 90));
+    seatedOffer = mustOk(offerSpot(seatedOffer, 1, "1", false, T + 20));
+    const directMoved = mustOk(seatOrMoveUser(seatedOffer, "1", 1, "1", false, T + 30));
+    expect(directMoved.spots[1]?.leavingAt).toBe(T + 30 + 90 * 60_000);
+
+    // 9. On a 2-spot custom map, an explicit single-spot queue choice does not auto-set anyOtherSpot
+    const twoSpot = seatCreator(
+      createRoom({
+        roomId: "r2", guildId: "g1", channelId: "c1", mapSlug: "custom", mapName: "Custom 2",
+        shortName: "C2", ch: 1, world: "Windia",
+        spots: [{ label: "A", x: 0.2, y: 0.2 }, { label: "B", x: 0.8, y: 0.8 }],
+        creator: u("1", "BabyMilo"), now: T
+      }),
+      T
+    );
+    const twoSpotQueued = mustOk(moveToQueue(twoSpot, "1", [1], "1", false, T + 10, { keepSeat: true, mergePrefs: true }));
+    expect(twoSpotQueued.queue[0]?.preferredSpots).toEqual([1]);
+    expect(twoSpotQueued.queue[0]?.anyOtherSpot).toBeUndefined();
   });
 });

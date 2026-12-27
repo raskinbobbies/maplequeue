@@ -1352,6 +1352,12 @@ export function seatOrMoveUser(
     }
     const displacedSeatedAt = dest.seatedAt;
     const displacedLeavingAt = dest.leavingAt ?? null;
+    const destOfferPlanned =
+      dest.pendingOffer?.user.id === targetUserId ? (dest.pendingOffer.trainMinutes ?? null) : null;
+    const displacedOfferPlanned =
+      displaced && fromSpot.pendingOffer?.user.id === displaced.id
+        ? (fromSpot.pendingOffer.trainMinutes ?? null)
+        : null;
     const reason = displaced ? "swapped" : "moved";
     recordSpotStint(next, fromSpot, now, reason);
     recordSpotStint(next, dest, now, reason);
@@ -1364,14 +1370,14 @@ export function seatOrMoveUser(
     fromSpot.occupant = displaced;
     fromSpot.seatedAt = displacedSeatedAt;
     fromSpot.leavingAt = displacedLeavingAt;
-    const destPlanned = dropLandedWaiter(next, targetUserId, dest.index);
+    const destPlanned = dropLandedWaiter(next, targetUserId, dest.index) ?? destOfferPlanned;
     if (dest.leavingAt == null && destPlanned) {
       dest.leavingAt = now + destPlanned * 60_000;
     }
     if (displaced) {
       // The swap partner may have been offered the very spot they now stand on
       if (fromSpot.pendingOffer?.user.id === displaced.id) fromSpot.pendingOffer = null;
-      const displacedPlanned = dropLandedWaiter(next, displaced.id, fromSpot.index);
+      const displacedPlanned = dropLandedWaiter(next, displaced.id, fromSpot.index) ?? displacedOfferPlanned;
       if (fromSpot.leavingAt == null && displacedPlanned) {
         fromSpot.leavingAt = now + displacedPlanned * 60_000;
       }
@@ -1472,6 +1478,9 @@ export function moveToQueue(
   if (queueOnly && (seated || offered)) {
     return { ok: false, error: "That player is already seated or has an active offer — check the roster." };
   }
+  if (keepSeat && !seated) {
+    return { ok: false, error: "That player is no longer seated — check the roster." };
+  }
 
   if (keepSeat && seated && seated.occupant) {
     if (offered) {
@@ -1487,7 +1496,7 @@ export function moveToQueue(
     const reqWanted = queuePrefsFor(next, seated.occupant.id, preferredSpots);
     if (!("prefs" in reqWanted)) return reqWanted;
     let finalPrefs = reqWanted.prefs;
-    let finalAnyOther = reqWanted.anyOther || finalPrefs.length >= next.spots.length - 1;
+    let finalAnyOther = reqWanted.anyOther;
     if (mergePrefs && existing !== -1) {
       const prevEntry = next.queue[existing]!;
       const prevPrefs = prevEntry.preferredSpots ?? [];
@@ -1499,7 +1508,7 @@ export function moveToQueue(
           .filter((i) => i !== seated.index)
           .sort((a, b) => a - b);
         finalPrefs = merged;
-        finalAnyOther = reqWanted.anyOther || merged.length >= next.spots.length - 1;
+        finalAnyOther = reqWanted.anyOther || (merged.length > 1 && merged.length >= next.spots.length - 1);
       }
     }
     const rank = existing === -1 ? next.queue.length : existing;
@@ -1659,7 +1668,7 @@ export function addGuestPlayer(
     if (!("prefs" in reqWanted)) return reqWanted;
 
     let finalPrefs = reqWanted.prefs;
-    let finalAnyOther = reqWanted.anyOther || finalPrefs.length >= next.spots.length - 1;
+    let finalAnyOther = reqWanted.anyOther;
     if (ownQIdx !== -1) {
       const existingEntry = next.queue[ownQIdx]!;
       const existingPrefs = existingEntry.preferredSpots ?? [];
@@ -1679,7 +1688,7 @@ export function addGuestPlayer(
         ? next.spots.filter((s) => s.index !== alreadySeated.index).map((s) => s.index)
         : [...new Set([...existingPrefs, ...reqWanted.prefs])].filter((i) => i !== alreadySeated.index).sort((a, b) => a - b);
       finalPrefs = merged;
-      finalAnyOther = reqWanted.anyOther || merged.length >= next.spots.length - 1;
+      finalAnyOther = reqWanted.anyOther || (merged.length > 1 && merged.length >= next.spots.length - 1);
     }
 
     const beforeVis = visibleQueueSignature(next);
