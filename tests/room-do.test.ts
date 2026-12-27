@@ -1726,3 +1726,87 @@ describe("MapRoomDO scoped leave", () => {
     expect(state.spots[0]!.occupant?.id).toBe("web_lead");
   });
 });
+
+describe("MapRoomDO sync-loop completion race", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("drains an edit whose recovery alarm completes while runDiscordSyncLoop is resolving", async () => {
+    let patches = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes("/messages?limit=1")) return Response.json([{ id: "board-1" }]);
+        if (init?.method === "POST") return galleryMessageResponse("board-1", "gal-1", "map-r1.png");
+        if (init?.method === "PATCH") {
+          patches += 1;
+          return galleryMessageResponse("board-1", "gal-1", "map-r1.png");
+        }
+        return new Response(null, { status: 204 });
+      })
+    );
+
+    const mock = makeMockDOState();
+    const origSetAlarm = mock.ctx.storage.setAlarm.bind(mock.ctx.storage);
+    const alarmResolvers: Array<() => void> = [];
+    let holdAlarms = false;
+    let onNextAlarm: (() => void) | null = null;
+    mock.ctx.storage.setAlarm = (async (ts: number) => {
+      await origSetAlarm(ts);
+      if (holdAlarms) {
+        const p = new Promise<void>((resolve) => alarmResolvers.push(resolve));
+        const notify = onNextAlarm;
+        onNextAlarm = null;
+        notify?.();
+        await p;
+      }
+    }) as typeof mock.ctx.storage.setAlarm;
+
+    const roomDo = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "tok" } as Env);
+    const preset = resolvePreset("sleepy3")!;
+    const leader = { id: "123456789012345678", name: "BabyMilo", avatar: null };
+    await sendCmd(roomDo, {
+      type: "open", interactionId: "o", roomId: "r1", guildId: "g1", channelId: "c1",
+      mapSlug: preset.slug, mapName: preset.name, shortName: preset.shortName, ch: 1, world: "Windia",
+      spots: preset.spots, creator: leader
+    });
+    await mock.flushBackground();
+    patches = 0;
+
+    // Start an alarm-triggered sync with no due edits, pausing at its final rescheduleAlarm()
+    holdAlarms = true;
+    const idleAlarmReached = new Promise<void>((resolve) => {
+      onNextAlarm = resolve;
+    });
+    const idleSync = roomDo.alarm();
+    await idleAlarmReached;
+    expect(alarmResolvers).toHaveLength(1);
+
+    // Queue a new board edit while the idle sync is awaiting its final setAlarm
+    const joinAlarmReached = new Promise<void>((resolve) => {
+      onNextAlarm = resolve;
+    });
+    const joinRes = await sendCmd(roomDo, {
+      type: "join", interactionId: "j1", roomId: "r1",
+      actor: { id: "u2", name: "Joiner", avatar: null }
+    });
+    expect(joinRes.ok).toBe(true);
+    await joinAlarmReached;
+    expect(alarmResolvers).toHaveLength(2);
+
+    // Release both alarms in the same turn so armRecoveryAndSync calls triggerSync()
+    // during the microtask between runDiscordSyncLoop resolving and finally clearing syncInFlight
+    holdAlarms = false;
+    const [resolveIdleAlarm, resolveJoinAlarm] = alarmResolvers;
+    resolveIdleAlarm!();
+    resolveJoinAlarm!();
+
+    await idleSync;
+    await mock.flushBackground();
+
+    expect(patches).toBe(1);
+    expect(mock.getPending()).toHaveLength(0);
+  });
+});
