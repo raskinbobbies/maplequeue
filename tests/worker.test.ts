@@ -1465,7 +1465,7 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     });
     expect(JSON.stringify((await press("manage", undefined, "u99")).data)).toContain("Join this map queue first");
     const offer = await press("manage", undefined, "u2");
-    expect(JSON.stringify(offer.data.components)).toContain("👑 Request Leadership (60s)");
+    expect(JSON.stringify(offer.data.components)).toContain("👑 Request Leadership (3m)");
     expect((await press("claim_leader", undefined, "u2")).data.content).toContain("Requested Party Leader");
     expect((await state()).pendingLeaderClaim?.requester.id).toBe("u2");
     expect(JSON.stringify((await press("manage", undefined, "u2")).data.components)).toContain("✋ Cancel Request");

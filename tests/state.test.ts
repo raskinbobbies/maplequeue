@@ -691,9 +691,12 @@ describe("AFK Leader takeover", () => {
     expect(done.state.recentPlayers?.[0]?.id).toBe("2");
   });
 
-  it("lets queued participants request even while platforms are occupied, but blocks outsiders and the current Leader", () => {
+  it("lets queued participants request even while platforms are occupied and transfers after 3m, but blocks outsiders and the current Leader", () => {
     const queuedReq = mustOk(claimLeader(trio(), player("3", "Three"), false, T));
     expect(queuedReq.pendingLeaderClaim?.requester.id).toBe("3");
+    const transferred = expirePendingLeaderClaim(queuedReq, T + LEADER_CLAIM_TTL_MS);
+    expect(transferred.changed).toBe(true);
+    expect(transferred.state.leaderId).toBe("3");
     expect(claimLeader(trio(), player("9", "Outsider"), false, T)).toEqual({
       ok: false,
       error: "Join this map queue first, then claim Party Leader."
@@ -922,7 +925,7 @@ describe("revocation, departures and takeover eligibility", () => {
     expect(recent(room, "web_fake")).toBeUndefined();
   });
 
-  it("drops a claim whose offer expired, and one whose requester lost eligibility", () => {
+  it("drops a claim whose offer expired, while transferring a queued claim even if someone else sits down", () => {
     let room = mustOk(joinQueue(makeRoom(T), player("2", "Two"), T));
     room.spots[0]!.occupant = null;
     const offered = structuredClone(room);
@@ -931,11 +934,11 @@ describe("revocation, departures and takeover eligibility", () => {
     const claimed = mustOk(claimLeader(offered, player("2", "Two"), false, T));
     expect(expirePendingOffers(claimed, T + 10)?.pendingLeaderClaim).toBeNull();
 
-    // Requested from the waitlist of an empty map, then someone else sat down
+    // Requested from the waitlist, then someone else sat down: still transfers cleanly
     const waiting = mustOk(claimLeader(room, player("2", "Two"), false, T));
     waiting.spots[0]!.occupant = player("3", "Three");
     const done = expirePendingLeaderClaim(waiting, T + LEADER_CLAIM_TTL_MS);
-    expect(done.state.leaderId).toBe("1");
+    expect(done.state.leaderId).toBe("2");
     expect(done.state.pendingLeaderClaim).toBeNull();
   });
 

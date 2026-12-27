@@ -1391,7 +1391,7 @@ describe("web AFK Leader takeover and pass by IGN", () => {
     // A queued player can request Leadership even while the Leader is seated
     const queuedAsk = await room.act({ action: "claim_leader" }, bravo.headers);
     expect(queuedAsk.status).toBe(200);
-    expect(queuedAsk.body.reply).toMatch(/transfers in ~(59|60)s unless/);
+    expect(queuedAsk.body.reply).toMatch(/transfers in ~(179|180)s unless/);
     expect(queuedAsk.body.state.pendingLeaderClaim.requester.id).toBe(bravo.id);
     expect((await room.act({ action: "claim_leader" }, bravo.headers)).status).toBe(409);
     expect((await room.act({ action: "cancel_leader_claim" }, charlie.headers)).status).toBe(403);
@@ -2256,6 +2256,21 @@ describe("direct Web entry into Discord-opened rooms", () => {
     await flushPings();
     expect(posted.join("\n")).toContain(`<@${MEMBER}> your spot is up`);
     expect(posted.join("\n")).not.toContain("<@web_");
+  });
+
+  it("pings the Leader in Discord when someone requests Leadership", async () => {
+    const { api, discordSession, posted, flushPings } = await setup();
+    const web = await api({ action: "join", actor: { id: "web_req", ign: "Requester" } });
+    const asked = await api(
+      { action: "claim_leader" },
+      { Authorization: `Bearer ${web.body.sessionToken}` }
+    );
+    expect(asked.body.ok).toBe(true);
+    await flushPings();
+    expect(posted.join("\n")).toContain(`<@${LEADER}> — **Requester** requested Party Leadership`);
+    // Cancelling cleans up and does not re-send
+    const leader = await discordSession(LEADER, "Alpha");
+    expect((await api({ action: "cancel_leader_claim" }, leader)).body.ok).toBe(true);
   });
 
   it("hands an occupied spot to a Web player once they claim the pre-offer", async () => {

@@ -98,7 +98,11 @@ function makeMockDOState(
       // Directory claim renewal is exercised against real SQLite in room-code.test.ts
       if (q.includes("DIRECTORY_CLAIM")) return { toArray: () => [] };
       // Offer expiry pings are exercised against real SQLite in offer-expiry.test.ts
-      if (q.includes("PENDING_EXPIRY_PINGS") || q.includes("PENDING_DELETES")) {
+      if (
+        q.includes("PENDING_EXPIRY_PINGS") ||
+        q.includes("PENDING_LEADER_PINGS") ||
+        q.includes("PENDING_DELETES")
+      ) {
         return { toArray: () => [] };
       }
       if (q.startsWith("PRAGMA TABLE_INFO(PENDING_EDITS)")) {
@@ -1400,9 +1404,9 @@ describe("MapRoomDO Leader takeover alarm", () => {
       actor: { id: "web_two", name: "Two", ign: "Two", avatar: null }
     });
     expect(asked.ok).toBe(true);
-    expect(alarms.at(-1)).toBe(1_060_000);
+    expect(alarms.at(-1)).toBe(1_180_000);
 
-    vi.setSystemTime(1_060_000);
+    vi.setSystemTime(1_180_000);
     await room.alarm();
     const after = (await (await room.fetch(new Request("https://room.internal/state"))).json()) as { state: RoomState };
     expect(after.state.leaderId).toBe("web_two");

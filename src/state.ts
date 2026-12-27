@@ -1791,10 +1791,7 @@ export function expirePendingLeaderClaim(
   const next = cloneState(state);
   next.pendingLeaderClaim = null;
   const entry = findRoomUser(next, claim.requester.id);
-  const stillEligible =
-    !next.spots.some((s) => s.occupant) ||
-    next.spots.some((s) => s.occupant?.id === claim.requester.id);
-  if (!entry || !stillEligible) {
+  if (!entry) {
     bumpRevision(next, now, false);
     return { state: next, changed: true, visualChanged: false };
   }

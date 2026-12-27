@@ -363,6 +363,16 @@ type PendingPingRow = {
   attempts: number;
 };
 
+type PendingLeaderPingRow = {
+  id: string;
+  channel_id: string;
+  room_id: string;
+  requested_at: number;
+  expires_at: number;
+  next_retry_at: number;
+  attempts: number;
+};
+
 type PendingExpiryPingRow = {
   id: string;
   channel_id: string;
@@ -510,6 +520,15 @@ export class MapRoomDO extends DurableObject<Env> {
           spot_index INTEGER NOT NULL,
           offered_name TEXT NOT NULL,
           offered_user_id TEXT,
+          expires_at INTEGER NOT NULL,
+          next_retry_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_leader_pings (
+          id TEXT PRIMARY KEY,
+          channel_id TEXT NOT NULL,
+          room_id TEXT NOT NULL,
+          requested_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL,
           next_retry_at INTEGER NOT NULL,
           attempts INTEGER NOT NULL
@@ -902,6 +921,121 @@ export class MapRoomDO extends DurableObject<Env> {
     );
   }
 
+  /** Queues a Discord channel ping to alert the current Leader of a Leadership request. */
+  private enqueueLeaderClaimPing(state: RoomState, now: number): void {
+    const claim = state.pendingLeaderClaim;
+    const { channelId, messageId, roomId } = state;
+    if (!claim || !messageId || !channelId || channelId === "web") return;
+    // Doubles as the Discord nonce, capped at 25 characters
+    const id = `l${claim.requestedAt.toString(36)}-${roomId.slice(-8)}`;
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO pending_leader_pings
+       (id, channel_id, room_id, requested_at, expires_at, next_retry_at, attempts)
+       VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      id,
+      channelId,
+      roomId,
+      claim.requestedAt,
+      claim.expiresAt,
+      Math.max(now, this.getBlockedUntil())
+    );
+  }
+
+  private async flushLeaderClaimPings(stickyRepostRooms: Set<string>): Promise<void> {
+    const due = this.ctx.storage.sql
+      .exec<PendingLeaderPingRow>(
+        "SELECT id, channel_id, room_id, requested_at, expires_at, next_retry_at, attempts FROM pending_leader_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
+        Date.now()
+      )
+      .toArray();
+    const drop = (id: string) =>
+      this.ctx.storage.sql.exec("DELETE FROM pending_leader_pings WHERE id = ?", id);
+
+    for (const ping of due) {
+      if (Date.now() < this.getBlockedUntil()) return;
+      const send = async (): Promise<{ messageId: string; deleteAt: number } | null> => {
+        const latest = this.loadState();
+        const claim = latest?.pendingLeaderClaim;
+        if (
+          Date.now() >= ping.expires_at ||
+          latest?.roomId !== ping.room_id ||
+          latest.status !== "active" ||
+          !latest.leaderId ||
+          !claim ||
+          claim.requestedAt !== ping.requested_at ||
+          Date.now() >= claim.expiresAt
+        ) {
+          return null;
+        }
+        const leaderRef: UserRef = latest.leader ?? {
+          id: latest.leaderId,
+          name: latest.leaderName || "Leader",
+          ign: latest.leaderName || null,
+          avatar: null
+        };
+        const mentionId = await this.resolveDiscordMentionId(latest.guildId, latest.world, leaderRef);
+        const leaderName = latest.leader?.ign || latest.leader?.name || latest.leaderName || "";
+        const leaderText = mentionId
+          ? `<@${mentionId}>`
+          : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
+        const requesterName =
+          sanitizeLabel(claim.requester.ign || claim.requester.name, 32) || "Player";
+        const content = `👑 ${leaderText} — **${requesterName}** requested Party Leadership on **${latest.mapName} (Ch. ${latest.ch})**! Transfers <t:${Math.floor(claim.expiresAt / 1000)}:R> unless you click **✋ Keep Leader**.`;
+        const messageId = await this.discord.sendNotice(
+          ping.channel_id,
+          content,
+          mentionId ? [mentionId] : [],
+          ping.id
+        );
+        return { messageId, deleteAt: Math.max(Date.now() + 60_000, claim.expiresAt + 60_000) };
+      };
+      try {
+        const sent = await this.withUnarchive(ping.channel_id, send);
+        if (sent === null) {
+          drop(ping.id);
+          continue;
+        }
+        this.ctx.storage.transactionSync(() => {
+          drop(ping.id);
+          this.ctx.storage.sql.exec(
+            "INSERT OR IGNORE INTO pending_deletes (message_id, channel_id, next_retry_at) VALUES (?, ?, ?)",
+            sent.messageId,
+            ping.channel_id,
+            sent.deleteAt
+          );
+        });
+        stickyRepostRooms.add(ping.room_id);
+        this.lastBoardActivityAt = 0;
+      } catch (err) {
+        const status = err instanceof DiscordApiError ? err.status : 0;
+        if (err instanceof DiscordApiError && status === 429) {
+          const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
+          this.ctx.storage.transactionSync(() => {
+            this.setBlockedUntil(retryAt);
+            this.ctx.storage.sql.exec(
+              "UPDATE pending_leader_pings SET next_retry_at = ? WHERE id = ?",
+              retryAt,
+              ping.id
+            );
+          });
+          return;
+        }
+        if ((status >= 400 && status < 500) || ping.attempts + 1 >= MAX_SYNC_ATTEMPTS) {
+          drop(ping.id);
+          console.error("Dropping leader claim ping:", err);
+          continue;
+        }
+        const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
+        this.ctx.storage.sql.exec(
+          "UPDATE pending_leader_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
+          Date.now() + delayMs,
+          ping.attempts + 1,
+          ping.id
+        );
+      }
+    }
+  }
+
   /** Queues a Leader notice for each offer on `before` that just expired, since nothing re-offers it. */
   private enqueueExpiryPings(before: RoomState, after: RoomState, now: number): void {
     const { channelId, messageId, roomId } = after;
@@ -1116,6 +1250,11 @@ export class MapRoomDO extends DurableObject<Env> {
         "SELECT next_retry_at FROM pending_expiry_pings ORDER BY next_retry_at ASC LIMIT 1"
       )
       .toArray();
+    const lRows = this.ctx.storage.sql
+      .exec<{ next_retry_at: number }>(
+        "SELECT next_retry_at FROM pending_leader_pings ORDER BY next_retry_at ASC LIMIT 1"
+      )
+      .toArray();
     const dRows = this.ctx.storage.sql
       .exec<{ next_retry_at: number }>(
         "SELECT next_retry_at FROM pending_deletes ORDER BY next_retry_at ASC LIMIT 1"
@@ -1123,6 +1262,7 @@ export class MapRoomDO extends DurableObject<Env> {
       .toArray();
     const candidates: number[] = [];
     if (xRows[0]) candidates.push(xRows[0].next_retry_at);
+    if (lRows[0]) candidates.push(lRows[0].next_retry_at);
     if (dRows[0]) candidates.push(dRows[0].next_retry_at);
     if (eRows[0]) candidates.push(eRows[0].next_retry_at);
     if (pRows[0]) candidates.push(pRows[0].next_retry_at);
@@ -1457,6 +1597,10 @@ export class MapRoomDO extends DurableObject<Env> {
                 ping.id
               );
             }
+          }
+
+          if (!hitRateLimit) {
+            await this.flushLeaderClaimPings(stickyRepostRooms);
           }
 
           if (!hitRateLimit) {
@@ -3255,6 +3399,9 @@ export class MapRoomDO extends DurableObject<Env> {
         this.enqueueBoardEdit(outcome.state, now);
         if (outcome.promoted) {
           this.enqueuePromotionPing(cmd.interactionId, outcome.state, outcome.promoted, now);
+        }
+        if (!current.pendingLeaderClaim && outcome.state.pendingLeaderClaim) {
+          this.enqueueLeaderClaimPing(outcome.state, now);
         }
       }
       this.recordSeen(cmd.interactionId, res, now);
