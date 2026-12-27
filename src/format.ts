@@ -4,6 +4,7 @@ import {
   LEADER_CLAIM_COOLDOWN_ERROR,
   leaderClaimBlocker,
   formatLeavingIn,
+  formatTrainDuration,
   isLeaderPlayer,
   isRoomLeader,
   opaqueRoomUserId,
@@ -13,7 +14,8 @@ import type { MapPreset, RoomState, Spot } from "./types.ts";
 import {
   DISCORD_EPHEMERAL,
   DISCORD_IS_COMPONENTS_V2,
-  ETA_PRESET_MINUTES
+  ETA_PRESET_MINUTES,
+  TRAIN_DURATION_PRESETS
 } from "./types.ts";
 import { buildCustomId, isGuestUserId, sanitizeNote, truncateCodePoints } from "./discord-security.ts";
 import { formatSpotsForEditor, MAP_PRESETS } from "./presets.ts";
@@ -108,11 +110,10 @@ export function buildQueuePreferencePayload(
   components: DiscordComponent[];
 } {
   const own = userId ? state.spots.find((s) => s.occupant?.id === userId) : undefined;
+  const qEntry = userId ? state.queue.find((q) => q.user.id === userId) : undefined;
   const others = state.spots.filter((s) => s !== own);
   const chosen = new Set(currentPrefs ?? []);
-  const anyChosen = own
-    ? Boolean(state.queue.find((q) => q.user.id === userId)?.anyOtherSpot)
-    : chosen.size === 0;
+  const anyChosen = own ? Boolean(qEntry?.anyOtherSpot) : chosen.size === 0;
   const prefSet = anyChosen ? new Set<number>() : chosen;
   const options: Array<{ label: string; value: string; description: string; default?: boolean }> = [
     {
@@ -142,6 +143,22 @@ export function buildQueuePreferencePayload(
     }))
   ];
 
+  const currentTrain = qEntry?.trainMinutes ?? null;
+  const trainOptions: Array<{ label: string; value: string; description: string; default?: boolean }> = [
+    {
+      label: "Not sure / Skip",
+      value: "none",
+      description: "Leave planned training duration unset",
+      default: currentTrain === null
+    },
+    ...TRAIN_DURATION_PRESETS.map((mins) => ({
+      label: formatTrainDuration(mins),
+      value: String(mins),
+      description: `Plan to train for about ${formatTrainDuration(mins).slice(1)}`,
+      default: currentTrain === mins
+    }))
+  ];
+
   const rows: DiscordComponent[] = [
     {
       type: 1,
@@ -153,6 +170,19 @@ export function buildQueuePreferencePayload(
           min_values: 1,
           max_values: options.length,
           options
+        }
+      ]
+    },
+    {
+      type: 1,
+      components: [
+        {
+          type: 3, // StringSelect (single-select)
+          custom_id: buildCustomId(state.roomId, "qtrain"),
+          placeholder: "Optional: How long do you want to train?",
+          min_values: 1,
+          max_values: 1,
+          options: trainOptions
         }
       ]
     }
@@ -344,9 +374,10 @@ function renderBoard(
   });
 
   const waiterLine = (rank: number, entry: RoomState["queue"][number]): string => {
+    const train = entry.trainMinutes ? ` · ${formatTrainDuration(entry.trainMinutes)}` : "";
     const since =
       state.status === "active" ? ` · <t:${Math.floor(entry.joinedAt / 1000)}:R>` : "";
-    return `\`#${rank}\` ${formatBoardUser(entry.user)}${since}`;
+    return `\`#${rank}\` ${formatBoardUser(entry.user)}${train}${since}`;
   };
   const ranked = state.queue.map((entry, i) => ({ entry, rank: i + 1 }));
   const anyWaiters = ranked.filter((w) => !w.entry.preferredSpots?.length);
@@ -619,9 +650,10 @@ function listRoomPlayers(state: RoomState) {
     }
   }
   state.queue.forEach((q, i) => {
+    const train = q.trainMinutes ? ` · ${formatTrainDuration(q.trainMinutes)}` : "";
     players.push({
       user: q.user,
-      where: `Waitlist #${i + 1} · Wants: ${formatPreferredSpots(q.preferredSpots, state.spots)}`
+      where: `Waitlist #${i + 1} · Wants: ${formatPreferredSpots(q.preferredSpots, state.spots)}${train}`
     });
   });
   const byId = new Map<string, (typeof players)[number]>();

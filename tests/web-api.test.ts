@@ -2401,3 +2401,61 @@ describe("web seated spot-hopping", () => {
     expect(left.body.state.spots[0].occupant.id).toBe(me);
   });
 });
+
+describe("web trainMinutes and queue reordering", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("persists trainMinutes on join/set_pref, validates bounds, and reorders waiters by opaque ID", async () => {
+    const env = { DISCORD_BOT_TOKEN: "secret" } as unknown as Env;
+    env.MAP_ROOMS = createRoomNamespace(env);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 404 })));
+    const api = async (path: string, body: unknown, headers: Record<string, string> = {}) => {
+      const res = await worker.fetch(
+        new Request(`https://queue.maplelounge.app/api/web/rooms${path}`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body)
+        }),
+        env
+      );
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const opened = await api("", { mapSlug: "pd3", ch: 1, world: "Windia", creator: { ign: "Alpha" } });
+    const action = `/${opened.body.code}/action`;
+    const leader = { Authorization: `Bearer ${opened.body.sessionToken}` };
+
+    const invalid = await api(action, { action: "join", actor: { id: "web_bad", ign: "Bad" }, trainMinutes: 9999 });
+    expect(invalid.status).toBe(400);
+
+    const p1 = await api(action, { action: "join", actor: { id: "web_b1", ign: "Bravo" }, preferredSpots: [0], trainMinutes: 90 });
+    expect(p1.status).toBe(200);
+    expect(p1.body.state.queue[0]).toMatchObject({ preferredSpots: [0], trainMinutes: 90 });
+    const p1Auth = { Authorization: `Bearer ${p1.body.sessionToken}` };
+
+    const updated = await api(action, { action: "set_pref", trainMinutes: 180 }, p1Auth);
+    expect(updated.status).toBe(200);
+    expect(updated.body.state.queue[0]).toMatchObject({ preferredSpots: [0], trainMinutes: 180 });
+
+    const p2 = await api(action, { action: "join", actor: { id: "web_c2", ign: "Charlie" }, preferredSpots: [0] });
+    expect(p2.status).toBe(200);
+    const bravoId = p2.body.state.queue[0].user.id;
+    const charlieId = p2.body.state.queue[1].user.id;
+
+    // Non-leader cannot reorder
+    const denied = await api(
+      action,
+      { action: "reorder_queue", targetUserId: charlieId, anchorUserId: bravoId, position: "before" },
+      p1Auth
+    );
+    expect(denied.body.ok).toBe(false);
+
+    // Leader reorders Charlie before Bravo
+    const reordered = await api(
+      action,
+      { action: "reorder_queue", targetUserId: charlieId, anchorUserId: bravoId, position: "before" },
+      leader
+    );
+    expect(reordered.status).toBe(200);
+    expect(reordered.body.state.queue.map((q: any) => q.user.ign)).toEqual(["Charlie", "Bravo"]);
+  });
+});

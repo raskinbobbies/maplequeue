@@ -35,6 +35,8 @@ export interface PendingOffer {
   user: UserRef;
   offeredAt: number;
   expiresAt: number;
+  /** Optional planned training duration carried from the queue entry (minutes). */
+  trainMinutes?: number | null;
 }
 
 export interface Spot {
@@ -79,6 +81,8 @@ export interface QueueEntry {
   preferredSpots?: number[];
   /** A seated player asked for "Any other spot"; `preferredSpots` lists what that means now. */
   anyOtherSpot?: boolean;
+  /** Optional planned training duration in minutes; pre-fills leavingAt when seated. */
+  trainMinutes?: number | null;
 }
 
 export interface RoomState {
@@ -164,6 +168,7 @@ export const MAX_SPOT_HISTORY = 100;
 export const OPENING_TIMEOUT_MS = 45 * 1000;
 export const MAX_ETA_MINUTES = 720;
 export const ETA_PRESET_MINUTES = [15, 30, 60, 120] as const;
+export const TRAIN_DURATION_PRESETS = [30, 60, 90, 120, 180, 240] as const;
 export const PING_TTL_MS = 10 * 60 * 1000;
 /** Discord only dedupes a message nonce for a few minutes, so a retry later than this could post twice. */
 export const EXPIRY_PING_MAX_AGE_MS = 2 * 60 * 1000;

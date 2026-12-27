@@ -201,6 +201,7 @@ const ACTIONS_NO_ARG = new Set([
   "join",
   "leave",
   "qpref",
+  "qtrain",
   "open_web",
   "manage",
   "manage_back",

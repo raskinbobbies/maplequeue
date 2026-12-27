@@ -90,7 +90,11 @@ function cloneState(state: RoomState): RoomState {
       ...s,
       occupant: s.occupant ? { ...s.occupant } : null,
       pendingOffer: s.pendingOffer
-        ? { ...s.pendingOffer, user: { ...s.pendingOffer.user } }
+        ? {
+            ...s.pendingOffer,
+            user: { ...s.pendingOffer.user },
+            ...(s.pendingOffer.trainMinutes ? { trainMinutes: s.pendingOffer.trainMinutes } : {})
+          }
         : null
     })),
     queue: state.queue.map((q) => ({
@@ -98,7 +102,8 @@ function cloneState(state: RoomState): RoomState {
       user: { ...q.user },
       ...(q.preferredSpots && q.preferredSpots.length > 0
         ? { preferredSpots: [...q.preferredSpots] }
-        : {})
+        : {}),
+      ...(q.trainMinutes ? { trainMinutes: q.trainMinutes } : {})
     })),
     ...(state.spotHistory ? { spotHistory: state.spotHistory.map((e) => ({ ...e })) } : {})
   };
@@ -136,6 +141,20 @@ function endAllStints(state: RoomState, now: number): void {
     spot.spotSeatedAt = null;
     spot.leavingAt = null;
   }
+}
+
+export function normalizeTrainMinutes(raw: number | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw === 0) return null;
+  if (Number.isInteger(raw) && raw >= 1 && raw <= MAX_ETA_MINUTES) return raw;
+  return null;
+}
+
+export function formatTrainDuration(minutes: number): string {
+  const total = Math.max(1, Math.round(minutes));
+  const hours = Math.floor(total / 60);
+  const mins = total % 60;
+  if (hours === 0) return `~${mins}m`;
+  return mins === 0 ? `~${hours}h` : `~${hours}h ${mins}m`;
 }
 
 export function normalizePreferredSpots(
@@ -648,7 +667,8 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
         ? {
             user: sanitizeWebUser(state, s.pendingOffer.user),
             offeredAt: s.pendingOffer.offeredAt,
-            expiresAt: s.pendingOffer.expiresAt
+            expiresAt: s.pendingOffer.expiresAt,
+            ...(s.pendingOffer.trainMinutes ? { trainMinutes: s.pendingOffer.trainMinutes } : {})
           }
         : null
     })),
@@ -658,7 +678,8 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
       ...(q.preferredSpots && q.preferredSpots.length > 0
         ? { preferredSpots: [...q.preferredSpots] }
         : {}),
-      ...(q.anyOtherSpot ? { anyOtherSpot: true } : {})
+      ...(q.anyOtherSpot ? { anyOtherSpot: true } : {}),
+      ...(q.trainMinutes ? { trainMinutes: q.trainMinutes } : {})
     })),
     spotHistory: (state.spotHistory ?? []).map((e) => ({
       ign: e.ign,
@@ -756,7 +777,8 @@ export function joinQueue(
   state: RoomState,
   rawUser: UserRef,
   now: number,
-  preferredSpots?: number[]
+  preferredSpots?: number[],
+  trainMinutes?: number | null
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -813,12 +835,14 @@ export function joinQueue(
   const wanted = queuePrefsFor(next, user.id, preferredSpots);
   if (!("prefs" in wanted)) return wanted;
   const prefs = wanted.prefs;
+  const train = normalizeTrainMinutes(trainMinutes);
   const beforeVis = visibleQueueSignature(next);
   next.queue.push({
     user,
     joinedAt: now,
     ...(prefs.length > 0 ? { preferredSpots: prefs } : {}),
-    ...(wanted.anyOther ? { anyOtherSpot: true } : {})
+    ...(wanted.anyOther ? { anyOtherSpot: true } : {}),
+    ...(train !== null ? { trainMinutes: train } : {})
   });
   if (
     !next.leaderId &&
@@ -830,11 +854,12 @@ export function joinQueue(
   recordRecentPlayer(next, user);
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
+  const trainNote = train !== null ? ` · ${formatTrainDuration(train)}` : "";
   return {
     ok: true,
     state: next,
     visualChanged,
-    reply: `Joined waitlist at **#${next.queue.length}** (${formatQueuePrefs(next, prefs, wanted.anyOther)}). The Party Leader will bump you when a spot opens.`
+    reply: `Joined waitlist at **#${next.queue.length}** (${formatQueuePrefs(next, prefs, wanted.anyOther)}${trainNote}). The Party Leader will bump you when a spot opens.`
   };
 }
 
@@ -916,8 +941,9 @@ export function adoptGuestSeat(
 export function updateQueuePreference(
   state: RoomState,
   userId: string,
-  preferredSpots: number[],
-  now: number
+  preferredSpots: number[] | undefined,
+  now: number,
+  trainMinutes?: number | null
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -927,35 +953,127 @@ export function updateQueuePreference(
     return { ok: false, error: "You are not currently in the waitlist." };
   }
   const next = cloneState(state);
-  const wanted = queuePrefsFor(next, userId, preferredSpots);
-  if (!("prefs" in wanted)) return wanted;
-  const prefs = wanted.prefs;
   const entry = next.queue[qIdx]!;
-  const prevKey = (entry.preferredSpots ?? []).join(",");
-  const nextKey = prefs.join(",");
-  if (prevKey === nextKey && Boolean(entry.anyOtherSpot) === wanted.anyOther) {
+  let prefsChanged = false;
+  let nextPrefs = entry.preferredSpots ?? [];
+  let nextAnyOther = Boolean(entry.anyOtherSpot);
+  if (preferredSpots !== undefined) {
+    const wanted = queuePrefsFor(next, userId, preferredSpots);
+    if (!("prefs" in wanted)) return wanted;
+    nextPrefs = wanted.prefs;
+    nextAnyOther = wanted.anyOther;
+    const prevKey = (entry.preferredSpots ?? []).join(",");
+    const nextKey = nextPrefs.join(",");
+    prefsChanged = prevKey !== nextKey || Boolean(entry.anyOtherSpot) !== nextAnyOther;
+  }
+  const prevTrain = entry.trainMinutes ?? null;
+  const nextTrain = trainMinutes === undefined ? prevTrain : normalizeTrainMinutes(trainMinutes);
+  const trainChanged = trainMinutes !== undefined && nextTrain !== prevTrain;
+
+  if (!prefsChanged && !trainChanged) {
+    if (preferredSpots === undefined && trainMinutes !== undefined) {
+      return {
+        ok: true,
+        state: next,
+        visualChanged: false,
+        reply:
+          nextTrain !== null
+            ? `Your planned training time is already set to **${formatTrainDuration(nextTrain)}**.`
+            : "Your planned training time is already unset."
+      };
+    }
     return {
       ok: true,
       state: next,
       visualChanged: false,
-      reply: `Your waitlist preference is already set to ${formatQueuePrefs(next, prefs, wanted.anyOther)}.`
+      reply: `Your waitlist preference is already set to ${formatQueuePrefs(next, nextPrefs, nextAnyOther)}.`
     };
   }
   const beforeVis = visibleQueueSignature(state);
-  if (prefs.length > 0) {
-    entry.preferredSpots = prefs;
-  } else {
-    delete entry.preferredSpots;
+  if (prefsChanged) {
+    if (nextPrefs.length > 0) {
+      entry.preferredSpots = nextPrefs;
+    } else {
+      delete entry.preferredSpots;
+    }
+    if (nextAnyOther) entry.anyOtherSpot = true;
+    else delete entry.anyOtherSpot;
   }
-  if (wanted.anyOther) entry.anyOtherSpot = true;
-  else delete entry.anyOtherSpot;
+  if (trainChanged) {
+    if (nextTrain !== null) entry.trainMinutes = nextTrain;
+    else delete entry.trainMinutes;
+  }
+  const visualChanged = beforeVis !== visibleQueueSignature(next);
+  bumpRevision(next, now, visualChanged);
+  if (!prefsChanged && trainChanged) {
+    return {
+      ok: true,
+      state: next,
+      visualChanged,
+      reply:
+        nextTrain !== null
+          ? `Updated your planned training time to **${formatTrainDuration(nextTrain)}** (still **#${qIdx + 1}** in queue).`
+          : `Cleared your planned training time (still **#${qIdx + 1}** in queue).`
+    };
+  }
+  const trainNote = trainChanged
+    ? nextTrain !== null
+      ? ` · ${formatTrainDuration(nextTrain)}`
+      : " · training time cleared"
+    : "";
+  return {
+    ok: true,
+    state: next,
+    visualChanged,
+    reply: `Updated your waitlist spot preference to ${formatQueuePrefs(next, nextPrefs, nextAnyOther)}${trainNote} (still **#${qIdx + 1}** in queue).`
+  };
+}
+
+export function reorderQueue(
+  state: RoomState,
+  targetUserId: string,
+  anchorUserId: string,
+  position: "before" | "after",
+  actorId: LeaderActor,
+  isMod: boolean,
+  now: number
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue is already closed." };
+  }
+  if (!canManageRoom(state, actorId, isMod)) {
+    return { ok: false, error: "Only the Party Leader or a Mod can reorder the waitlist." };
+  }
+  if (!targetUserId || !anchorUserId || targetUserId === anchorUserId) {
+    return { ok: false, error: "Pick a different waitlisted player to reorder around." };
+  }
+  const fromIdx = state.queue.findIndex((q) => q.user.id === targetUserId);
+  const anchorIdx = state.queue.findIndex((q) => q.user.id === anchorUserId);
+  if (fromIdx === -1 || anchorIdx === -1) {
+    return { ok: false, error: "That player is no longer in the waitlist." };
+  }
+  const next = cloneState(state);
+  const beforeVis = visibleQueueSignature(state);
+  const [moved] = next.queue.splice(fromIdx, 1);
+  if (!moved) return { ok: false, error: "That player is no longer in the waitlist." };
+  const destAnchor = next.queue.findIndex((q) => q.user.id === anchorUserId);
+  const insertAt = position === "after" ? destAnchor + 1 : destAnchor;
+  next.queue.splice(insertAt, 0, moved);
+  if (insertAt === fromIdx) {
+    return {
+      ok: true,
+      state: next,
+      visualChanged: false,
+      reply: `${formatUserMention(moved.user)} is already **#${fromIdx + 1}** in the waitlist.`
+    };
+  }
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
   return {
     ok: true,
     state: next,
     visualChanged,
-    reply: `Updated your waitlist spot preference to ${formatQueuePrefs(next, prefs, wanted.anyOther)} (still **#${qIdx + 1}** in queue).`
+    reply: `Moved ${formatUserMention(moved.user)} to **#${insertAt + 1}** in the waitlist.`
   };
 }
 
@@ -1026,7 +1144,7 @@ export function offerSpot(
     nextSpot.occupant = entry.user;
     nextSpot.seatedAt = now;
     nextSpot.spotSeatedAt = now;
-    nextSpot.leavingAt = null;
+    nextSpot.leavingAt = entry.trainMinutes ? now + entry.trainMinutes * 60_000 : null;
     recordRecentPlayer(next, entry.user);
     bumpRevision(next, now, true);
     return {
@@ -1041,7 +1159,8 @@ export function offerSpot(
   nextSpot.pendingOffer = {
     user: entry.user,
     offeredAt: now,
-    expiresAt
+    expiresAt,
+    ...(entry.trainMinutes ? { trainMinutes: entry.trainMinutes } : {})
   };
   bumpRevision(next, now, true);
   return {
@@ -1121,7 +1240,7 @@ export function claimSpot(
   nextSpot.occupant = seatedUser;
   nextSpot.seatedAt = carriedSeatedAt ?? now;
   nextSpot.spotSeatedAt = now;
-  nextSpot.leavingAt = carriedLeavingAt;
+  nextSpot.leavingAt = carriedLeavingAt ?? (offer.trainMinutes ? now + offer.trainMinutes * 60_000 : null);
   dropLandedWaiter(next, seatedUser.id, spotIndex);
   ensureLeaderWhenSeated(next, seatedUser);
   // Same as a replacement in seatOrMoveUser: a Leader keeps the role
@@ -1232,6 +1351,7 @@ export function seatOrMoveUser(
   }
 
   // Case 2: Target holds an offer or is waitlisted -> seat directly (skip claim)
+  const plannedMinutes = offerRow?.pendingOffer?.trainMinutes ?? next.queue[qIdx]?.trainMinutes ?? null;
   if (offerRow) offerRow.pendingOffer = null;
   if (qIdx !== -1) next.queue.splice(qIdx, 1);
   const displaced = dest.occupant;
@@ -1240,7 +1360,7 @@ export function seatOrMoveUser(
   dest.occupant = targetUser;
   dest.seatedAt = now;
   dest.spotSeatedAt = now;
-  dest.leavingAt = null;
+  dest.leavingAt = plannedMinutes ? now + plannedMinutes * 60_000 : null;
   ensureLeaderWhenSeated(next, targetUser);
   // A replaced occupant leaves the party; a Leader keeps the role, as on leaving
   if (displaced) {
@@ -1308,12 +1428,17 @@ export function moveToQueue(
       seated.spotSeatedAt = null;
       seated.leavingAt = null;
     }
+    const existingTrain =
+      (existing !== -1 ? next.queue[existing]?.trainMinutes : null) ??
+      offered?.pendingOffer?.trainMinutes ??
+      null;
     if (offered) offered.pendingOffer = null;
     const rank = existing === -1 ? next.queue.length : existing;
     next.queue[rank] = {
       user,
       joinedAt: next.queue[rank]?.joinedAt ?? now,
-      ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
+      ...(prefs.length > 0 ? { preferredSpots: prefs } : {}),
+      ...(existingTrain ? { trainMinutes: existingTrain } : {})
     };
     recordRecentPlayer(next, user);
     bumpRevision(next, now, true);

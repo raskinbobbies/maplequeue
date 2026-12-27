@@ -40,6 +40,7 @@ import {
   syncLeader,
   canManageRoom,
   removeUser,
+  reorderQueue,
   seatOrMoveUser,
   serializeRoomForWeb,
   isStaleDiscordCode,
@@ -118,13 +119,26 @@ export type RoomCommand =
       sourceMessageId?: string;
       actor: UserRef;
       preferredSpots?: number[];
+      trainMinutes?: number | null;
     }
   | {
       type: "set_pref";
       interactionId: string;
       roomId: string;
       actorId: string;
-      preferredSpots: number[];
+      preferredSpots?: number[];
+      trainMinutes?: number | null;
+    }
+  | {
+      type: "reorder_queue";
+      interactionId: string;
+      roomId: string;
+      targetUserId: string;
+      anchorUserId: string;
+      position: "before" | "after";
+      actorId: string;
+      actor?: UserRef;
+      isMod: boolean;
     }
   | {
       type: "leave";
@@ -3276,7 +3290,7 @@ export class MapRoomDO extends DurableObject<Env> {
         break;
       }
       case "join":
-        outcome = joinQueue(current, cmd.actor, now, cmd.preferredSpots);
+        outcome = joinQueue(current, cmd.actor, now, cmd.preferredSpots, cmd.trainMinutes);
         break;
       case "set_eta": {
         const actor = cmd.actor ?? cmd.actorId;
@@ -3301,7 +3315,24 @@ export class MapRoomDO extends DurableObject<Env> {
         break;
       }
       case "set_pref":
-        outcome = updateQueuePreference(current, cmd.actorId, cmd.preferredSpots, now);
+        outcome = updateQueuePreference(
+          current,
+          cmd.actorId,
+          cmd.preferredSpots,
+          now,
+          cmd.trainMinutes
+        );
+        break;
+      case "reorder_queue":
+        outcome = reorderQueue(
+          current,
+          cmd.targetUserId,
+          cmd.anchorUserId,
+          cmd.position,
+          cmd.actor ?? cmd.actorId,
+          cmd.isMod,
+          now
+        );
         break;
       case "leave":
         outcome = leaveRoom(current, cmd.actor ?? cmd.actorId, now, cmd.scope);
