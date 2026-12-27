@@ -1,0 +1,18 @@
+# Copy this file to .dev.vars ONLY when testing a personal Discord bot or live
+# ClassicRank calls locally with `npm run dev`.
+#
+# Unit tests (`npm test`), typecheck (`npm run typecheck`), and cross-repo E2E
+# (`npm run test:e2e` in maplechat) do NOT require .dev.vars.
+#
+# NEVER commit .dev.vars and NEVER use production Discord tokens locally.
+# Create your own test app in the Discord Developer Portal for local testing.
+
+DISCORD_APPLICATION_ID=your_test_application_id
+DISCORD_PUBLIC_KEY=your_test_public_key
+DISCORD_BOT_TOKEN=your_test_bot_token
+
+# Optional: only needed for live ClassicRank lookups/verification (tests stub it).
+CLASSICRANK_API_KEY=
+
+# Optional: only needed when testing server-side Gemini verification.
+GEMINI_API_KEY=
