@@ -1402,7 +1402,8 @@ export function moveToQueue(
   preferredSpots: number[] | undefined,
   actor: LeaderActor,
   isMod: boolean,
-  now: number
+  now: number,
+  keepSeat = false
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -1411,11 +1412,45 @@ export function moveToQueue(
     return { ok: false, error: "Only the Party Leader or a Mod can move or assign players." };
   }
   const next = cloneState(state);
-  const prefs = normalizePreferredSpots(preferredSpots, next.spots.length);
   const beforeVis = visibleQueueSignature(next);
   const seated = next.spots.find((s) => s.occupant?.id === targetUserId);
   const offered = next.spots.find((s) => s.pendingOffer?.user.id === targetUserId);
   const user = seated?.occupant ?? offered?.pendingOffer?.user;
+
+  if (keepSeat && seated && seated.occupant) {
+    if (offered) {
+      return {
+        ok: false,
+        error: `${formatUserMention(seated.occupant)} already has an active offer on **${offered.index + 1} · ${offered.label}**.`
+      };
+    }
+    const existing = next.queue.findIndex((q) => q.user.id === targetUserId);
+    if (existing === -1 && next.queue.length >= MAX_QUEUE) {
+      return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
+    }
+    const wanted = queuePrefsFor(next, seated.occupant.id, preferredSpots);
+    if (!("prefs" in wanted)) return wanted;
+    const rank = existing === -1 ? next.queue.length : existing;
+    const existingTrain = existing !== -1 ? next.queue[existing]?.trainMinutes : null;
+    next.queue[rank] = {
+      user: seated.occupant,
+      joinedAt: next.queue[rank]?.joinedAt ?? now,
+      ...(wanted.prefs.length > 0 ? { preferredSpots: wanted.prefs } : {}),
+      ...(wanted.anyOther ? { anyOtherSpot: true } : {}),
+      ...(existingTrain ? { trainMinutes: existingTrain } : {})
+    };
+    recordRecentPlayer(next, seated.occupant);
+    const visualChanged = beforeVis !== visibleQueueSignature(next);
+    bumpRevision(next, now, visualChanged);
+    return {
+      ok: true,
+      state: next,
+      visualChanged,
+      reply: `Queued ${formatUserMention(seated.occupant)} for ${formatQueuePrefs(next, wanted.prefs, wanted.anyOther)} (**#${rank + 1}**) while staying on **${seated.index + 1} · ${seated.label}**.`
+    };
+  }
+
+  const prefs = normalizePreferredSpots(preferredSpots, next.spots.length);
 
   if (user) {
     // A seated or offered player may already be waiting; keep that place in line
@@ -1487,10 +1522,10 @@ export function addGuestPlayer(
   const guest = normalizeUser(rawGuest, state.world);
   const ignLower = (guest.ign || guest.name).toLowerCase();
   const matchesUser = (u: UserRef | null | undefined): boolean =>
-    Boolean(u && (u.id === guest.id || (u.ign && u.ign.toLowerCase() === ignLower)));
+    Boolean(u && (u.id === guest.id || (u.ign || u.name).toLowerCase() === ignLower));
 
   const alreadySeated = state.spots.find((s) => matchesUser(s.occupant));
-  if (alreadySeated) {
+  if (alreadySeated && spotIndex !== null) {
     return {
       ok: false,
       error: `**${guest.ign || guest.name}** is already on **${alreadySeated.index + 1} · ${alreadySeated.label}**.`
@@ -1504,7 +1539,7 @@ export function addGuestPlayer(
     };
   }
   const qIdx = state.queue.findIndex((q) => matchesUser(q.user));
-  if (qIdx !== -1) {
+  if (qIdx !== -1 && !alreadySeated) {
     return {
       ok: false,
       error: `**${guest.ign || guest.name}** is already **#${qIdx + 1}** in the waitlist.`
@@ -1512,6 +1547,38 @@ export function addGuestPlayer(
   }
 
   const next = cloneState(state);
+  if (alreadySeated && spotIndex === null && alreadySeated.occupant) {
+    const seatedUser = alreadySeated.occupant;
+    if (qIdx === -1 && next.queue.length >= MAX_QUEUE) {
+      return { ok: false, error: `Waitlist is full (${MAX_QUEUE}/${MAX_QUEUE}).` };
+    }
+    const existingPrefs = qIdx !== -1 ? next.queue[qIdx]!.preferredSpots ?? [] : [];
+    const mergedRaw =
+      qIdx !== -1 && Array.isArray(preferredSpots) && preferredSpots.length > 0 && existingPrefs.length > 0
+        ? [...new Set([...existingPrefs, ...preferredSpots])]
+        : preferredSpots;
+    const wanted = queuePrefsFor(next, seatedUser.id, mergedRaw);
+    if (!("prefs" in wanted)) return wanted;
+    const beforeVis = visibleQueueSignature(next);
+    const rank = qIdx === -1 ? next.queue.length : qIdx;
+    const existingTrain = qIdx !== -1 ? next.queue[qIdx]?.trainMinutes : null;
+    next.queue[rank] = {
+      user: seatedUser,
+      joinedAt: next.queue[rank]?.joinedAt ?? now,
+      ...(wanted.prefs.length > 0 ? { preferredSpots: wanted.prefs } : {}),
+      ...(wanted.anyOther ? { anyOtherSpot: true } : {}),
+      ...(existingTrain ? { trainMinutes: existingTrain } : {})
+    };
+    recordRecentPlayer(next, seatedUser);
+    const visualChanged = beforeVis !== visibleQueueSignature(next);
+    bumpRevision(next, now, visualChanged);
+    return {
+      ok: true,
+      state: next,
+      visualChanged,
+      reply: `Queued ${formatUserMention(seatedUser)} at **#${rank + 1}** (${formatQueuePrefs(next, wanted.prefs, wanted.anyOther)}) while staying on **${alreadySeated.index + 1} · ${alreadySeated.label}**.`
+    };
+  }
   if (spotIndex !== null) {
     const dest = next.spots[spotIndex];
     if (!dest) {

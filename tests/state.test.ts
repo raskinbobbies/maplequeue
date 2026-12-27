@@ -1551,3 +1551,32 @@ describe("reordering the waitlist", () => {
     expect(reorderQueue(room, "missing", "a", "before", "1", false, T + 10).ok).toBe(false);
   });
 });
+
+describe("leader queuing an already-seated player for another spot", () => {
+  const T = 70_000;
+
+  it("lets addGuestPlayer(spotIndex=null) queue a seated player for another spot while keeping their seat", () => {
+    const base = seatCreator(makeRoom(T), T); // BabyMilo seated on spot 0
+    // Trying to seat BabyMilo on spot 1 directly via addGuestPlayer is still rejected
+    expect(addGuestPlayer(base, { id: "guest_babymilo", name: "BabyMilo", ign: "BabyMilo", avatar: null }, 1, "1", false, T + 10).ok).toBe(false);
+    // Queuing BabyMilo for spot 1 keeps them seated on spot 0 and queues their real user entry
+    const queued = mustOk(addGuestPlayer(base, { id: "guest_babymilo", name: "BabyMilo", ign: "BabyMilo", avatar: null }, null, "1", false, T + 20, [1]));
+    expect(queued.spots[0]?.occupant?.id).toBe("1");
+    expect(queued.queue).toHaveLength(1);
+    expect(queued.queue[0]).toMatchObject({ user: { id: "1" }, preferredSpots: [1] });
+    // Queuing them again for spot 2 merges [1, 2] without losing FIFO rank
+    const merged = mustOk(addGuestPlayer(queued, { id: "guest_babymilo", name: "BabyMilo", ign: "BabyMilo", avatar: null }, null, "1", false, T + 30, [2]));
+    expect(merged.queue).toHaveLength(1);
+    expect(merged.queue[0]?.preferredSpots).toEqual([1, 2]);
+  });
+
+  it("lets moveToQueue with keepSeat=true queue a seated player for another spot without vacating", () => {
+    const base = seatCreator(makeRoom(T), T);
+    const queued = mustOk(moveToQueue(base, "1", [2], "1", false, T + 10, true));
+    expect(queued.spots[0]?.occupant?.id).toBe("1");
+    expect(queued.queue).toHaveLength(1);
+    expect(queued.queue[0]).toMatchObject({ user: { id: "1" }, preferredSpots: [2] });
+    // Cannot queue for their own seated spot
+    expect(moveToQueue(base, "1", [0], "1", false, T + 20, true).ok).toBe(false);
+  });
+});
