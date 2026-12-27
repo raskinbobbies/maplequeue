@@ -1595,6 +1595,8 @@ export async function handleWebApiRequest(
       anchorUserId?: string;
       position?: unknown;
       keepSeat?: unknown;
+      queueOnly?: unknown;
+      mergePrefs?: unknown;
       /** What `leave` / `remove` drops; everything when omitted. */
       scope?: unknown;
       targetIgn?: unknown;
@@ -2104,6 +2106,8 @@ export async function handleWebApiRequest(
           targetUserId: resolveRealRoomUserId(state, body.targetUserId),
           preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
           ...(body.keepSeat === true ? { keepSeat: true } : {}),
+          ...(body.queueOnly === true ? { queueOnly: true } : {}),
+          ...(body.mergePrefs === true ? { mergePrefs: true } : {}),
           actorId: actor.id,
           actor: authActor,
           isMod

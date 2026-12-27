@@ -8,6 +8,7 @@ import {
   isLeaderPlayer,
   isRoomLeader,
   opaqueRoomUserId,
+  sameVerifiedUser,
   type LeaderActor
 } from "./state.ts";
 import type { MapPreset, RoomState, Spot } from "./types.ts";
@@ -934,7 +935,11 @@ export function buildLeaderRequestPayload(
   const panel = (detail: string, rows: DiscordComponent[] = []) =>
     ephemeralPanel(`Only the current Leader or a Mod can open Map Settings.\n${detail}`, rows);
   const claim = state.pendingLeaderClaim;
-  if (claim && claim.requester.id === actorUserId(actor)) {
+  const isOwnClaim =
+    claim &&
+    (claim.requester.id === actorUserId(actor) ||
+      (typeof actor !== "string" && sameVerifiedUser(claim.requester, actor, state.world)));
+  if (claim && isOwnClaim) {
     return panel(
       `Your Leadership request is active — transfers <t:${Math.floor(claim.expiresAt / 1000)}:R>.`,
       button("cancel_leader_claim", "✋ Cancel Request", 2)
