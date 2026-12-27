@@ -97,6 +97,7 @@ export interface WebRoomTokenPayload {
   name: string;
   ign?: string | null;
   photo?: string | null;
+  level?: number | null;
   v?: 0 | 1; // verified IGN badge
   m: 0 | 1; // isMod / web leader override
   exp: number;
@@ -154,12 +155,14 @@ async function importWebHmacKey(secret: string): Promise<CryptoKey> {
 function compactWebPayload(p: WebRoomTokenPayload): unknown[] {
   const photo = p.photo?.startsWith(PHOTO_PREFIX) ? p.photo.slice(PHOTO_PREFIX.length) : p.photo ?? null;
   const name = p.name === p.ign ? null : p.name;
-  return [p.code, p.doName, p.r, p.u, name, p.ign ?? null, photo, p.v ?? 0, p.m, p.exp];
+  return p.level != null
+    ? [p.code, p.doName, p.r, p.u, name, p.ign ?? null, photo, p.v ?? 0, p.m, p.exp, p.level]
+    : [p.code, p.doName, p.r, p.u, name, p.ign ?? null, photo, p.v ?? 0, p.m, p.exp];
 }
 
 function expandWebPayload(raw: unknown): Partial<WebRoomTokenPayload> | null {
   if (!Array.isArray(raw)) return raw as Partial<WebRoomTokenPayload> | null;
-  const [code, doName, r, u, name, ign, photo, v, m, exp] = raw;
+  const [code, doName, r, u, name, ign, photo, v, m, exp, level] = raw;
   return {
     code,
     doName,
@@ -168,6 +171,7 @@ function expandWebPayload(raw: unknown): Partial<WebRoomTokenPayload> | null {
     name: name ?? ign,
     ign,
     photo: typeof photo === "string" && photo.length > 0 && !photo.includes("://") ? PHOTO_PREFIX + photo : photo,
+    ...(typeof level === "number" ? { level } : {}),
     v,
     m,
     exp
@@ -233,6 +237,7 @@ export async function verifyWebToken(
       name: parsed.name,
       ign: parsed.ign ?? null,
       photo: parsed.photo ?? null,
+      ...(typeof parsed.level === "number" ? { level: parsed.level } : {}),
       v: parsed.v === 1 ? 1 : 0,
       m: parsed.m === 1 ? 1 : 0,
       exp: parsed.exp
@@ -324,7 +329,7 @@ export async function buildSignedWebRoomUrl(
   const variants: Array<[WebRoomTokenPayload, boolean]> = [
     [payload, false],
     [payload, true],
-    [{ ...payload, photo: null }, true]
+    [{ ...payload, photo: null, level: null }, true]
   ];
   for (const pass of verifyPassToken ? [verifyPassToken, undefined] : [undefined]) {
     for (const [claims, compact] of variants) {
@@ -552,7 +557,8 @@ export async function resolveLeaderTarget(
     name: base?.name ?? canonical,
     avatar: base?.avatar ?? null,
     ign: canonical,
-    maplePhotoUrl: photo ?? base?.maplePhotoUrl ?? null
+    maplePhotoUrl: photo ?? base?.maplePhotoUrl ?? null,
+    ...(base?.level != null ? { level: base.level } : {})
   };
   return { targetUser: withProof(target, state.world, Boolean(rec)) };
 }
@@ -1308,6 +1314,7 @@ export async function handleWebApiRequest(
         ign?: string;
         name?: string;
         maplePhotoUrl?: string | null;
+        level?: number | null;
         verifiedToken?: string | null;
       };
     };
@@ -1374,6 +1381,7 @@ export async function handleWebApiRequest(
       avatar: null,
       ign: sanitizeLabel(rawIgn, 16) || "Player",
       maplePhotoUrl: body.creator?.maplePhotoUrl ?? null,
+      ...(typeof body.creator?.level === "number" ? { level: body.creator.level } : {}),
       ...(ownership.verified ? { verified: true, verifiedWorld: world } : {})
     };
     const mapName = preset
@@ -1441,6 +1449,7 @@ export async function handleWebApiRequest(
         name: creator.ign || creator.name,
         ign: creator.ign ?? null,
         photo: creator.maplePhotoUrl ?? null,
+        ...(creator.level != null ? { level: creator.level } : {}),
         v: creator.verified ? 1 : 0,
         m: 0,
         exp: Date.now() + WEB_TOKEN_TTL_MS
@@ -1586,6 +1595,7 @@ export async function handleWebApiRequest(
         ign?: string;
         name?: string;
         maplePhotoUrl?: string | null;
+        level?: number | null;
         verifiedToken?: string | null;
       };
       preferredSpots?: number[];
@@ -1600,7 +1610,7 @@ export async function handleWebApiRequest(
       /** What `leave` / `remove` drops; everything when omitted. */
       scope?: unknown;
       targetIgn?: unknown;
-      guest?: { ign?: string; world?: string; maplePhotoUrl?: string | null };
+      guest?: { ign?: string; world?: string; maplePhotoUrl?: string | null; level?: number | null };
       newCh?: number;
       spots?: PresetSpot[];
       minutes?: number | null;
@@ -1702,12 +1712,17 @@ export async function handleWebApiRequest(
           body.actor?.maplePhotoUrl !== undefined
             ? body.actor.maplePhotoUrl ?? null
             : validTok.photo ?? null;
+        const nextLevel =
+          typeof body.actor?.level === "number"
+            ? body.actor.level
+            : validTok.level ?? null;
         actor = {
           id: validTok.u,
           name: nextIgn,
           avatar: null,
           ign: nextIgn,
           maplePhotoUrl: nextPhoto,
+          ...(nextLevel != null ? { level: nextLevel } : {}),
           ...(ownership.verified ? { verified: true, verifiedWorld: state.world } : {})
         };
         reissueToken = true;
@@ -1717,7 +1732,8 @@ export async function handleWebApiRequest(
           name: validTok.name,
           avatar: null,
           ign: validTok.ign ?? validTok.name,
-          maplePhotoUrl: validTok.photo ?? null
+          maplePhotoUrl: validTok.photo ?? null,
+          ...(validTok.level != null ? { level: validTok.level } : {})
         };
       }
       // `v` only records proof at issue time, so it is honoured only while ownership still holds
@@ -1776,6 +1792,7 @@ export async function handleWebApiRequest(
         avatar: null,
         ign: sanitizeLabel(rawIgn, 16) || null,
         maplePhotoUrl: body.actor?.maplePhotoUrl ?? null,
+        ...(typeof body.actor?.level === "number" ? { level: body.actor.level } : {}),
         ...(ownership.verified ? { verified: true, verifiedWorld: state.world } : {})
       };
     } else if (
@@ -2002,12 +2019,14 @@ export async function handleWebApiRequest(
           );
         }
         let photoUrl = body.guest?.maplePhotoUrl ?? null;
+        let level = typeof body.guest?.level === "number" ? body.guest.level : null;
         let resolvedIgn = rawIgn;
-        if (!photoUrl) {
+        if (!photoUrl || level == null) {
           const lookup = await lookupClassicRankCharacter(rawIgn, state.world, fetch, env.CLASSICRANK_API_KEY);
           if (lookup.ok) {
             resolvedIgn = lookup.character.ign;
-            photoUrl = lookup.character.photoUrl;
+            photoUrl = photoUrl ?? lookup.character.photoUrl;
+            level = level ?? lookup.character.level;
           }
         }
         const spotIndex =
@@ -2023,7 +2042,8 @@ export async function handleWebApiRequest(
             name: resolvedIgn,
             avatar: null,
             ign: resolvedIgn,
-            maplePhotoUrl: photoUrl
+            maplePhotoUrl: photoUrl,
+            ...(level != null ? { level } : {})
           },
           spotIndex,
           preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
@@ -2262,6 +2282,7 @@ export async function handleWebApiRequest(
           name: actor.ign || actor.name,
           ign: actor.ign ?? null,
           photo: actor.maplePhotoUrl ?? null,
+          ...(actor.level != null ? { level: actor.level } : {}),
           v: actor.verified ? 1 : 0,
           m: isMod ? 1 : 0,
           exp: Date.now() + WEB_TOKEN_TTL_MS
