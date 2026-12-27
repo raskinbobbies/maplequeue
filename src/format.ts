@@ -316,8 +316,8 @@ function renderBoard(
   }
 
   const boardInfo = [
-    `## ${state.mapName}`,
-    `**Ch. ${state.ch}** · ${state.world} · ${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening}`,
+    `## ${state.mapName} · Ch. ${state.ch} · ${state.world}`,
+    `${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening}`,
     `👑 Leader: ${leaderDisplay}`
   ];
   if (claimLine) boardInfo.push(claimLine.trimStart());
