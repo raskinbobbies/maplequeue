@@ -1135,8 +1135,11 @@ export class MapRoomDO extends DurableObject<Env> {
   }
 
   private async runSyncLoop(): Promise<void> {
+    const host = this.buildSyncHost();
     try {
-      await runDiscordSyncLoop(this.buildSyncHost());
+      do {
+        await runDiscordSyncLoop(host);
+      } while (this.syncDirty && Date.now() >= this.getBlockedUntil());
     } finally {
       this.syncInFlight = false;
       this.syncPromise = null;
