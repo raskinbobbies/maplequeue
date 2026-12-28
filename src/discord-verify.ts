@@ -191,10 +191,22 @@ export async function handleIgnUpdate(
     ? "\n**✓ Auto-verified via ClassicRank!**"
     : alreadyOwnedVerified
       ? " Your **✓ Verified** badge is active!"
-      : "\nWant a **✓ Verified** badge and 1-to-1 IGN lock? Run `/map verify` (a quick in-game whisper).";
+      : "\nWant a **✓ Verified** badge and 1-to-1 IGN lock? Click **Verify IGN** below (or run `/map verify`).";
+  const components = verified
+    ? await syncPassRows(env, baseActor.id, c.ign, c.world)
+    : env.CLASSICRANK_API_KEY?.trim()
+      ? [
+          {
+            type: 1,
+            components: [
+              { type: 2, style: 3, label: "✓ Verify IGN", custom_id: buildCustomId("launcher", "verify") }
+            ]
+          }
+        ]
+      : undefined;
   return {
     content: `Linked **${c.ign}**${meta} · ${c.world}! Your MapleStory character avatar will now show on map boards.${verifyTip}${verified ? SYNC_PASS_NOTE : ""}`,
-    ...(verified ? { components: await syncPassRows(env, baseActor.id, c.ign, c.world) } : {})
+    ...(components ? { components } : {})
   };
 }
 
@@ -263,7 +275,8 @@ function verifyPendingReply(
         type: 1,
         components: [
           { type: 2, style: 3, label: "✓ Check Verification", custom_id: buildCustomId("verify", "check", code) },
-          { type: 2, style: 2, label: "↻ Try Another Scanner", custom_id: buildCustomId("verify", "swap", code) }
+          { type: 2, style: 2, label: "↻ Try Another Scanner", custom_id: buildCustomId("verify", "swap", code) },
+          { type: 2, style: 2, label: "Change IGN", custom_id: buildCustomId("launcher", "ign") }
         ]
       }
     ]

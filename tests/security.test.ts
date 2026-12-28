@@ -127,9 +127,23 @@ describe("discord-security", () => {
       expect(parseCustomId(`mq:r1:${action}`)).toBeNull();
       expect(parseCustomId(`mq:r1:${action}:bad id`)).toBeNull();
     }
-    for (const action of ["manage_players", "mp_pick", "mp_more", "mp_back", "step_down_leader"]) {
+    for (const action of [
+      "manage_players",
+      "mp_pick",
+      "mp_more",
+      "mp_back",
+      "step_down_leader",
+      "leader_tools",
+      "lt_back",
+      "lt_players",
+      "lt_eta",
+      "lt_manage"
+    ]) {
       expect(parseCustomId(`mq:r1:${action}`)).toEqual({ roomId: "r1", action });
+      expect(parseCustomId(`mq:r1:${action}:extra`)).toBeNull();
     }
+    expect(parseCustomId("mq:launcher:verify")).toEqual({ roomId: "launcher", action: "verify" });
+    expect(parseCustomId("mq:launcher:verify:extra")).toBeNull();
 
     // Verification buttons carry a ClassicRank code and nothing else
     for (const action of ["check", "swap"]) {

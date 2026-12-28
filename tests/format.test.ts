@@ -13,6 +13,7 @@ import {
   buildLauncherOpenModal,
   buildLauncherPayload,
   buildLeaderRequestPayload,
+  buildLeaderToolsPayload,
   buildPlayerListPayload,
   buildPlayerPanelPayload,
   buildManagePanelPayload,
@@ -153,10 +154,12 @@ describe("format and Discord limits", () => {
     expect(boardJson).not.toContain("<@1>");
     expect(boardJson).not.toContain("<@2>");
     expect(boardJson).not.toContain("Maple Chat");
-    expect(boardJson).toContain("📌 Bump");
-    expect(boardJson).toContain("mq:r1:manage_players");
+    expect(boardJson).not.toContain("Open in Web");
+    expect(boardJson).not.toContain("📌 Bump");
+    expect(boardJson).toContain("mq:launcher:verify");
+    expect(boardJson).toContain("mq:r1:leader_tools");
     expect(boardJson).not.toContain("Claim Leader");
-    expect(boardJson).toContain("Map Settings");
+    expect(boardJson).toContain("Leader Tools");
 
     // Manage panel shows Claim Leader button ONLY to Admins/Mods who are not already the leader
     const leaderManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actor: "1" }).components);
@@ -394,17 +397,35 @@ describe("unified board and Manage Players panel", () => {
   const buttons = (state: ReturnType<typeof room8>) => {
     const rows = (buildBoardPayload(state).components[0]!.components as Array<{ type: number; components: Array<{ label: string }> }>)
       .filter((c) => c.type === 1);
-    return rows[1]!.components.map((b) => b.label);
+    expect(rows).toHaveLength(1);
+    return rows[0]!.components.map((b) => b.label);
   };
 
-  it("shows four controls, swapping Bump for Claim Leader when the role is vacant", () => {
+  it("shows a single clean board row, swapping Help for Claim Leader when vacant, with Leader Tools hub", () => {
     const room = room8();
-    expect(buttons(room)).toEqual(["Manage Players", "⏰ Leaving in~", "Map Settings", "📌 Bump"]);
-    expect(JSON.stringify(buildBoardPayload(room).components)).not.toContain(":addign");
-    expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[3]).toBe("👑 Claim Leader");
-    const settings = JSON.stringify(buildManagePanelPayload(room, { actor: "100000000000000001" }).components);
+    expect(buttons(room)).toEqual(["+ Join Queue", "Leave", "Verify IGN", "Leader Tools", "? Help"]);
+    const boardJson = JSON.stringify(buildBoardPayload(room).components);
+    expect(boardJson).not.toContain(":addign");
+    expect(boardJson).not.toContain(":open_web");
+    expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[4]).toBe("👑 Claim Leader");
+
+    const tools = buildLeaderToolsPayload(room);
+    const toolLabels = (tools.components[0]!.components as Array<{ label: string; custom_id: string }>).map(
+      (b) => [b.label, b.custom_id]
+    );
+    expect(toolLabels).toEqual([
+      ["+ Add Player", "mq:r8:addign"],
+      ["Move Players", "mq:r8:lt_players"],
+      ["⏰ Leaving in~", "mq:r8:lt_eta"],
+      ["Map Settings", "mq:r8:lt_manage"]
+    ]);
+
+    const settings = JSON.stringify(
+      buildManagePanelPayload(room, { actor: "100000000000000001", showBack: true }).components
+    );
     expect(settings).toContain("Step Down");
     expect(settings).toContain("↓ Bump");
+    expect(settings).toContain("mq:r8:lt_back");
   });
 
   it("indents spot waiters, lists Any Spot waiters once and keeps the Leader in the header", () => {
@@ -682,7 +703,10 @@ describe("Manage Players hub", () => {
 
     const empty = buildPlayerListPayload(make());
     expect(empty.components).toEqual([{ type: 1, components: [addign] }]);
-    expect(empty.content).toBe("**Manage Players — Map (Ch. 1)**\n_No players in this room or waitlist yet._");
+    expect(empty.content).toBe("**Move Players — Map (Ch. 1)**\n_No players in this room or waitlist yet._");
+
+    const withBack = buildPlayerListPayload(make(), { showBack: true });
+    expect(JSON.stringify(withBack.components)).toContain("mq:hub:lt_back");
   });
 
   it("says whether an occupied spot swaps or replaces", () => {
@@ -699,9 +723,22 @@ describe("Manage Players hub", () => {
     expect(descriptions("100000000000000003")).toEqual([replace, replace, undefined]);
   });
 
-  it("points to Manage Players for adding in-game guests in the help text", () => {
-    expect(buildDiscordHelpText()).toContain("**Manage Players** (add in-game guests");
-    expect(buildDiscordHelpText()).not.toContain("**+ Add**");
+  it("points to Leader Tools for adding and moving players in the help text", () => {
+    const help = buildDiscordHelpText();
+    expect(help).toContain("**Leader Tools**");
+    expect(help).toContain("**+ Add Player** (add in-game guests)");
+    expect(help).toContain("**Move Players**");
+    expect(help).toContain("**Verify IGN**");
+    expect(help).not.toContain("Open in Web");
+  });
+
+  it("offers seated non-leaders a Leaving in~ button inside Leader Tools fallback", () => {
+    const joined = mustOk(joinQueue(make(), u("100000000000000002", "Two"), 1050));
+    const seatedRoom = mustOk(seatOrMoveUser(joined, "100000000000000002", 0, leader, false, 1100));
+    const seatedPanel = buildLeaderRequestPayload(seatedRoom, "100000000000000002", 1200);
+    expect(JSON.stringify(seatedPanel.components)).toContain("mq:hub:lt_eta");
+    const unseatedPanel = buildLeaderRequestPayload(seatedRoom, "100000000000000003", 1200);
+    expect(JSON.stringify(unseatedPanel.components)).not.toContain("mq:hub:lt_eta");
   });
 });
 
