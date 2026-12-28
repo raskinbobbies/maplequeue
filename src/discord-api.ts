@@ -85,6 +85,7 @@ export interface DiscordClient {
     mentionUserIds: string[],
     nonce: string
   ): Promise<string>;
+  sendCoverPing(channelId: string, content: string, nonce: string): Promise<string>;
   editInteractionOriginal(
     applicationId: string,
     interactionToken: string,
@@ -461,6 +462,25 @@ export function createDiscordClient(
         {
           content,
           allowed_mentions: { parse: [], ...(mentionUserIds.length ? { users: mentionUserIds } : {}) },
+          nonce,
+          enforce_nonce: true
+        },
+        undefined,
+        true,
+        false
+      );
+      return msg.id;
+    },
+
+    async sendCoverPing(channelId, content, nonce) {
+      // Only `@here` is intended; strip any `@everyone` defensively before enabling parse:["everyone"]
+      const safeContent = content.replace(/@everyone/gi, "everyone");
+      const msg = await requestJson(
+        "POST",
+        `/channels/${channelId}/messages`,
+        {
+          content: safeContent,
+          allowed_mentions: { parse: ["everyone"] },
           nonce,
           enforce_nonce: true
         },

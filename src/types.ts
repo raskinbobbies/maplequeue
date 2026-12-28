@@ -53,6 +53,8 @@ export interface Spot {
   pendingOffer?: PendingOffer | null;
   /** When the occupant took this spot; `seatedAt` survives moves and swaps, this does not. */
   spotSeatedAt?: number | null;
+  /** Last time someone pinged Discord asking for cover on this spot (epoch ms). */
+  coverRequestedAt?: number | null;
 }
 
 export type SpotHistoryReason =
@@ -163,6 +165,7 @@ export const CLOSED_ROOM_PURGE_MS = 24 * 60 * 60 * 1000;
 export const OFFER_TTL_MS = 5 * 60 * 1000;
 export const LEADER_CLAIM_TTL_MS = 3 * 60 * 1000;
 export const LEADER_CLAIM_COOLDOWN_MS = 3 * 60 * 1000;
+export const COVER_REQUEST_COOLDOWN_MS = 5 * 60 * 1000;
 export const MAX_RECENT_PLAYERS = 8;
 export const MAX_SPOT_HISTORY = 100;
 export const OPENING_TIMEOUT_MS = 45 * 1000;

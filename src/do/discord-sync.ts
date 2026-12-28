@@ -10,6 +10,7 @@ import {
   BACKOFF_MS,
   DISCORD_THREAD_ARCHIVED_CODE,
   drainPromotionPings,
+  flushCoverPings,
   flushDueDeletes,
   flushExpiryPings,
   flushLeaderClaimPings,
@@ -560,6 +561,10 @@ export async function runDiscordSyncLoop(host: DiscordSyncHost): Promise<void> {
 
       if (!hitRateLimit) {
         await flushExpiryPings(host, stickyRepostRooms);
+      }
+
+      if (!hitRateLimit && Date.now() >= host.getBlockedUntil()) {
+        await flushCoverPings(host, stickyRepostRooms);
       }
 
       if (hitRateLimit || Date.now() < host.getBlockedUntil()) {

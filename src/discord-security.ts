@@ -180,7 +180,7 @@ export function buildCustomId(
   return id;
 }
 
-const ACTIONS_WITH_INDEX = new Set(["fill", "fill_next", "take", "claim"]);
+const ACTIONS_WITH_INDEX = new Set(["fill", "fill_next", "take", "claim", "cover"]);
 const ACTIONS_WITH_SLUG = new Set([
   "open_modal",
   "offer_to",

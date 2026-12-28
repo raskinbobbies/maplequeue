@@ -407,6 +407,8 @@ describe("unified board and Manage Players panel", () => {
     const boardJson = JSON.stringify(buildBoardPayload(room).components);
     expect(boardJson).not.toContain(":addign");
     expect(boardJson).not.toContain(":open_web");
+    expect(boardJson).toContain("mq:r8:cover:0");
+    expect(boardJson).toContain("Request Cover");
     expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[4]).toBe("👑 Claim Leader");
 
     const tools = buildLeaderToolsPayload(room);

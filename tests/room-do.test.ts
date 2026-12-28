@@ -101,6 +101,7 @@ function makeMockDOState(
       if (
         q.includes("PENDING_EXPIRY_PINGS") ||
         q.includes("PENDING_LEADER_PINGS") ||
+        q.includes("PENDING_COVER_PINGS") ||
         q.includes("PENDING_DELETES")
       ) {
         return { toArray: () => [] };

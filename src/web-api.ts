@@ -18,6 +18,8 @@ import {
 import { sanitizeLabel } from "./discord-security.ts";
 import {
   buildDiscordWebRoomCode,
+  COVER_COOLDOWN_PREFIX,
+  COVER_OFFER_ACTIVE_ERROR,
   generateDiscordRoomCode,
   generateWebRoomCode,
   ROOM_CODE_ATTEMPTS,
@@ -74,6 +76,8 @@ import { buildWebActionCommand, hasInvalidCoords, type WebActionBody } from "./w
 
 export {
   buildDiscordWebRoomCode,
+  COVER_COOLDOWN_PREFIX,
+  COVER_OFFER_ACTIVE_ERROR,
   generateDiscordRoomCode,
   generateWebRoomCode,
   WEB_TOKEN_TTL_MS,
@@ -292,7 +296,8 @@ const ERROR_STATUS = new Map<string, number>([
   [LEADER_CLAIM_COOLDOWN_ERROR, 409],
   [LEADER_CLAIM_OWN_PENDING_ERROR, 409],
   [LEADER_CLAIM_PENDING_ERROR, 409],
-  [LEADER_CLAIM_NONE_ERROR, 409]
+  [LEADER_CLAIM_NONE_ERROR, 409],
+  [COVER_OFFER_ACTIVE_ERROR, 409]
 ]);
 
 function extractBearerToken(request: Request, url: URL): string | null {
@@ -1266,7 +1271,13 @@ export async function handleWebApiRequest(
             : null,
         ...(nextToken ? { sessionToken: nextToken, leaderToken: nextToken } : {})
       },
-      result.ok ? 200 : stale ? 409 : (ERROR_STATUS.get(result.reply) ?? 400)
+      result.ok
+        ? 200
+        : stale
+          ? 409
+          : result.reply.startsWith(COVER_COOLDOWN_PREFIX)
+            ? 429
+            : (ERROR_STATUS.get(result.reply) ?? 400)
     );
   }
 

@@ -121,6 +121,7 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
       occupant: s.occupant ? sanitizeWebUser(state, s.occupant) : null,
       seatedAt: s.seatedAt,
       leavingAt: s.leavingAt ?? null,
+      ...(s.coverRequestedAt != null ? { coverRequestedAt: s.coverRequestedAt } : {}),
       pendingOffer: s.pendingOffer
         ? {
             user: sanitizeWebUser(state, s.pendingOffer.user),
