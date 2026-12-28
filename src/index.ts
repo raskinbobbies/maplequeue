@@ -1069,6 +1069,19 @@ async function handleComponent(
     return ephemeralReply(res.reply);
   }
 
+  if (parsed.action === "cover") {
+    const spotIndex = Number(parsed.arg);
+    const res = await sendRoomCommand(stub, {
+      type: "request_cover",
+      interactionId: interaction.id,
+      roomId: parsed.roomId,
+      sourceMessageId,
+      spotIndex,
+      actor: linkedActor
+    });
+    return ephemeralReply(res.reply);
+  }
+
   if (parsed.action === "fill" || parsed.action === "fill_next" || parsed.action === "claim") {
     const spotIndex = Number(parsed.arg);
     const res = await sendRoomCommand(stub, {

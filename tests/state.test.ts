@@ -26,6 +26,7 @@ import {
   passLeader,
   removeUser,
   reopenRoom,
+  requestCover,
   seatOrMoveUser,
   serializeRoomForWeb,
   setSpotEta,
@@ -33,6 +34,7 @@ import {
 } from "../src/state.ts";
 import { resolvePreset } from "../src/presets.ts";
 import {
+  COVER_REQUEST_COOLDOWN_MS,
   LEADER_CLAIM_COOLDOWN_MS,
   LEADER_CLAIM_TTL_MS,
   MAX_QUEUE,
@@ -1658,5 +1660,38 @@ describe("leader queuing an already-seated player for another spot", () => {
     const twoSpotQueued = mustOk(moveToQueue(twoSpot, "1", [1], "1", false, T + 10, { keepSeat: true, mergePrefs: true }));
     expect(twoSpotQueued.queue[0]?.preferredSpots).toEqual([1]);
     expect(twoSpotQueued.queue[0]?.anyOtherSpot).toBeUndefined();
+  });
+
+  it("requests Discord cover per spot with a 5-minute cooldown and rejects web-only or offered spots", () => {
+    const T = 10_000_000;
+    const base = makeRoom(T);
+
+    // Web-only room (no messageId) cannot request Discord cover
+    const webOnly = { ...base, channelId: "web", messageId: null, source: "web" as const };
+    expect(requestCover(webOnly, 0, u("2", "Bob"), T + 10).ok).toBe(false);
+
+    // Linked Discord board succeeds for any player on an open or occupied spot
+    const linked = { ...base, messageId: "msg-1" };
+    const openRes = requestCover(linked, 0, u("2", "Bob"), T + 10);
+    expect(openRes.ok).toBe(true);
+    if (!openRes.ok) throw new Error();
+    expect(openRes.coverRequest?.isOpen).toBe(true);
+    expect(openRes.coverRequest?.requesterName).toBe("Bob");
+    expect(openRes.state.spots[0]?.coverRequestedAt).toBe(T + 10);
+    expect(serializeRoomForWeb(openRes.state).spots[0]?.coverRequestedAt).toBe(T + 10);
+
+    // Immediate retry on the same spot hits the 5-minute cooldown, while another spot succeeds
+    const cooled = requestCover(openRes.state, 0, u("3", "Cara"), T + 60_000);
+    expect(cooled.ok).toBe(false);
+    if (!cooled.ok) expect(cooled.error).toContain("4m");
+    expect(requestCover(openRes.state, 1, u("3", "Cara"), T + 60_000).ok).toBe(true);
+
+    // After 5 minutes, spot 0 can request cover again
+    expect(requestCover(openRes.state, 0, u("3", "Cara"), T + 10 + COVER_REQUEST_COOLDOWN_MS).ok).toBe(true);
+
+    // Spot with a pending offer rejects cover requests
+    const queued = mustOk(joinQueue(linked, u("2", "Bob"), T + 20, [0]));
+    const offered = mustOk(offerSpot(queued, 0, "1", false, T + 30));
+    expect(requestCover(offered, 0, u("3", "Cara"), T + 40).ok).toBe(false);
   });
 });

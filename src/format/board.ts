@@ -165,6 +165,17 @@ function renderBoard(
     return lines.join("\n");
   };
 
+  const coverSection = (spot: RoomState["spots"][number], content: string): DiscordComponent => ({
+    type: 9, // Section
+    components: [{ type: 10, content }],
+    accessory: {
+      type: 2, // Button
+      style: 2, // Secondary
+      label: "Request Cover",
+      custom_id: buildCustomId(state.roomId, "cover", spot.index)
+    }
+  });
+
   for (const spot of state.spots) {
     const queueLine = formatSpotQueue(spot.index);
     const hasWaiters = anyWaiters.length > 0 || queueLine !== null;
@@ -202,6 +213,9 @@ function renderBoard(
             custom_id: buildCustomId(state.roomId, "fill_next", spot.index)
           }
         });
+      } else if (state.status === "active") {
+        flushOccupied();
+        containerChildren.push(coverSection(spot, seatedLine + rest));
       } else {
         occupiedBuffer.push(seatedLine + rest);
       }
@@ -236,7 +250,8 @@ function renderBoard(
         }
       });
     } else if (state.status === "active") {
-      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — 🟢 Open${noteLine}`);
+      flushOccupied();
+      containerChildren.push(coverSection(spot, `**${spot.index + 1} · ${spot.label}** — 🟢 Open${noteLine}`));
     } else {
       occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — _Open_${noteLine}`);
     }
@@ -454,7 +469,7 @@ export function buildDiscordHelpText(): string {
     "Click **Verify IGN** on any board (or run `/map verify`). Already verified on [ClassicRank](<https://classicrank.com>)? You verify instantly; otherwise whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",
     "",
     "**Leader Tools**",
-    "• On the board: **↑ Offer #1** / **↑ Offer Next**, plus **Leader Tools**.",
+    "• On the board: **↑ Offer #1** / **↑ Offer Next** / **Request Cover**, plus **Leader Tools**.",
     "• Inside **Leader Tools:** **+ Add Player** (add in-game guests), **Move Players** (seat, queue, offer, pass Leader, remove), **⏰ Leaving in~**, and **Map Settings** (edit channel 1–40 or spots, pass leadership or step down, bump, end map).",
     "• Seated players can also click **Leader Tools → ⏰ Leaving in~** to share when they're leaving.",
     "• The Leader stays Leader even after leaving their spot or the queue.",

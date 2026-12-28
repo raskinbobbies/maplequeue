@@ -195,6 +195,21 @@ export async function buildWebActionCommand(params: {
         }
       };
 
+    case "request_cover":
+      if (typeof body.spotIndex !== "number" || !Number.isInteger(body.spotIndex)) {
+        return { ok: false, status: 400, error: "Invalid spot index." };
+      }
+      return {
+        ok: true,
+        cmd: {
+          type: "request_cover",
+          interactionId,
+          roomId: state.roomId,
+          spotIndex: body.spotIndex,
+          actor
+        }
+      };
+
     case "claim_leader":
       return {
         ok: true,

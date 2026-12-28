@@ -498,6 +498,7 @@ export async function resolveWebActionActor(params: {
   const canEstablishSession =
     body.action === "join" ||
     body.action === "adopt_guest" ||
+    body.action === "request_cover" ||
     (body.action === "claim_leader" && Boolean(body.actor?.id || !liveClaim));
 
   // Joining on an expired Discord link would seat the same person again, without their ID or Mod flag

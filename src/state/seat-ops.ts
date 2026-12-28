@@ -1,5 +1,11 @@
-import { isGuestUserId } from "../discord-security.ts";
-import { MAX_ETA_MINUTES, OFFER_TTL_MS, type RoomState, type UserRef } from "../types.ts";
+import { isGuestUserId, sanitizeLabel } from "../discord-security.ts";
+import {
+  COVER_REQUEST_COOLDOWN_MS,
+  MAX_ETA_MINUTES,
+  OFFER_TTL_MS,
+  type RoomState,
+  type UserRef
+} from "../types.ts";
 import {
   actorUserId,
   canManageRoom,
@@ -595,5 +601,66 @@ export function setSpotEta(
     reply: nextSpot.leavingAt
       ? `Set leave time for ${who}: leaving <t:${Math.floor(nextSpot.leavingAt / 1000)}:R>.`
       : `Cleared leave time for ${who}.`
+  };
+}
+
+export const COVER_NOT_LINKED_ERROR = "Link this map to a Discord channel first to ping for cover.";
+export const COVER_OFFER_ACTIVE_ERROR = "That spot already has a pending offer.";
+export const COVER_COOLDOWN_PREFIX = "Cover was already requested for";
+
+function formatShortWait(remainingMs: number): string {
+  const totalSec = Math.max(1, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins === 0) return `${secs}s`;
+  return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
+}
+
+/** Requests a `@here` cover ping in the linked Discord thread (5-minute cooldown per spot). */
+export function requestCover(
+  state: RoomState,
+  spotIndex: number,
+  actor: UserRef,
+  now: number = Date.now()
+): StateOutcome {
+  if (state.status !== "active") {
+    return { ok: false, error: "This map queue has ended." };
+  }
+  if (!state.messageId || !state.channelId || state.channelId === "web") {
+    return { ok: false, error: COVER_NOT_LINKED_ERROR };
+  }
+  const spot = Number.isInteger(spotIndex) ? state.spots[spotIndex] : undefined;
+  if (!spot) return { ok: false, error: "That platform no longer exists." };
+  if (spot.pendingOffer) {
+    return { ok: false, error: COVER_OFFER_ACTIVE_ERROR };
+  }
+  if (spot.coverRequestedAt != null && now - spot.coverRequestedAt < COVER_REQUEST_COOLDOWN_MS) {
+    const wait = formatShortWait(COVER_REQUEST_COOLDOWN_MS - (now - spot.coverRequestedAt));
+    return {
+      ok: false,
+      error: `${COVER_COOLDOWN_PREFIX} **${spot.label}**. Try again in ${wait}.`
+    };
+  }
+
+  const next = cloneState(state);
+  const nextSpot = next.spots[spotIndex]!;
+  nextSpot.coverRequestedAt = now;
+  bumpRevision(next, now, false);
+
+  const requesterName = sanitizeLabel(actor.ign || actor.name, 32) || "Someone";
+  const spotLabel = `${nextSpot.index + 1} · ${nextSpot.label}`;
+  return {
+    ok: true,
+    state: next,
+    visualChanged: false,
+    reply: `Pinged Discord for cover on **${spotLabel}**.`,
+    coverRequest: {
+      spotIndex: nextSpot.index,
+      spotLabel,
+      requesterName,
+      isOpen: !nextSpot.occupant,
+      leavingAt: nextSpot.occupant ? (nextSpot.leavingAt ?? null) : null,
+      requestedAt: now
+    }
   };
 }

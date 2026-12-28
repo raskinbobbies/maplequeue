@@ -40,6 +40,7 @@ import {
   canManageRoom,
   removeUser,
   reorderQueue,
+  requestCover,
   seatOrMoveUser,
   serializeRoomForWeb,
   isStaleDiscordCode,
@@ -172,6 +173,14 @@ export type RoomCommand =
       spotIndex: number;
       actor: UserRef;
       isMod: boolean;
+    }
+  | {
+      type: "request_cover";
+      interactionId: string;
+      roomId: string;
+      sourceMessageId?: string;
+      spotIndex: number;
+      actor: UserRef;
     }
   | {
       type: "seat_move";
@@ -453,6 +462,18 @@ export class MapRoomDO extends DurableObject<Env> {
           channel_id TEXT NOT NULL,
           room_id TEXT NOT NULL,
           requested_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          next_retry_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_cover_pings (
+          id TEXT PRIMARY KEY,
+          channel_id TEXT NOT NULL,
+          room_id TEXT NOT NULL,
+          spot_index INTEGER NOT NULL,
+          requester_name TEXT NOT NULL,
+          is_open INTEGER NOT NULL,
+          leaving_at INTEGER,
           expires_at INTEGER NOT NULL,
           next_retry_at INTEGER NOT NULL,
           attempts INTEGER NOT NULL
@@ -890,6 +911,32 @@ export class MapRoomDO extends DurableObject<Env> {
     }
   }
 
+  /** Queues a `@here` cover request ping inside the linked Discord thread. */
+  private enqueueCoverPing(
+    state: RoomState,
+    req: NonNullable<Extract<StateOutcome, { ok: true }>["coverRequest"]>,
+    now: number
+  ): void {
+    const { channelId, messageId, roomId } = state;
+    if (!messageId || !channelId || channelId === "web") return;
+    // Doubles as the Discord nonce, capped at 25 characters
+    const id = `c${req.requestedAt.toString(36)}-${req.spotIndex}-${roomId.slice(-8)}`;
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO pending_cover_pings
+       (id, channel_id, room_id, spot_index, requester_name, is_open, leaving_at, expires_at, next_retry_at, attempts)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      id,
+      channelId,
+      roomId,
+      req.spotIndex,
+      req.requesterName,
+      req.isOpen ? 1 : 0,
+      req.leavingAt,
+      now + EXPIRY_PING_MAX_AGE_MS,
+      Math.max(now, this.getBlockedUntil())
+    );
+  }
+
   private async resolveDiscordMentionId(
     guildId: string | undefined,
     world: string,
@@ -933,6 +980,11 @@ export class MapRoomDO extends DurableObject<Env> {
         "SELECT next_retry_at FROM pending_leader_pings ORDER BY next_retry_at ASC LIMIT 1"
       )
       .toArray();
+    const cRows = this.ctx.storage.sql
+      .exec<{ next_retry_at: number }>(
+        "SELECT next_retry_at FROM pending_cover_pings ORDER BY next_retry_at ASC LIMIT 1"
+      )
+      .toArray();
     const dRows = this.ctx.storage.sql
       .exec<{ next_retry_at: number }>(
         "SELECT next_retry_at FROM pending_deletes ORDER BY next_retry_at ASC LIMIT 1"
@@ -941,6 +993,7 @@ export class MapRoomDO extends DurableObject<Env> {
     const candidates: number[] = [];
     if (xRows[0]) candidates.push(xRows[0].next_retry_at);
     if (lRows[0]) candidates.push(lRows[0].next_retry_at);
+    if (cRows[0]) candidates.push(cRows[0].next_retry_at);
     if (dRows[0]) candidates.push(dRows[0].next_retry_at);
     if (eRows[0]) candidates.push(eRows[0].next_retry_at);
     if (pRows[0]) candidates.push(pRows[0].next_retry_at);
@@ -999,6 +1052,7 @@ export class MapRoomDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec("DELETE FROM pending_edits");
         this.ctx.storage.sql.exec("DELETE FROM pending_pings");
         this.ctx.storage.sql.exec("DELETE FROM pending_expiry_pings");
+        this.ctx.storage.sql.exec("DELETE FROM pending_cover_pings");
         this.ctx.storage.sql.exec("DELETE FROM pending_deletes");
         this.ctx.storage.sql.exec("DELETE FROM message_attachments");
       });
@@ -1851,6 +1905,9 @@ export class MapRoomDO extends DurableObject<Env> {
       case "claim":
         outcome = claimSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now);
         break;
+      case "request_cover":
+        outcome = requestCover(current, cmd.spotIndex, cmd.actor, now);
+        break;
       case "seat_move":
         outcome = seatOrMoveUser(
           current,
@@ -1946,6 +2003,9 @@ export class MapRoomDO extends DurableObject<Env> {
         }
         if (!current.pendingLeaderClaim && outcome.state.pendingLeaderClaim) {
           this.enqueueLeaderClaimPing(outcome.state, now);
+        }
+        if (outcome.coverRequest) {
+          this.enqueueCoverPing(outcome.state, outcome.coverRequest, now);
         }
       }
       this.recordSeen(cmd.interactionId, res, now);

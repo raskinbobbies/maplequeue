@@ -17,6 +17,14 @@ export interface MutationResult {
   visualChanged: boolean;
   reply: string;
   promoted?: { user: UserRef; spotIndex: number; spotLabel: string; offerExpiresAt?: number };
+  coverRequest?: {
+    spotIndex: number;
+    spotLabel: string;
+    requesterName: string;
+    isOpen: boolean;
+    leavingAt: number | null;
+    requestedAt: number;
+  };
 }
 
 export interface MutationError {

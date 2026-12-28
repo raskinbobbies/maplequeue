@@ -40,6 +40,9 @@ export {
 } from "./state/queue-ops.ts";
 export {
   claimSpot,
+  COVER_COOLDOWN_PREFIX,
+  COVER_NOT_LINKED_ERROR,
+  COVER_OFFER_ACTIVE_ERROR,
   ETA_FORBIDDEN_ERROR,
   ETA_STALE_ERROR,
   expirePendingOffers,
@@ -47,6 +50,7 @@ export {
   leaveRoom,
   offerSpot,
   removeUser,
+  requestCover,
   seatOrMoveUser,
   setSpotEta,
   type LeaveScope

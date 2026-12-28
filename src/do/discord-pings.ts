@@ -46,6 +46,19 @@ export type PendingExpiryPingRow = {
   attempts: number;
 };
 
+export type PendingCoverPingRow = {
+  id: string;
+  channel_id: string;
+  room_id: string;
+  spot_index: number;
+  requester_name: string;
+  is_open: number;
+  leaving_at: number | null;
+  expires_at: number;
+  next_retry_at: number;
+  attempts: number;
+};
+
 export const MAX_SYNC_ATTEMPTS = 5;
 export const BACKOFF_MS = [2000, 5000, 15000, 30000, 60000, 300000];
 export const DISCORD_THREAD_ARCHIVED_CODE = 50083;
@@ -376,6 +389,86 @@ export async function flushExpiryPings(
       const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
       sql.exec(
         "UPDATE pending_expiry_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
+        Date.now() + delayMs,
+        ping.attempts + 1,
+        ping.id
+      );
+    }
+  }
+}
+
+/** Sends queued `@here` cover requests inside the linked Discord thread. */
+export async function flushCoverPings(
+  host: DiscordPingHost,
+  stickyRepostRooms: Set<string>
+): Promise<void> {
+  const { sql } = host.storage;
+  const due = sql
+    .exec<PendingCoverPingRow>(
+      "SELECT id, channel_id, room_id, spot_index, requester_name, is_open, leaving_at, expires_at, next_retry_at, attempts FROM pending_cover_pings WHERE next_retry_at <= ? ORDER BY next_retry_at ASC",
+      Date.now()
+    )
+    .toArray();
+  const drop = (id: string) => sql.exec("DELETE FROM pending_cover_pings WHERE id = ?", id);
+
+  for (const ping of due) {
+    if (Date.now() < host.getBlockedUntil()) return;
+    const send = async (): Promise<boolean> => {
+      const latest = host.loadState();
+      const spot = latest?.spots[ping.spot_index];
+      if (
+        Date.now() >= ping.expires_at ||
+        latest?.roomId !== ping.room_id ||
+        latest.status !== "active" ||
+        !spot ||
+        spot.pendingOffer
+      ) {
+        return false;
+      }
+      const safeSpot = sanitizeLabel(spot.label, 24) || `Spot ${spot.index + 1}`;
+      const safeMap = sanitizeLabel(latest.mapName, 56) || "Map";
+      const safeRequester = sanitizeLabel(ping.requester_name, 32) || "Someone";
+      const spotTitle = `**${spot.index + 1} · ${safeSpot}**`;
+      const timing = !spot.occupant
+        ? " (open now)"
+        : spot.leavingAt != null && spot.leavingAt > Date.now()
+          ? `, leaving <t:${Math.floor(spot.leavingAt / 1000)}:R>`
+          : "";
+      const content = !spot.occupant
+        ? `@here Need someone to cover ${spotTitle}${timing} at **${safeMap} (Ch. ${latest.ch})** (requested by ${safeRequester}).`
+        : `@here Need someone to cover ${spotTitle} at **${safeMap} (Ch. ${latest.ch})**${timing} (requested by ${safeRequester}).`;
+      await host.discord.sendCoverPing(ping.channel_id, content, ping.id);
+      return true;
+    };
+    try {
+      const sent = await withUnarchive(host.discord, ping.channel_id, send);
+      drop(ping.id);
+      if (sent) {
+        stickyRepostRooms.add(ping.room_id);
+        host.setLastBoardActivityAt(0);
+      }
+    } catch (err) {
+      const status = err instanceof DiscordApiError ? err.status : 0;
+      if (err instanceof DiscordApiError && status === 429) {
+        const retryAt = Date.now() + (err.retryAfterMs ?? 2000);
+        host.storage.transactionSync(() => {
+          host.setBlockedUntil(retryAt);
+          sql.exec(
+            "UPDATE pending_cover_pings SET next_retry_at = ? WHERE id = ?",
+            retryAt,
+            ping.id
+          );
+        });
+        return;
+      }
+      if ((status >= 400 && status < 500) || ping.attempts + 1 >= MAX_SYNC_ATTEMPTS) {
+        drop(ping.id);
+        console.error("Dropping cover ping:", err);
+        continue;
+      }
+      const delayMs = BACKOFF_MS[Math.min(ping.attempts, BACKOFF_MS.length - 1)] ?? 5000;
+      sql.exec(
+        "UPDATE pending_cover_pings SET next_retry_at = ?, attempts = ? WHERE id = ?",
         Date.now() + delayMs,
         ping.attempts + 1,
         ping.id

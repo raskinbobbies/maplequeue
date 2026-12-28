@@ -60,7 +60,7 @@ describe("MapRoomDO spot offer expiry", () => {
             await duringUnarchive();
             return Response.json({});
           }
-          if (typeof body.content === "string" && body.content.startsWith("⏰")) {
+          if (typeof body.content === "string" && (body.content.startsWith("⏰") || body.content.startsWith("@here "))) {
             noticeAttempts += 1;
             if (archived) return archivedError();
             if (noticeStatus !== 200) return failure(noticeStatus);
@@ -420,5 +420,39 @@ describe("MapRoomDO spot offer expiry", () => {
     await room.alarm();
     await first.flush();
     expect(notices).toHaveLength(1);
+  });
+
+  it("sends a @here cover ping in the thread, strips @everyone, and enforces the 5-minute cooldown", async () => {
+    const { room, flush, command, rows } = await setup();
+    notices.length = 0;
+    await command({
+      type: "request_cover",
+      spotIndex: 0,
+      actor: { id: "999999999999999999", name: "Bob", ign: "Shyboii", avatar: null }
+    });
+    expect(rows("pending_cover_pings")).toEqual([]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.content).toBe(
+      "@here Need someone to cover **1 · Top** (open now) at **Map (Ch. 1)** (requested by Shyboii)."
+    );
+    expect(notices[0]!.allowed_mentions).toEqual({ parse: ["everyone"] });
+
+    // Cooldown rejects an immediate duplicate
+    const againRes = await room.fetch(
+      new Request("https://room.internal/command", {
+        method: "POST",
+        body: JSON.stringify({
+          interactionId: "cover-dup",
+          roomId: "r1",
+          type: "request_cover",
+          spotIndex: 0,
+          actor: { id: "999999999999999999", name: "Bob", ign: "Shyboii", avatar: null }
+        })
+      })
+    );
+    const again = (await againRes.json()) as { ok: boolean; reply: string };
+    await flush();
+    expect(again.ok).toBe(false);
+    expect(again.reply).toContain("Cover was already requested");
   });
 });
