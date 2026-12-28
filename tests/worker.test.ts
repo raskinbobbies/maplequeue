@@ -336,7 +336,7 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
           )
         ).json()) as { type: number; data: { content: string; components?: unknown[] } };
         expect(res.type).toBe(4);
-        expect(res.data.content).toContain("Manage Players");
+        expect(res.data.content).toContain("Move Players");
         expect(JSON.stringify(res.data.components)).toContain("mq:room77:mp_pick");
       }
 
@@ -1198,7 +1198,8 @@ describe("Discord ClassicRank verification", () => {
   it("offers the sync button only on ephemeral verified replies", async () => {
     const { upstream, link, slash, send, edits, sentCmds } = await setup();
     await link();
-    expect(edits.at(-1)?.components).toBeUndefined();
+    expect(JSON.stringify(edits.at(-1)?.components)).toContain("mq:launcher:verify");
+    expect(JSON.stringify(edits.at(-1)?.components)).not.toContain("mlh1.");
 
     upstream.discord = () => Response.json({ data: [{ name: "Alpha", world: "windia" }] });
     expect((await link()).data?.flags).toBe(64);
@@ -1262,6 +1263,31 @@ describe("Discord ClassicRank verification", () => {
     expect(edits.at(-1)?.content).toBe("✓ **Alpha** (Windia) verified instantly via ClassicRank!\nKeep this link private (expires in 5m).");
     expectSyncButton(edits.at(-1)?.components);
     expect(claims.get("alpha")?.ownerId).toBe("discord:42");
+  });
+
+  it("handles the board Verify IGN button for unlinked, unverified, and verified users", async () => {
+    const { upstream, link, send, edits } = await setup();
+
+    // Unlinked user clicking Verify IGN opens the Link IGN modal directly
+    const unlinked = await send(3, { custom_id: "mq:launcher:verify" });
+    expect(unlinked.type).toBe(9);
+    expect((unlinked.data as { custom_id?: string }).custom_id).toBe("mq:launcher:ign_modal");
+
+    // Linked but unverified user starts whisper verification with a Change IGN escape hatch
+    await link();
+    const started = await send(3, { custom_id: "mq:launcher:verify" });
+    expect(started.type).toBe(5);
+    expect(edits.at(-1)?.content).toContain("in-game whisper");
+    expect(JSON.stringify(edits.at(-1)?.components)).toContain("mq:launcher:ign");
+
+    // Already verified user gets Sync to Website + Change IGN
+    upstream.discord = () => Response.json({ data: [{ name: "Alpha", world: "windia" }] });
+    await link();
+    const already = await send(3, { custom_id: "mq:launcher:verify" });
+    expect(already.type).toBe(4);
+    expect((already.data as { content?: string })?.content).toContain("already **✓ Verified**");
+    expectSyncButton(already.data?.components);
+    expect(JSON.stringify(already.data?.components)).toContain("mq:launcher:ign");
   });
 
   it("shows whisper instructions and handles the swap and check buttons", async () => {
@@ -1723,6 +1749,62 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     await add("GuestF", "2");
     expect((await state()).spots[1]?.occupant?.ign).toBe("GuestF");
     expect((await add("GuestG", "q9")).data.content).toContain("Unknown spot");
+  });
+
+  it("navigates Leader Tools hub sub-panels and exposes Leaving in~ to seated non-leaders", async () => {
+    const { press, state } = await setup();
+    await press(`mp_remove:${(await state()).publicAliases!["u1"]!}`);
+
+    // Leader opens Leader Tools hub (4 buttons)
+    const rid = (await state()).roomId;
+    const hub = await press("leader_tools", undefined, "u1");
+    expect(hub.type).toBe(4);
+    expect(hub.data.content).toContain("Leader Tools —");
+    const hubJson = JSON.stringify(hub.data.components);
+    for (const id of ["addign", "lt_players", "lt_eta", "lt_manage"]) {
+      expect(hubJson).toContain(`mq:${rid}:${id}`);
+    }
+
+    // Empty-room Leaving in~ keeps the Leader Tools buttons with the notice above
+    const emptyEta = await press("lt_eta", undefined, "u1");
+    expect(emptyEta.type).toBe(7);
+    expect(emptyEta.data.content).toContain("No one is seated");
+    expect(JSON.stringify(emptyEta.data.components)).toContain(`mq:${rid}:lt_manage`);
+
+    // Move Players and Map Settings navigate in-place and include ← Leader Tools
+    const players = await press("lt_players", undefined, "u1");
+    expect(players.type).toBe(7);
+    expect(players.data.content).toContain("Move Players —");
+    expect(JSON.stringify(players.data.components)).toContain(`mq:${rid}:lt_back`);
+
+    const settings = await press("lt_manage", undefined, "u1");
+    expect(settings.type).toBe(7);
+    expect(settings.data.content).toContain("Map Settings —");
+    expect(JSON.stringify(settings.data.components)).toContain(`mq:${rid}:lt_back`);
+
+    const back = await press("lt_back", undefined, "u1");
+    expect(back.type).toBe(7);
+    expect(back.data.content).toContain("Leader Tools —");
+
+    // Seat u2, then verify non-leader clicking Leader Tools gets both Request Leadership and Leaving in~
+    const u2Alias = (await state()).publicAliases!["u2"]!;
+    await press(`mp_seat:${u2Alias}`, ["0"], "u1");
+
+    const leaderEta = await press("lt_eta", undefined, "u1");
+    expect(leaderEta.type).toBe(7);
+    expect(leaderEta.data.content).toContain("Leaving in~ — Spot 1");
+    expect(JSON.stringify(leaderEta.data.components)).toContain(`mq:${rid}:lt_back`);
+
+    const nonLeader = await press("leader_tools", undefined, "u2");
+    expect(nonLeader.type).toBe(4);
+    expect(nonLeader.data.content).toContain("Only the current Leader or a Mod can open Leader Tools");
+    expect(JSON.stringify(nonLeader.data.components)).toContain(`mq:${rid}:claim_leader`);
+    expect(JSON.stringify(nonLeader.data.components)).toContain(`mq:${rid}:lt_eta`);
+
+    const ownEta = await press("lt_eta", undefined, "u2");
+    expect(ownEta.type).toBe(7);
+    expect(ownEta.data.content).toContain("Leaving in~ — Spot 1");
+    expect(JSON.stringify(ownEta.data.components)).not.toContain(`mq:${rid}:lt_back`);
   });
 });
 

@@ -34,6 +34,7 @@ import {
   buildQueuePreferencePayload,
   buildEtaPanelPayload,
   buildLeaderRequestPayload,
+  buildLeaderToolsPayload,
   buildPassIgnModal,
   TYPE_IGN_VALUE
 } from "./format.ts";
@@ -94,7 +95,8 @@ export { MapRoomDO } from "./room-do.ts";
 
 /** Component actions whose first step is reading the live room state. */
 const STATE_PANEL_ACTIONS = new Set([
-  "open_web", "manage_players", "move_menu", "remove_menu", "mp_back", "move_back", "manage",
+  "open_web", "leader_tools", "lt_back", "lt_players", "lt_eta", "lt_manage",
+  "manage_players", "move_menu", "remove_menu", "mp_back", "move_back", "manage",
   "manage_back", "eta_menu", "eta_pick", "eta_set", "editch", "editspots", "editspots_text", "addign",
   "mp_pick", "mp_more", "assign_user"
 ]);
@@ -460,9 +462,45 @@ async function handleComponent(
   // Help works for everyone: no linked IGN or live room needed
   if (parsed.action === "help") return ephemeralReply(buildDiscordHelpText());
 
-  // Always allow linking IGN and leaving a queue/spot even before linking an IGN
+  // Always allow linking/verifying IGN and leaving a queue/spot even before linking an IGN
   if (parsed.roomId === "launcher" && parsed.action === "ign") {
     return Response.json(buildLinkIgnModal(parsed.arg));
+  }
+
+  if (parsed.roomId === "launcher" && parsed.action === "verify") {
+    const guildId = interaction.guild_id;
+    const channelId = interaction.channel_id;
+    const profile = await fetchUserProfile(env, guildId, actor.id);
+    if (!profile || !profile.ign) {
+      return Response.json(buildLinkIgnModal());
+    }
+    const changeIgnBtn = { type: 2, style: 2, label: "Change IGN", custom_id: buildCustomId("launcher", "ign") };
+    const ownerId = `discord:${actor.id}`;
+    const existingVerified = await lookupVerifiedIgn(env, profile.ign, profile.world);
+    if (isVerifiedOwner(existingVerified, ownerId)) {
+      const rows = (await syncPassRows(env, actor.id, profile.ign, profile.world)) as Array<{
+        type: number;
+        components: unknown[];
+      }>;
+      rows[0]!.components.push(changeIgnBtn);
+      return ephemeralReply(
+        `**${profile.ign}** (${profile.world}) is already **✓ Verified** and locked to your Discord account!${SYNC_PASS_NOTE}`,
+        rows
+      );
+    }
+    if (!env.CLASSICRANK_API_KEY?.trim()) {
+      return ephemeralReply(
+        `Automated IGN verification for **${profile.ign}** (${profile.world}) is temporarily unavailable. You can still use MapleQueue normally with your linked IGN.`,
+        [{ type: 1, components: [changeIgnBtn] }]
+      );
+    }
+    return respondVerify(
+      interaction,
+      env,
+      ctx,
+      () => startDiscordVerification(env, guildId, channelId, interaction.id, actor, profile),
+      false
+    );
   }
 
   if (parsed.roomId === "verify") {
@@ -587,13 +625,37 @@ async function handleComponent(
     return ephemeralReply("Unknown action.");
   }
 
-  if (parsed.action === "pick" || parsed.action === "custom" || parsed.action === "ign" || parsed.action === "attach") {
+  if (
+    parsed.action === "pick" ||
+    parsed.action === "custom" ||
+    parsed.action === "ign" ||
+    parsed.action === "verify" ||
+    parsed.action === "attach"
+  ) {
     return ephemeralReply("Invalid button payload.");
+  }
+
+  if (parsed.action === "leader_tools" || parsed.action === "lt_back") {
+    const fromBoard = parsed.action === "leader_tools";
+    const state = await panelState();
+    if (
+      !state ||
+      state.status !== "active" ||
+      state.roomId !== parsed.roomId ||
+      (fromBoard && sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+    ) {
+      return ephemeralReply("That map queue is no longer active.");
+    }
+    if (!canManageRoom(state, linkedActor, isMod)) {
+      return Response.json({ type: fromBoard ? 4 : 7, data: buildLeaderRequestPayload(state, linkedActor) });
+    }
+    return Response.json({ type: fromBoard ? 4 : 7, data: buildLeaderToolsPayload(state) });
   }
 
   // Old posted boards and ephemerals still send the move/remove ids
   const opensPlayerList = ["manage_players", "move_menu", "remove_menu"].includes(parsed.action);
-  if (opensPlayerList || parsed.action === "mp_back" || parsed.action === "move_back") {
+  const fromLeaderToolsPlayers = parsed.action === "lt_players" || parsed.action === "mp_back";
+  if (opensPlayerList || fromLeaderToolsPlayers || parsed.action === "move_back") {
     const state = await panelState();
     if (
       !state ||
@@ -606,33 +668,42 @@ async function handleComponent(
     if (!canManageRoom(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can manage players.");
     }
-    return Response.json({ type: opensPlayerList ? 4 : 7, data: buildPlayerListPayload(state) });
+    return Response.json({
+      type: opensPlayerList ? 4 : 7,
+      data: buildPlayerListPayload(state, { showBack: fromLeaderToolsPlayers })
+    });
   }
 
-  if (parsed.action === "manage" || parsed.action === "manage_back") {
+  if (parsed.action === "manage" || parsed.action === "manage_back" || parsed.action === "lt_manage") {
+    const fromBoard = parsed.action === "manage";
     const state = await panelState();
     if (
       !state ||
       state.status !== "active" ||
       state.roomId !== parsed.roomId ||
-      (parsed.action === "manage" && sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
+      (fromBoard && sourceMessageId && state.messageId && state.messageId !== sourceMessageId)
     ) {
       return ephemeralReply("That map queue is no longer active.");
     }
     if (!canManageRoom(state, linkedActor, isMod)) {
-      return Response.json({ type: 4, data: buildLeaderRequestPayload(state, linkedActor) });
+      return Response.json({ type: fromBoard ? 4 : 7, data: buildLeaderRequestPayload(state, linkedActor) });
     }
     const verifyPass = await handoffForVerifiedActor(env, interaction.guild_id, linkedActor);
     const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod, verifyPass).catch(
       () => undefined
     );
     return Response.json({
-      type: parsed.action === "manage_back" ? 7 : 4,
-      data: buildManagePanelPayload(state, { isMod, actor: linkedActor, webUrl })
+      type: fromBoard ? 4 : 7,
+      data: buildManagePanelPayload(state, { isMod, actor: linkedActor, webUrl, showBack: !fromBoard })
     });
   }
 
-  if (parsed.action === "eta_menu" || parsed.action === "eta_pick" || parsed.action === "eta_set") {
+  if (
+    parsed.action === "eta_menu" ||
+    parsed.action === "lt_eta" ||
+    parsed.action === "eta_pick" ||
+    parsed.action === "eta_set"
+  ) {
     const fromBoard = parsed.action === "eta_menu";
     const isActive = (s: RoomState | null): s is RoomState =>
       Boolean(s && s.status === "active" && s.roomId === parsed.roomId);
@@ -669,18 +740,29 @@ async function handleComponent(
       state = await fetchRoomState(stub).catch(() => null);
     }
 
+    const manager = isActive(state) && canManageRoom(state, linkedActor, isMod);
     const panel = isActive(state)
-      ? buildEtaPanelPayload(state, linkedActor, isMod, selected)
+      ? buildEtaPanelPayload(state, linkedActor, isMod, selected, { showBack: !fromBoard && manager })
       : "That map queue is no longer active.";
     if (fromBoard) {
       return typeof panel === "string" ? ephemeralReply(panel) : Response.json({ type: 4, data: panel });
     }
+    if (typeof panel === "string") {
+      if (isActive(state) && manager) {
+        const hub = buildLeaderToolsPayload(state);
+        return Response.json({
+          type: 7,
+          data: { ...hub, content: `${notice || panel}\n\n${hub.content}` }
+        });
+      }
+      return Response.json({
+        type: 7,
+        data: { flags: DISCORD_EPHEMERAL, content: notice || panel, allowed_mentions: { parse: [] }, components: [] }
+      });
+    }
     return Response.json({
       type: 7,
-      data:
-        typeof panel === "string"
-          ? { flags: DISCORD_EPHEMERAL, content: notice || panel, allowed_mentions: { parse: [] }, components: [] }
-          : { ...panel, content: notice ? `${notice}\n\n${panel.content}` : panel.content }
+      data: { ...panel, content: notice ? `${notice}\n\n${panel.content}` : panel.content }
     });
   }
 
@@ -778,7 +860,7 @@ async function handleComponent(
     const panel =
       state && state.status === "active" && canManageRoom(state, linkedActor, isMod)
         ? (buildPlayerPanelPayload(state, resolveRealRoomUserId(state, targetUserId)) ??
-          buildPlayerListPayload(state))
+          buildPlayerListPayload(state, { showBack: true }))
         : null;
     return Response.json({
       type: 7,

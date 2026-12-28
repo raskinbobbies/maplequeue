@@ -270,8 +270,29 @@ function renderBoard(
   });
 
   if (state.status === "active") {
+    const contextButton: DiscordComponent = !state.leaderId
+      ? {
+          type: 2,
+          style: 2, // Secondary
+          label: "👑 Claim Leader",
+          custom_id: buildCustomId(state.roomId, "claim_leader")
+        }
+      : state.pendingLeaderClaim
+        ? {
+            type: 2,
+            style: 3, // Success
+            label: "✋ Keep Leader",
+            custom_id: buildCustomId(state.roomId, "cancel_leader_claim")
+          }
+        : {
+            type: 2,
+            style: 2, // Secondary
+            label: "? Help",
+            custom_id: buildCustomId(state.roomId, "help")
+          };
+
     containerChildren.push({
-      type: 1, // ActionRow — player actions
+      type: 1, // ActionRow — single clean row (5 is Discord's row limit)
       components: [
         {
           type: 2,
@@ -287,65 +308,17 @@ function renderBoard(
         },
         {
           type: 2,
-          style: 2,
-          label: "My IGN",
-          custom_id: buildCustomId("launcher", "ign")
+          style: 2, // Secondary
+          label: "Verify IGN",
+          custom_id: buildCustomId("launcher", "verify")
         },
-        {
-          type: 2,
-          style: 2,
-          label: "🌐 Open in Web",
-          custom_id: buildCustomId(state.roomId, "open_web")
-        },
-        {
-          type: 2,
-          style: 2,
-          label: "? Help",
-          custom_id: buildCustomId(state.roomId, "help")
-        }
-      ]
-    });
-    containerChildren.push({
-      type: 1, // ActionRow — ETA, leader & admin controls (5 is Discord's row limit)
-      components: [
         {
           type: 2,
           style: 1, // Primary
-          label: "Manage Players",
-          custom_id: buildCustomId(state.roomId, "manage_players")
+          label: "Leader Tools",
+          custom_id: buildCustomId(state.roomId, "leader_tools")
         },
-        {
-          type: 2,
-          style: 2, // Secondary
-          label: "⏰ Leaving in~",
-          custom_id: buildCustomId(state.roomId, "eta_menu")
-        },
-        {
-          type: 2,
-          style: 2, // Secondary
-          label: "Map Settings",
-          custom_id: buildCustomId(state.roomId, "manage")
-        },
-        !state.leaderId
-          ? {
-              type: 2,
-              style: 2, // Secondary
-              label: "👑 Claim Leader",
-              custom_id: buildCustomId(state.roomId, "claim_leader")
-            }
-          : state.pendingLeaderClaim
-            ? {
-                type: 2,
-                style: 3, // Success
-                label: "✋ Keep Leader",
-                custom_id: buildCustomId(state.roomId, "cancel_leader_claim")
-              }
-            : {
-                type: 2,
-                style: 2, // Secondary
-                label: "📌 Bump",
-                custom_id: buildCustomId(state.roomId, "bump")
-              }
+        contextButton
       ]
     });
   } else {
@@ -473,20 +446,19 @@ export function buildDiscordHelpText(): string {
   return [
     "## MapleQueue — Quick Guide",
     "**Join a queue**",
-    "1. Click **Link Maple IGN** once (**My IGN** on a map board).",
+    "1. Click **Link Maple IGN** once (or **Verify IGN** on a map board).",
     "2. Click **+ Join Queue** and pick your platform spot(s), or Any.",
-    "3. When the Party Leader offers you a spot, click **✓ Claim Spot** within **5 minutes**, or use **🌐 Open in Web** for live chimes and drag-and-drop.",
+    "3. When the Party Leader offers you a spot, click **✓ Claim Spot** within **5 minutes**, or open the MapleLounge link under the map title for live chimes and drag-and-drop.",
     "",
     "**Verify your IGN (optional)**",
-    "Already verified on [ClassicRank](<https://classicrank.com>)? Linking your IGN verifies you instantly. Otherwise run `/map verify` and whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",
+    "Click **Verify IGN** on any board (or run `/map verify`). Already verified on [ClassicRank](<https://classicrank.com>)? You verify instantly; otherwise whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",
     "",
-    "**Party Leader controls**",
-    "• On the board: **↑ Offer #1** / **↑ Offer Next**, **Manage Players** (add in-game guests, seat, queue, pass Leader, remove), **📌 Bump**.",
-    "• **Map Settings:** edit channel (1–40) or spots, pass leadership or step down, bump or end the map.",
-    "• **⏰ Leaving in~:** seated players can share when they're leaving (Leader/Mods can set it for anyone seated).",
+    "**Leader Tools**",
+    "• On the board: **↑ Offer #1** / **↑ Offer Next**, plus **Leader Tools**.",
+    "• Inside **Leader Tools:** **+ Add Player** (add in-game guests), **Move Players** (seat, queue, offer, pass Leader, remove), **⏰ Leaving in~**, and **Map Settings** (edit channel 1–40 or spots, pass leadership or step down, bump, end map).",
+    "• Seated players can also click **Leader Tools → ⏰ Leaving in~** to share when they're leaving.",
     "• The Leader stays Leader even after leaving their spot or the queue.",
-    "• **Leader AFK?** Anyone with a linked IGN uses **Map Settings → Request Leadership** (3m unless the Leader keeps it).",
-    "• **🌐 Open in Web:** drag-and-drop buddies, move pins, add one-line spot notes (like `Rec. Lv 55+`).",
+    "• **Leader AFK?** Anyone with a linked IGN uses **Leader Tools → Request Leadership** (3m unless the Leader keeps it).",
     "",
     "**Sync a web room**",
     "Start a map on [maplelounge.app](<https://maplelounge.app>), copy its room code, then click **Sync Web Room** on the launcher (or `/map attach <code>`).",

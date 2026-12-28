@@ -243,8 +243,26 @@ export function buildLeaveChoicePayload(state: RoomState, userId: string): Ephem
   ]);
 }
 
-/** Step 1 of Manage Players: pick anyone in the room. */
-export function buildPlayerListPayload(state: RoomState): EphemeralPanel {
+/** Leader Tools hub: Add Player, Move Players, Leaving in~, and Map Settings. */
+export function buildLeaderToolsPayload(state: RoomState): EphemeralPanel {
+  return ephemeralPanel(`**Leader Tools — ${state.mapName} (Ch. ${state.ch})**`, [
+    {
+      type: 1,
+      components: [
+        { type: 2, style: 1, label: "+ Add Player", custom_id: buildCustomId(state.roomId, "addign") },
+        { type: 2, style: 2, label: "Move Players", custom_id: buildCustomId(state.roomId, "lt_players") },
+        { type: 2, style: 2, label: "⏰ Leaving in~", custom_id: buildCustomId(state.roomId, "lt_eta") },
+        { type: 2, style: 2, label: "Map Settings", custom_id: buildCustomId(state.roomId, "lt_manage") }
+      ]
+    }
+  ]);
+}
+
+/** Step 1 of Manage/Move Players: pick anyone in the room. */
+export function buildPlayerListPayload(
+  state: RoomState,
+  opts: { showBack?: boolean } = {}
+): EphemeralPanel {
   const options = listRoomPlayers(state).map((p) => ({
     label: truncateCodePoints(p.user.ign || p.user.name, 100),
     value: opaqueRoomUserId(state, p.user.id),
@@ -261,11 +279,14 @@ export function buildPlayerListPayload(state: RoomState): EphemeralPanel {
   rows.push({
     type: 1,
     components: [
-      { type: 2, style: 1, label: "+ Add Player", custom_id: buildCustomId(state.roomId, "addign") }
+      { type: 2, style: 1, label: "+ Add Player", custom_id: buildCustomId(state.roomId, "addign") },
+      ...(opts.showBack
+        ? [{ type: 2, style: 2, label: "← Leader Tools", custom_id: buildCustomId(state.roomId, "lt_back") }]
+        : [])
     ]
   });
   const empty = options.length === 0 ? "\n_No players in this room or waitlist yet._" : "";
-  return ephemeralPanel(`**Manage Players — ${state.mapName} (Ch. ${state.ch})**${empty}`, rows);
+  return ephemeralPanel(`**Move Players — ${state.mapName} (Ch. ${state.ch})**${empty}`, rows);
 }
 
 /** The "⏰ Set ETA" panel, or the reason this player cannot use it. */
@@ -273,7 +294,8 @@ export function buildEtaPanelPayload(
   state: RoomState,
   actor: LeaderActor,
   isMod: boolean,
-  selectedSpot?: number
+  selectedSpot?: number,
+  opts: { showBack?: boolean } = {}
 ): EphemeralPanel | string {
   const manager = canManageRoom(state, actor, isMod);
   const userId = actorUserId(actor);
@@ -321,6 +343,14 @@ export function buildEtaPanelPayload(
       button(0, "Clear time", 2)
     ]
   });
+  if (opts.showBack) {
+    rows.push({
+      type: 1,
+      components: [
+        { type: 2, style: 2, label: "← Leader Tools", custom_id: buildCustomId(state.roomId, "lt_back") }
+      ]
+    });
+  }
 
   const current =
     target.leavingAt != null
@@ -436,24 +466,33 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string):
   return ephemeralPanel(`**Manage ${formatBoardUser(target)}** (${where})`, rows);
 }
 
-/** Shown to non-managers who open Map Settings: a way out when the Leader is AFK. */
+/** Shown to non-managers who open Leader Tools / Map Settings: a way out when the Leader is AFK. */
 export function buildLeaderRequestPayload(
   state: RoomState,
   actor: LeaderActor,
   now: number = Date.now()
 ): EphemeralPanel {
-  const button = (action: string, label: string, style: number): DiscordComponent[] => [
-    {
-      type: 1,
-      components: [{ type: 2, style, label, custom_id: buildCustomId(state.roomId, action) }]
-    }
-  ];
-  const panel = (detail: string, rows: DiscordComponent[] = []) =>
-    ephemeralPanel(`Only the current Leader or a Mod can open Map Settings.\n${detail}`, rows);
+  const uid = actorUserId(actor);
+  const seated = state.spots.some((s) => s.occupant?.id === uid);
+  const etaBtn: DiscordComponent | null = seated
+    ? { type: 2, style: 2, label: "⏰ Leaving in~", custom_id: buildCustomId(state.roomId, "lt_eta") }
+    : null;
+  const actionRow = (btn?: DiscordComponent): DiscordComponent[] => {
+    const items = [btn, etaBtn].filter((b): b is DiscordComponent => b !== null);
+    return items.length > 0 ? [{ type: 1, components: items }] : [];
+  };
+  const button = (action: string, label: string, style: number): DiscordComponent => ({
+    type: 2,
+    style,
+    label,
+    custom_id: buildCustomId(state.roomId, action)
+  });
+  const panel = (detail: string, btn?: DiscordComponent) =>
+    ephemeralPanel(`Only the current Leader or a Mod can open Leader Tools.\n${detail}`, actionRow(btn));
   const claim = state.pendingLeaderClaim;
   const isOwnClaim =
     claim &&
-    (claim.requester.id === actorUserId(actor) ||
+    (claim.requester.id === uid ||
       (typeof actor !== "string" && sameVerifiedUser(claim.requester, actor, state.world)));
   if (claim && isOwnClaim) {
     return panel(
@@ -479,7 +518,7 @@ export function buildLeaderRequestPayload(
 
 export function buildManagePanelPayload(
   state: RoomState,
-  opts: { isMod?: boolean; actor?: LeaderActor; webUrl?: string } = {}
+  opts: { isMod?: boolean; actor?: LeaderActor; webUrl?: string; showBack?: boolean } = {}
 ): {
   flags: number;
   content: string;
@@ -565,17 +604,27 @@ export function buildManagePanelPayload(
     components: actionButtons
   });
 
+  const footerButtons: DiscordComponent[] = [];
   if (opts.webUrl) {
+    footerButtons.push({
+      type: 2,
+      style: 5, // Link
+      label: "🌐 Open Synced Web Room (MapleLounge)",
+      url: opts.webUrl
+    });
+  }
+  if (opts.showBack) {
+    footerButtons.push({
+      type: 2,
+      style: 2, // Secondary
+      label: "← Leader Tools",
+      custom_id: buildCustomId(state.roomId, "lt_back")
+    });
+  }
+  if (footerButtons.length > 0) {
     rows.push({
       type: 1,
-      components: [
-        {
-          type: 2,
-          style: 5, // Link
-          label: "🌐 Open Synced Web Room (MapleLounge)",
-          url: opts.webUrl
-        }
-      ]
+      components: footerButtons
     });
   }
 
