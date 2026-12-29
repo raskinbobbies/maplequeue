@@ -2194,6 +2194,75 @@ describe("direct Web entry into Discord-opened rooms", () => {
     expect((await rawState()).queue).toHaveLength(0);
   });
 
+  it("accepts optional guest durations on queue entry and direct seating, and starts the timer at seating", async () => {
+    const { api, discordSession, rawState } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    const add = { action: "add_guest", guest: { ign: "Guest" }, preferredSpots: [1] };
+    for (const trainMinutes of [-5, 1.5, 721, "90"]) {
+      expect((await api({ ...add, trainMinutes }, leader)).status).toBe(400);
+    }
+    expect((await api({ ...add, trainMinutes: 90 }, await discordSession(MEMBER, "Other"))).body.ok).toBe(false);
+    expect((await rawState()).queue).toHaveLength(0);
+    const queued = await api({ ...add, trainMinutes: 90 }, leader);
+    expect(queued.body.state.queue[0]).toMatchObject({ trainMinutes: 90, preferredSpots: [1] });
+    expect((await api({ ...add, preferredSpots: [0] }, leader)).body.state.queue[0].trainMinutes).toBe(90);
+    expect((await api({ action: "seat_move", targetUserId: "guest_guest", spotIndex: 1 }, leader)).status).toBe(200);
+    const seated = (await rawState()).spots[1]!;
+    expect(seated.leavingAt).toBe(seated.seatedAt! + 90 * 60_000);
+    expect((await api({ action: "add_guest", guest: { ign: "Second" }, spotIndex: 0, trainMinutes: 45 }, leader)).status).toBe(200);
+    const direct = (await rawState()).spots[0]!;
+    expect(direct.leavingAt).toBe(direct.seatedAt! + 45 * 60_000);
+  });
+
+  it("only lets managers edit waiting guests and rejects edits after a guest is claimed", async () => {
+    const { api, rawState, discordSession, verified } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    const member = await discordSession(MEMBER, "Member");
+    await api({ action: "add_guest", guest: { ign: "Guest" }, preferredSpots: [1] }, leader);
+    const before = (await rawState()).queue[0]!;
+    const edit = { action: "set_guest_train", targetUserId: before.user.id, trainMinutes: 45 };
+    expect((await api(edit, member)).body.ok).toBe(false);
+    expect((await api({ ...edit, trainMinutes: 999 }, leader)).status).toBe(400);
+    expect((await rawState()).queue[0]!.trainMinutes).toBeUndefined();
+    expect((await api(edit, leader)).status).toBe(200);
+    expect((await rawState()).queue[0]).toEqual({ ...before, trainMinutes: 45 });
+    expect((await api({ ...edit, trainMinutes: null }, leader)).status).toBe(200);
+    expect((await rawState()).queue[0]).toEqual(before);
+    const claim = await api({ action: "adopt_guest", actor: { id: "web_guest", ign: "Guest" } },
+      await verified("Guest", "web:web_guest"));
+    expect(claim.status).toBe(200);
+    expect((await api(edit, leader)).body.ok).toBe(false);
+    expect((await api({ ...edit, targetUserId: claim.body.userId }, leader)).body.ok).toBe(false);
+    expect((await rawState()).queue[0]!.trainMinutes).toBeUndefined();
+  });
+
+  it("allows cover for an unverified occupant after losing the room token without reclaiming the requester ID", async () => {
+    const { api, discordSession, rawState, posted, flushPings, verified } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    const actor = { id: "web_returning", ign: "Requestor" };
+    expect((await api({ action: "join", actor })).status).toBe(200);
+    expect((await api({ action: "add_guest", guest: { ign: "Guest" }, spotIndex: 1 }, leader)).status).toBe(200);
+    const before = await rawState();
+    const cover = { action: "request_cover", spotIndex: 1, actor };
+    const result = await api(cover);
+    expect(result.status, result.body.error).toBe(200);
+    expect(result.body).toMatchObject({ userId: null, canManage: false });
+    expect(result.body).not.toHaveProperty("sessionToken");
+    expect(result.body).not.toHaveProperty("leaderToken");
+    await flushPings();
+    expect(posted.filter(p => p.includes("@here") && p.includes("Requestor"))).toHaveLength(1);
+    const after = await rawState();
+    expect(after.queue).toEqual(before.queue);
+    expect(after.spots[1]!.occupant).toEqual(before.spots[1]!.occupant);
+    expect((await api(cover)).status).toBe(429);
+    expect((await api({ action: "join", actor })).status).toBe(401);
+    const pass = await verified(actor.ign, "web:web_returning");
+    expect((await api({ ...cover, spotIndex: 0 })).status).toBe(403);
+    const proven = await api({ ...cover, spotIndex: 0 }, pass);
+    expect(proven.status).toBe(200);
+    expect(proven.body).not.toHaveProperty("sessionToken");
+  });
+
   it("lets a verified player join or adopt their guest seat by code alone", async () => {
     const { api, rawState, discordSession, verified } = await setup();
     const leader = await discordSession(LEADER, "Alpha");

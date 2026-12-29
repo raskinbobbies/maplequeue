@@ -127,6 +127,26 @@ export async function buildWebActionCommand(params: {
       };
     }
 
+    case "set_guest_train": {
+      const parsed = parseTrainMinutes(body.trainMinutes);
+      if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
+      if (parsed.value === undefined || typeof body.targetUserId !== "string" || !body.targetUserId) {
+        return { ok: false, status: 400, error: "Choose a guest and training duration." };
+      }
+      return {
+        ok: true,
+        cmd: {
+          type: "set_guest_train",
+          interactionId,
+          roomId: state.roomId,
+          targetUserId: body.targetUserId,
+          trainMinutes: parsed.value,
+          actor: authActor,
+          isMod
+        }
+      };
+    }
+
     case "reorder_queue": {
       const position = body.position === "before" || body.position === "after" ? body.position : null;
       if (!body.targetUserId || !body.anchorUserId || !position) {
@@ -245,6 +265,8 @@ export async function buildWebActionCommand(params: {
       };
 
     case "add_guest": {
+      const parsed = parseTrainMinutes(body.trainMinutes);
+      if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
       const rawIgn = String(body.guest?.ign ?? "").trim();
       if (!IGN_RE.test(rawIgn)) {
         return { ok: false, status: 400, error: "IGN must be 2–13 letters or numbers." };
@@ -268,6 +290,7 @@ export async function buildWebActionCommand(params: {
         ok: true,
         cmd: {
           type: "add_guest",
+          ...(parsed.value != null ? { trainMinutes: parsed.value } : {}),
           interactionId,
           roomId: state.roomId,
           guest: {

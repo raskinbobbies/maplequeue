@@ -31,6 +31,7 @@ import type { RoomCommand } from "./room-do.ts";
 import { canManageRoom } from "./state.ts";
 import {
   MAX_CHANNEL,
+  TRAIN_DURATION_PRESETS,
   type DiscordInteraction,
   type Env,
   type RoomState,
@@ -371,6 +372,10 @@ export async function handleModalSubmit(
   if (parsed.action === "addign_modal" && parsed.roomId !== "launcher") {
     const rawIgn = extractModalField(interaction, "ign").trim();
     const rawSpot = extractModalField(interaction, "spot").trim();
+    const selection = interaction.data?.components?.find(row => row.component?.custom_id === "train")?.component;
+    const rawTrain = selection?.values?.[0];
+    const trainMinutes = TRAIN_DURATION_PRESETS.find(minutes => String(minutes) === rawTrain);
+    if (rawTrain && !trainMinutes) return ephemeralReply("Choose a listed training duration or leave it blank.");
     if (!IGN_RE.test(rawIgn)) {
       return ephemeralReply("IGN must be 2–13 letters or numbers (no spaces or symbols).");
     }
@@ -413,6 +418,7 @@ export async function handleModalSubmit(
 
       const res = await sendRoomCommand(stub, {
         type: "add_guest",
+        ...(trainMinutes ? { trainMinutes } : {}),
         interactionId: interaction.id,
         roomId,
         guest,

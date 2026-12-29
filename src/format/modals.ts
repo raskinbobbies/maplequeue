@@ -1,6 +1,7 @@
 import { buildCustomId, truncateCodePoints } from "../discord-security.ts";
 import { formatSpotsForEditor } from "../presets.ts";
-import type { MapPreset, RoomState } from "../types.ts";
+import { formatTrainDuration } from "../state.ts";
+import { TRAIN_DURATION_PRESETS, type MapPreset, type RoomState } from "../types.ts";
 import type { DiscordComponent } from "./shared.ts";
 
 export function buildPassIgnModal(roomId: string): {
@@ -56,33 +57,31 @@ export function buildAddGuestModal(state: RoomState): {
       title: "Add In-Game Player (ClassicRank)",
       components: [
         {
-          type: 1,
-          components: [
-            {
-              type: 4,
-              custom_id: "ign",
-              style: 1,
-              label: "Exact In-Game Name (ClassicRank)",
-              placeholder: "e.g. Asianeu",
-              min_length: 2,
-              max_length: 13,
-              required: true
-            }
-          ]
+          type: 18,
+          label: "Exact In-Game Name (ClassicRank)",
+          component: {
+            type: 4, custom_id: "ign", style: 1, placeholder: "e.g. Asianeu",
+            min_length: 2, max_length: 13, required: true
+          }
         },
         {
-          type: 1,
-          components: [
-            {
-              type: 4,
-              custom_id: "spot",
-              style: 1,
-              label: `Spot 1-${state.spots.length}, q# to queue, or blank (any)`,
-              placeholder: spotHint,
-              max_length: 24,
-              required: false
-            }
-          ]
+          type: 18,
+          label: `Spot 1-${state.spots.length}, q# to queue, or blank (any)`,
+          component: {
+            type: 4, custom_id: "spot", style: 1, placeholder: spotHint, max_length: 24, required: false
+          }
+        },
+        {
+          type: 18,
+          label: "Training duration",
+          description: "The timer starts when the player gets a spot.",
+          component: {
+            type: 3, custom_id: "train", placeholder: "Not sure", required: false,
+            min_values: 0, max_values: 1,
+            options: TRAIN_DURATION_PRESETS.map(minutes => ({
+              label: formatTrainDuration(minutes).slice(1), value: String(minutes)
+            }))
+          }
         }
       ]
     }

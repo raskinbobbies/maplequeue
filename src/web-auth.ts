@@ -495,14 +495,14 @@ export async function resolveWebActionActor(params: {
   let actor: UserRef;
   let isMod = false;
   let reissueToken = false;
+  const isCover = body.action === "request_cover";
   const canEstablishSession =
     body.action === "join" ||
     body.action === "adopt_guest" ||
-    body.action === "request_cover" ||
     (body.action === "claim_leader" && Boolean(body.actor?.id || !liveClaim));
 
   // Joining on an expired Discord link would seat the same person again, without their ID or Mod flag
-  if (canEstablishSession && !tokenPayload) {
+  if ((canEstablishSession || isCover) && !tokenPayload) {
     const stale = await verifyWebToken(rawToken, env.DISCORD_BOT_TOKEN, Date.now(), { allowExpired: true });
     if (stale && stale.code === code && stale.r === state.roomId && !stale.u.startsWith("web_")) {
       return {
@@ -588,7 +588,7 @@ export async function resolveWebActionActor(params: {
     ) {
       actor = { ...actor, verified: true, verifiedWorld: state.world };
     }
-  } else if (canEstablishSession) {
+  } else if (canEstablishSession || isCover) {
     const rawIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
     const rawId: unknown = body.actor?.id;
     if (!rawId) {
@@ -597,6 +597,9 @@ export async function resolveWebActionActor(params: {
     if (!isWebUserId(rawId)) {
       return { ok: false, status: 400, body: { ok: false, error: "Invalid player session." } };
     }
+    // Cover only needs an attributed ping. Never treat an unsigned browser ID
+    // as a participant or issue a session for it, even if it matches the Leader.
+    const actorId = isCover ? `web_${crypto.randomUUID()}` : rawId;
     const existingIds = new Set<string>();
     if (state.leaderId) existingIds.add(state.leaderId);
     if (state.pendingLeaderClaim) existingIds.add(state.pendingLeaderClaim.requester.id);
@@ -605,7 +608,7 @@ export async function resolveWebActionActor(params: {
       if (s.pendingOffer) existingIds.add(s.pendingOffer.user.id);
     }
     for (const q of state.queue) existingIds.add(q.user.id);
-    if (existingIds.has(rawId)) {
+    if (existingIds.has(actorId)) {
       return {
         ok: false,
         status: 401,
@@ -630,7 +633,7 @@ export async function resolveWebActionActor(params: {
       return { ok: false, status: ownership.status, body: { ok: false, error: ownership.error } };
     }
     actor = {
-      id: rawId,
+      id: actorId,
       name: sanitizeLabel(rawIgn, 16) || "Player",
       avatar: null,
       ign: sanitizeLabel(rawIgn, 16) || null,

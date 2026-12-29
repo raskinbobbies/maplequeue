@@ -9,7 +9,7 @@ import {
 } from "./types.ts";
 import { lookupClassicRankCharactersBatch } from "./classicrank.ts";
 import { normalizeLevel } from "./state/identity.ts";
-import { sanitizeLabel } from "./discord-security.ts";
+import { isGuestUserId, sanitizeLabel } from "./discord-security.ts";
 import { upsertDirectoryEntry } from "./web-api.ts";
 import {
   addGuestPlayer,
@@ -136,6 +136,15 @@ export type RoomCommand =
       trainMinutes?: number | null;
     }
   | {
+      type: "set_guest_train";
+      interactionId: string;
+      roomId: string;
+      targetUserId: string;
+      trainMinutes: number | null;
+      actor: UserRef;
+      isMod: boolean;
+    }
+  | {
       type: "reorder_queue";
       interactionId: string;
       roomId: string;
@@ -200,6 +209,7 @@ export type RoomCommand =
       interactionId: string;
       roomId: string;
       guest: UserRef;
+      trainMinutes?: number;
       spotIndex: number | null;
       preferredSpots?: number[];
       actorId: string;
@@ -1936,6 +1946,17 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.trainMinutes
         );
         break;
+      case "set_guest_train": {
+        if (!canManageRoom(current, cmd.actor, cmd.isMod)) {
+          outcome = { ok: false, error: "Only the Party Leader or a Mod can set guest training times." };
+        } else if (!isGuestUserId(cmd.targetUserId) || !current.queue.some(q => q.user.id === cmd.targetUserId)) {
+          outcome = { ok: false, error: "That guest is no longer waiting. Check the roster." };
+        } else {
+          outcome = updateQueuePreference(current, cmd.targetUserId, undefined, now, cmd.trainMinutes);
+          if (outcome.ok) outcome.reply = "Guest training time updated.";
+        }
+        break;
+      }
       case "reorder_queue":
         outcome = reorderQueue(
           current,
@@ -1985,7 +2006,8 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.actor ?? cmd.actorId,
           cmd.isMod,
           now,
-          cmd.preferredSpots
+          cmd.preferredSpots,
+          cmd.trainMinutes
         );
         break;
       case "remove":
