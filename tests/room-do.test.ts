@@ -1811,3 +1811,85 @@ describe("MapRoomDO sync-loop completion race", () => {
     expect(mock.getPending()).toHaveLength(0);
   });
 });
+
+describe("automatic ClassicRank levels", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function setup(ign: string) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const preset = resolvePreset("pd3")!;
+    const room = createRoom({
+      roomId: "room1", guildId: "guild", channelId: "channel", ch: 1,
+      mapSlug: preset.slug, mapName: preset.name, shortName: preset.shortName,
+      world: "Windia", spots: preset.spots, now: Date.now() - 60000,
+      creator: { id: "lead", name: "Leader", ign, avatar: null, level: 59, verified: true, verifiedWorld: "Windia" }
+    });
+    room.status = "active";
+    room.messageId = "board";
+    const mock = makeMockDOState({ initialRoomJson: JSON.stringify(room) });
+    const env = { DISCORD_BOT_TOKEN: "test", CLASSICRANK_API_KEY: "test" } as Env;
+    const inst = new MapRoomDO(mock.ctx, env);
+    return { room, mock, inst, env };
+  }
+
+  it("updates an unseated leader and active players in one batch without granting verification or extending the room", async () => {
+    const { room, mock, inst } = setup("LeadOne");
+    expect(mock.getAlarm()).toBeLessThanOrEqual(Date.now());
+    room.spots[0]!.occupant = { id: "u", name: "User", ign: "Member", avatar: null, level: 50 };
+    room.spots[1]!.pendingOffer = { user: { id: "o", name: "Other", ign: "Other", avatar: null, level: 40 },
+      offeredAt: Date.now(), expiresAt: Date.now() + 60000 };
+    room.queue = [{ user: room.spots[0]!.occupant, joinedAt: Date.now() },
+      { user: { id: "q", name: "Queued", ign: "NextGuy", avatar: null, level: 48 }, joinedAt: Date.now() }];
+    mock.setState(room);
+    mock.setBlockedUntil(Date.now() + 60000);
+    const request = vi.fn(async (_url: string) => Response.json({ data: [
+      { name: "leadone", level: 63, verified: false }, { name: "Member", level: 51, verified: true },
+      { name: "Other", level: 41 }, { name: "NextGuy", level: 301 }
+    ] }));
+    vi.stubGlobal("fetch", request);
+    await inst.alarm();
+    const next = mock.getState()!;
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.calls[0]![0]).toContain("world=windia&names=LeadOne,Member,Other,NextGuy&");
+    expect(next.leader).toEqual({ ...room.leader, level: 63 });
+    expect(next.spots[0]!.occupant).toEqual({ ...room.spots[0]!.occupant, level: 51 });
+    expect(next.queue.map(entry => entry.user.level)).toEqual([51, 48]);
+    expect(next.spots[1]!.pendingOffer!.user.level).toBe(41);
+    expect(next).toMatchObject({ updatedAt: room.updatedAt, expiresAt: room.expiresAt,
+      revision: room.revision + 1, visualRevision: room.visualRevision, nextLevelRefreshAt: Date.now() + 3600000 });
+    expect(JSON.parse(mock.getPending()[0]!.state_json!).leader.level).toBe(63);
+    expect(mock.getAlarm()).toBeLessThan(next.nextLevelRefreshAt!);
+  });
+
+  it("persists hourly checks across restarts and skips unchanged edits and failed lookups", async () => {
+    const { room, mock, inst, env } = setup("NoChange");
+    const request = vi.fn().mockResolvedValueOnce(Response.json({ data: [{ name: "NoChange", level: 59 }] }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    vi.stubGlobal("fetch", request);
+    await inst.alarm();
+    const restart = new MapRoomDO(mock.ctx, env);
+    expect(mock.getAlarm()).toBe(Date.now() + 3600000);
+    vi.advanceTimersByTime(3599999);
+    await restart.alarm();
+    expect(request).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(1);
+    await restart.alarm();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(mock.getState()).toMatchObject({ leader: room.leader, revision: room.revision, nextLevelRefreshAt: Date.now() + 3600000 });
+    expect(mock.getPending()).toHaveLength(0);
+  });
+
+  it("never applies an in-flight lookup to a replacement room", async () => {
+    const { room, mock, inst } = setup("Replaced");
+    vi.stubGlobal("fetch", async () => {
+      mock.setState({ ...room, roomId: "room2" });
+      return Response.json({ data: [{ name: "Replaced", level: 88 }] });
+    });
+    await inst.alarm();
+    expect(mock.getState()).toMatchObject({ roomId: "room2", leader: room.leader });
+    expect(mock.getPending()).toHaveLength(0);
+  });
+});

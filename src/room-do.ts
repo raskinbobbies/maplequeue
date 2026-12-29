@@ -7,6 +7,8 @@ import {
   PING_TTL_MS,
   SYNC_RECOVERY_ALARM_MS
 } from "./types.ts";
+import { lookupClassicRankCharactersBatch } from "./classicrank.ts";
+import { normalizeLevel } from "./state/identity.ts";
 import { sanitizeLabel } from "./discord-security.ts";
 import { upsertDirectoryEntry } from "./web-api.ts";
 import {
@@ -386,6 +388,19 @@ function normalizeRoomState(raw: RoomState): RoomState {
   return normalized;
 }
 
+const LEVEL_REFRESH_MS = 60 * 60 * 1000;
+
+function listedCharacters(state: RoomState): (UserRef & { ign: string })[] {
+  return [
+    state.leader,
+    ...state.spots.flatMap(spot => [spot.occupant, spot.pendingOffer?.user]),
+    ...state.queue.map(entry => entry.user),
+    state.pendingLeaderClaim?.requester
+  ].filter((user): user is UserRef & { ign: string } => Boolean(user?.ign) &&
+    (!user?.world || user.world === state.world) &&
+    (!user?.verifiedWorld || user.verifiedWorld === state.world));
+}
+
 export class MapRoomDO extends DurableObject<Env> {
   private syncInFlight = false;
   private syncDirty = false;
@@ -644,7 +659,8 @@ export class MapRoomDO extends DurableObject<Env> {
       }
 
       const existingState = this.loadState();
-      if (this.hasPendingWork() || existingState?.status === "closed") {
+      if (this.hasPendingWork() || existingState?.status === "closed" ||
+          (existingState?.status === "active" && this.env.CLASSICRANK_API_KEY)) {
         await this.rescheduleAlarm(Date.now() + 1000);
       }
     });
@@ -674,7 +690,7 @@ export class MapRoomDO extends DurableObject<Env> {
     return normalized;
   }
 
-  private saveState(state: RoomState): void {
+  private saveState(state: RoomState, broadcast = true): void {
     if (!state.publicSalt) state.publicSalt = generatePublicSalt();
     ensureRoomAliases(state);
     const normalized = normalizeRoomState(state);
@@ -684,7 +700,7 @@ export class MapRoomDO extends DurableObject<Env> {
        ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json`,
       JSON.stringify(normalized)
     );
-    this.broadcastState(normalized);
+    if (broadcast) this.broadcastState(normalized);
   }
 
   private broadcastState(state: RoomState): void {
@@ -1005,11 +1021,54 @@ export class MapRoomDO extends DurableObject<Env> {
     return this.getEarliestPendingRetry() !== null;
   }
 
+  private levelRefreshDeadline(state: RoomState): number | null {
+    if (!this.env.CLASSICRANK_API_KEY || state.status !== "active" || !listedCharacters(state).length) {
+      return null;
+    }
+    return state.nextLevelRefreshAt ?? state.createdAt + 3000;
+  }
+
+  private async refreshLevels(): Promise<void> {
+    const room = this.loadState();
+    if (!room) return;
+    const deadline = this.levelRefreshDeadline(room);
+    if (deadline === null || deadline > Date.now() || room.expiresAt <= Date.now()) return;
+
+    const result = await lookupClassicRankCharactersBatch(
+      listedCharacters(room).map(user => user.ign), room.world, this.env.CLASSICRANK_API_KEY
+    );
+    // While ClassicRank was responding the room could have changed, closed, or been replaced.
+    const current = this.loadState();
+    const now = Date.now();
+    if (!current || current.status !== "active" || current.roomId !== room.roomId ||
+        current.world !== room.world || current.expiresAt <= now) return;
+
+    current.nextLevelRefreshAt = now + LEVEL_REFRESH_MS;
+    let changed = false;
+    if (result.ok) {
+      const levels = new Map(result.characters.map(c => [c.ign.toLowerCase(), normalizeLevel(c.level)]));
+      for (const user of listedCharacters(current)) {
+        const level = levels.get(user.ign.toLowerCase());
+        if (level != null && level !== user.level) {
+          user.level = level;
+          changed = true;
+        }
+      }
+    }
+    this.ctx.storage.transactionSync(() => {
+      if (changed) current.revision++;
+      this.saveState(current, changed);
+      if (changed) this.enqueueBoardEdit(current, now);
+    });
+  }
+
   private async rescheduleAlarm(minPendingAt?: number): Promise<void> {
     const state = this.loadState();
     const deadlines: number[] = [];
     if (state && state.status === "active") {
       deadlines.push(state.expiresAt);
+      const refreshAt = this.levelRefreshDeadline(state);
+      if (refreshAt !== null) deadlines.push(refreshAt);
       // The room has outlived its directory row: wake in time to renew it
       const published = this.directoryClaimExpiry();
       if (state.source !== "web" && published !== null && state.expiresAt > published) {
@@ -2105,6 +2164,7 @@ export class MapRoomDO extends DurableObject<Env> {
     const now = Date.now();
     this.reconcileExpiry(now);
     await this.refreshDirectoryClaim(now);
+    await this.refreshLevels();
     await this.triggerSync();
   }
 }
