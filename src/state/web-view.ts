@@ -93,6 +93,7 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
     source: state.source === "web" ? "web" : "discord",
     webCode: state.webCode ?? null,
     discordLinked,
+    ...(state.managerVersion ? { managerVersion: state.managerVersion } : {}),
     mapSlug: state.mapSlug,
     mapName: state.mapName,
     shortName: state.shortName,

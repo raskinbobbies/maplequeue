@@ -235,6 +235,10 @@ export function formatUserMention(user: { id: string; name?: string; ign?: strin
 }
 
 export function setLeader(state: RoomState, user: UserRef): void {
+  if (state.leaderId !== user.id) {
+    delete state.managerVersion;
+    delete state.managerDiscordIds;
+  }
   state.leaderId = user.id;
   state.leaderName = user.ign || user.name;
   state.leader = { ...user };

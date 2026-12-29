@@ -426,7 +426,8 @@ describe("unified board and Manage Players panel", () => {
       ["+ Add Player", "mq:r8:addign"],
       ["Move Players", "mq:r8:lt_players"],
       ["⏰ Leaving in~", "mq:r8:lt_eta"],
-      ["Map Settings", "mq:r8:lt_manage"]
+      ["Map Settings", "mq:r8:lt_manage"],
+      ["Manager Code", "mq:r8:manager_share"]
     ]);
 
     const settings = JSON.stringify(
@@ -748,6 +749,8 @@ describe("Manage Players hub", () => {
     expect(JSON.stringify(seatedPanel.components)).toContain("mq:hub:lt_eta");
     const unseatedPanel = buildLeaderRequestPayload(seatedRoom, "100000000000000003", 1200);
     expect(JSON.stringify(unseatedPanel.components)).not.toContain("mq:hub:lt_eta");
+    const cooldown = buildLeaderRequestPayload({ ...seatedRoom, leaderClaimCooldownUntil: 5000 }, "100000000000000003", 1200);
+    expect(cooldown.components[0]?.components).toEqual([expect.objectContaining({ custom_id: "mq:hub:manager_enter" })]);
   });
 });
 

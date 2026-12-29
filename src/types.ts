@@ -111,6 +111,10 @@ export interface RoomState {
   leaderClaimCooldownUntil?: number | null;
   /** Internal alarm deadline. Refreshing levels does not count as room activity. */
   nextLevelRefreshAt?: number;
+  /** Public rotation nonce only. Neither a code nor a credential. */
+  managerVersion?: string;
+  /** Internal Discord identities, never included in public room views. */
+  managerDiscordIds?: string[];
   /** Web serialization only: the Leader is a typed IGN that nobody holds by ID. */
   leaderIsIgnPlaceholder?: boolean;
   /** Last distinct IGNs seen in this map room, most recent first. */

@@ -1458,6 +1458,49 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     return { press, add, state, command, send, env };
   }
 
+  it("redeems a private code for multiple Discord managers, including one with no IGN, and rejects stale panels", async () => {
+    const { press, send, state } = await setup();
+    const share = await press("manager_share");
+    expect(share.data).toMatchObject({ flags: 64 });
+    const code = share.data.content.split("`")[1]!;
+    expect(code).toHaveLength(16);
+    const redeem = (id: string) => send(5, {
+      custom_id: "mq:w_abcd1234:manager_redeem",
+      components: [{ type: 18, component: { type: 4, custom_id: "code", value: code } }]
+    }, id);
+    const change = (id: string, ch: number) => send(5, {
+      custom_id: "mq:w_abcd1234:editch_modal",
+      components: [{ type: 18, component: { type: 4, custom_id: "ch", value: String(ch) } }]
+    }, id);
+    for (const id of ["u2", "u3"]) {
+      expect((await press("manager_enter", undefined, id)).type).toBe(9);
+      expect((await redeem(id)).data.content).toContain("Manager Tools");
+      const tools = await press("leader_tools", undefined, id);
+      expect(JSON.stringify(tools.data.components)).not.toMatch(/manager_share|lt_manage|close/);
+      expect(JSON.stringify(tools.data.components)).toContain("editspots");
+    }
+    await change("u3", 8);
+    expect((await state()).ch).toBe(8);
+    const guest = (await state()).publicAliases!["u2"]!;
+    await press(`mp_seat:${guest}`, ["1"], "u3");
+    expect((await state()).spots[1]?.occupant?.id).toBe("u2");
+    const tools = async () => JSON.stringify((await press("leader_tools", undefined, "u2")).data.components);
+    expect(await tools()).toContain(":claim_leader");
+    await press("claim_leader", undefined, "u2");
+    expect((await state()).leaderId).toBe("u1");
+    expect(await tools()).toContain(":cancel_leader_claim");
+    await press("cancel_leader_claim", undefined, "u2");
+    await press(`mp_lead:${guest}`, undefined, "u2");
+    expect((await state()).leaderId).toBe("u1");
+    await press("close", undefined, "u2");
+    expect((await state()).status).toBe("active");
+    expect((await press("manager_share", undefined, "u2")).data.content).not.toContain(code);
+    await press("manager_rotate");
+    await change("u2", 9);
+    expect((await state()).ch).toBe(8);
+    expect((await redeem("u3")).data.content).toContain("expired");
+  });
+
   it("lets a seated player queue elsewhere and asks before Leave drops the seat", async () => {
     const { press, state } = await setup();
     const joined = await press("join");
@@ -1799,7 +1842,7 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
 
     const nonLeader = await press("leader_tools", undefined, "u2");
     expect(nonLeader.type).toBe(4);
-    expect(nonLeader.data.content).toContain("Only the current Leader or a Mod can open Leader Tools");
+    expect(nonLeader.data.content).toContain("Enter a private Manager Code");
     expect(JSON.stringify(nonLeader.data.components)).toContain(`mq:${rid}:claim_leader`);
     expect(JSON.stringify(nonLeader.data.components)).toContain(`mq:${rid}:lt_eta`);
 

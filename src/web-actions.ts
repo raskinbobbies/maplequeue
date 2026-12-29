@@ -6,6 +6,7 @@ import { MAX_CHANNEL, MAX_ETA_MINUTES, type Env, type PresetSpot, type RoomState
 import { resolveLeaderTarget, type IgnLookup } from "./web-auth.ts";
 
 export interface WebActionBody {
+  managerCode?: string;
   action?: string;
   actor?: {
     id?: string;
