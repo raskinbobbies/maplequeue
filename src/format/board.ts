@@ -70,8 +70,9 @@ function renderBoard(
       ? state.spots.flatMap((s) => (s.occupant && !s.pendingOffer && s.leavingAt != null ? [s.leavingAt] : []))
       : [];
   const nextOpeningAt = leaveTimes.length ? Math.floor(Math.min(...leaveTimes) / 1000) : null;
+  // Discord keeps relative times live as estimates pass, even without a board edit.
   const nextOpening =
-    nextOpeningAt != null ? ` · next opening <t:${nextOpeningAt}:t> (<t:${nextOpeningAt}:R>)` : "";
+    nextOpeningAt != null ? ` · est. opening <t:${nextOpeningAt}:t> (<t:${nextOpeningAt}:R>)` : "";
   const containerChildren: DiscordComponent[] = [];
   const attachments: Array<{ id: string | number; filename?: string }> = [];
   if (opts.attachmentFilename) {
@@ -188,7 +189,7 @@ function renderBoard(
           : "";
       const leaving =
         spot.leavingAt != null && state.status === "active"
-          ? ` · leaving <t:${Math.floor(spot.leavingAt / 1000)}:R>`
+          ? ` · leave time <t:${Math.floor(spot.leavingAt / 1000)}:R>`
           : "";
       const seatedLine = `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}`;
       const offer = state.status === "active" ? spot.pendingOffer : null;

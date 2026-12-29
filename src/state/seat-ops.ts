@@ -548,15 +548,16 @@ function dropAbsentClaim(state: RoomState, departingId?: string | null): void {
 
 export const ETA_FORBIDDEN_ERROR = "Only the seated player, Leader, or a Mod can set a leave time.";
 
-/** Short static countdown for places where Discord timestamps do not render. */
+/** Short leave-time estimate for places where Discord timestamps do not render. */
 export function formatLeavingIn(leavingAt: number, now: number): string {
   const ms = leavingAt - now;
-  if (ms <= 0) return "leaving soon";
-  const total = Math.max(1, Math.round(ms / 60_000));
+  if (ms === 0) return "due now";
+  if (ms < 0 && ms > -60_000) return "<1m over";
+  const total = ms < 0 ? Math.floor(-ms / 60_000) : Math.max(1, Math.round(ms / 60_000));
   const hours = Math.floor(total / 60);
   const minutes = total % 60;
   const span = hours === 0 ? `${minutes}m` : minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
-  return `leaving in ~${span}`;
+  return ms < 0 ? `${span} over` : `leaving in ~${span}`;
 }
 
 export const ETA_STALE_ERROR = "That player is no longer on that spot — please reopen and try again.";

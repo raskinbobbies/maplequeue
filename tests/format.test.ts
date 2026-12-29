@@ -560,12 +560,18 @@ describe("leaving ETA on Discord", () => {
   it("shows the countdown on the card and a short ETA in the queue picker", () => {
     const room = mustOk(setSpotEta(make(), 0, 25, "100000000000000001", false, NOW));
     const card = JSON.stringify(buildBoardPayload(room).components);
-    expect(card).toContain(`<t:${NOW / 1000}:R> · leaving <t:${NOW / 1000 + 1500}:R>`);
+    expect(card).toContain(`<t:${NOW / 1000}:R> · leave time <t:${NOW / 1000 + 1500}:R>`);
     const picker = (now: number) =>
       JSON.stringify(buildQueuePreferencePayload(room, "x", [], undefined, now).components);
     expect(picker(NOW)).toContain("Occupied by Lead · leaving in ~25m");
     expect(picker(NOW + 25 * 60_000 - 1000)).toContain("leaving in ~1m");
-    expect(picker(NOW + 25 * 60_000)).toContain("leaving soon");
+    const planned = NOW + 25 * 60_000;
+    expect(picker(planned)).toContain("due now");
+    expect(picker(planned + 59_999)).toContain("<1m over");
+    expect(picker(planned + 60_000)).toContain("1m over");
+    expect(picker(planned + 3_599_999)).toContain("59m over");
+    expect(picker(planned + 60 * 60_000)).toContain("1h over");
+    expect(picker(planned + 65 * 60_000)).toContain("1h 5m over");
   });
 
   it("gates the panel to the occupant or a manager", () => {
@@ -826,7 +832,7 @@ describe("seated players who are also waiting", () => {
   });
 });
 
-describe("board header next opening", () => {
+describe("board header est. opening", () => {
   const NOW = 1_000_000;
   const fullRoom = () => {
     const preset = resolvePreset("pd3")!;
@@ -849,7 +855,7 @@ describe("board header next opening", () => {
   const header = (room: RoomState) => JSON.stringify(buildBoardPayload(room).components);
   const opening = (minutes: number) => {
     const t = Math.floor((NOW + minutes * 60_000) / 1000);
-    return `**Full party** · next opening <t:${t}:t> (<t:${t}:R>)`;
+    return `**Full party** · est. opening <t:${t}:t> (<t:${t}:R>)`;
   };
 
   it("shows the earliest leave time on a full party", () => {
@@ -861,14 +867,14 @@ describe("board header next opening", () => {
     const once = mustOk(offerSpot(waiting, 1, "1", false, NOW, "9"));
     expect(header(once)).toContain(opening(30));
     const twice = mustOk(offerSpot(once, 0, "1", false, NOW, "8"));
-    expect(header(twice)).not.toContain("next opening");
+    expect(header(twice)).not.toContain("est. opening");
   });
 
   it("is omitted with an open spot, without ETAs, or once closed", () => {
     const open = mustOk(leaveRoom(withEtas(), "3", NOW));
-    expect(header(open)).not.toContain("next opening");
-    expect(header(fullRoom())).not.toContain("next opening");
-    expect(header({ ...withEtas(), status: "closed" })).not.toContain("next opening");
+    expect(header(open)).not.toContain("est. opening");
+    expect(header(fullRoom())).not.toContain("est. opening");
+    expect(header({ ...withEtas(), status: "closed" })).not.toContain("est. opening");
   });
 });
 
