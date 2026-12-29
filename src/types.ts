@@ -234,7 +234,7 @@ export interface DiscordInteraction {
     };
     components?: Array<{
       type: number;
-      component?: { type: number; custom_id?: string; value?: string };
+      component?: { type: number; custom_id?: string; value?: string; values?: string[] };
       components?: Array<{ type: number; custom_id?: string; value?: string }>;
     }>;
   };

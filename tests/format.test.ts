@@ -258,6 +258,13 @@ describe("format and Discord limits", () => {
     const addModal = buildAddGuestModal(gRoom);
     expect(addModal.type).toBe(9);
     expect(addModal.data.custom_id).toBe("mq:rg:addign_modal");
+    expect(addModal.data.components[2]).toMatchObject({
+      type: 18,
+      component: {
+        type: 3, custom_id: "train", min_values: 0, required: false,
+        options: expect.arrayContaining([{ label: "1h 30m", value: "90" }])
+      }
+    });
 
     const choices = autocompletePresets("rotting");
     expect(choices[0]?.value).toBe("rotting2");

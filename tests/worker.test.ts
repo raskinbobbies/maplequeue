@@ -548,8 +548,9 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
             data: {
               custom_id: "mq:room77:addign_modal",
               components: [
-                { type: 1, components: [{ type: 4, custom_id: "ign", value: "Asianeu" }] },
-                { type: 1, components: [{ type: 4, custom_id: "spot", value: "2" }] }
+                { type: 18, component: { type: 4, custom_id: "ign", value: "Asianeu" } },
+                { type: 18, component: { type: 4, custom_id: "spot", value: "2" } },
+                { type: 18, component: { type: 3, custom_id: "train", values: ["90"] } }
               ]
             }
           }),
@@ -562,6 +563,7 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
       expect(sentCmds[0]).toMatchObject({
         type: "add_guest",
         spotIndex: 1,
+        trainMinutes: 90,
         guest: {
           id: "guest_asianeu",
           ign: "Asianeu",

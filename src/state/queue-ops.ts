@@ -553,7 +553,8 @@ export function addGuestPlayer(
   actorId: LeaderActor,
   isMod: boolean,
   now: number,
-  preferredSpots?: number[]
+  preferredSpots?: number[],
+  trainMinutes?: number
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -561,6 +562,7 @@ export function addGuestPlayer(
   if (!canManageRoom(state, actorId, isMod)) {
     return { ok: false, error: "Only the Party Leader or a Mod can add in-game players." };
   }
+  const train = normalizeTrainMinutes(trainMinutes);
   const guest = normalizeUser(rawGuest, state.world);
   const ignLower = (guest.ign || guest.name).toLowerCase();
   const matchesUser = (u: UserRef | null | undefined): boolean =>
@@ -592,6 +594,7 @@ export function addGuestPlayer(
         const beforeVis = visibleQueueSignature(next);
         next.queue[qIdx] = {
           ...next.queue[qIdx]!,
+          ...(train && isGuestUserId(existing.user.id) ? { trainMinutes: train } : {}),
           ...(merged.length > 0 ? { preferredSpots: merged } : {})
         };
         if (merged.length === 0) delete next.queue[qIdx]!.preferredSpots;
@@ -654,13 +657,14 @@ export function addGuestPlayer(
 
     const beforeVis = visibleQueueSignature(next);
     const rank = ownQIdx === -1 ? next.queue.length : ownQIdx;
-    const existingTrain = ownQIdx !== -1 ? next.queue[ownQIdx]?.trainMinutes : null;
+    const existingTrain = next.queue[rank]?.trainMinutes;
+    const planned = ownQIdx === -1 || isGuestUserId(seatedUser.id) ? train ?? existingTrain : existingTrain;
     next.queue[rank] = {
       user: seatedUser,
       joinedAt: next.queue[rank]?.joinedAt ?? now,
       ...(finalPrefs.length > 0 ? { preferredSpots: finalPrefs } : {}),
       ...(finalAnyOther ? { anyOtherSpot: true } : {}),
-      ...(existingTrain ? { trainMinutes: existingTrain } : {})
+      ...(planned ? { trainMinutes: planned } : {})
     };
     recordRecentPlayer(next, seatedUser);
     const visualChanged = beforeVis !== visibleQueueSignature(next);
@@ -693,7 +697,7 @@ export function addGuestPlayer(
     dest.occupant = guest;
     dest.seatedAt = now;
     dest.spotSeatedAt = now;
-    dest.leavingAt = null;
+    dest.leavingAt = train ? now + train * 60_000 : null;
     recordRecentPlayer(next, guest);
     bumpRevision(next, now, true);
     return {
@@ -712,6 +716,7 @@ export function addGuestPlayer(
   next.queue.push({
     user: guest,
     joinedAt: now,
+    ...(train ? { trainMinutes: train } : {}),
     ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
   });
   recordRecentPlayer(next, guest);
