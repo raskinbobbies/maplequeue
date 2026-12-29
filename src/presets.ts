@@ -69,8 +69,7 @@ export const MAP_PRESETS: readonly MapPreset[] = [
     spots: [
       { label: "Top", x: 0.44, y: 0.22 },
       { label: "Mid", x: 0.5, y: 0.54 },
-      { label: "Bot-Left", x: 0.28, y: 0.89 },
-      { label: "Bot-Right", x: 0.74, y: 0.89 }
+      { label: "Bot", x: 0.5, y: 0.89 }
     ]
   },
   {
