@@ -303,7 +303,8 @@ function drawSpots(
   avatars: Map<string, string>,
   map: Box,
   bounds: Box,
-  isTall: boolean
+  isTall: boolean,
+  exits: Box[]
 ): { defs: string; body: string; images: ImageRefs } {
   const defs: string[] = [];
   const pins: string[] = [];
@@ -327,7 +328,7 @@ function drawSpots(
   });
 
   // Avatars sit on their pins unless that would hide another one; place them all before any label
-  const taken: Box[] = [];
+  const taken: Box[] = [...exits];
   // No avatar may hide another spot's pin, which is where its dot goes if that avatar moves
   const pinBoxes: Box[] = anchors.map((a) => ({ x: a.px - 5, y: a.py - 5, w: 10, h: 10 }));
   const anchorDots: string[] = [];
@@ -416,6 +417,10 @@ function drawSpots(
       } else {
         candidates = [
           [px - pillW / 2, py - h / 2],
+          // Slide along the platform before shifting an open label off its spot.
+          ...exits.filter(exit => Math.abs(exit.x + exit.w / 2 - px) < pillW / 2 &&
+            py >= exit.y - h / 2 && py <= exit.y + exit.h + h / 2)
+            .map(exit => [exit.x < px ? exit.x + exit.w : exit.x - w, py - h / 2] as const),
           [px - w / 2, py + 6],
           [px - w / 2, py - h - 6],
           [px + 8, py - h / 2],
@@ -649,7 +654,11 @@ export function buildTacticalCardSvg(
           color: s.occupant ? SPOT_COLORS[i % SPOT_COLORS.length] : s.pendingOffer ? "#f0b232" : "#23a55a"
         }))
       );
-  const spots = drawSpots(state, avatars, map, { x: stage.x + 4, y: stage.y + 4, w: stage.w - 8, h: stage.h - 8 }, isTall);
+  // Reserve the 12×20 portal ellipses with a small clearance for their outlines.
+  const exits = pngAsset ? [] : (MAP_SCHEMATICS[state.mapSlug]?.portals ?? []).map(([x, y]) => ({
+    x: map.x + x * map.w - 9, y: map.y + y * map.h - 23, w: 18, h: 26
+  }));
+  const spots = drawSpots(state, avatars, map, { x: stage.x + 4, y: stage.y + 4, w: stage.w - 8, h: stage.h - 8 }, isTall, exits);
   const dock = drawDock(state, avatars, { x: PAD, y: height - PAD - dockH, w: stage.w, h: dockH }, spots.images);
   defs.push(spots.defs, dock.defs);
 

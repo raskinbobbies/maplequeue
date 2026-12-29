@@ -441,6 +441,19 @@ describe("full-width schematic card", () => {
     expect(readPngSize(png)).toEqual({ width, height });
   });
 
+  it.each(PRESET_SLUGS)("leaves %s exits visible behind open spot labels", slug => {
+    const svg = buildTacticalCardSvg(emptyRoom(slug), new Map(), {});
+    const exits = [...svg.matchAll(/data-part="portal"><ellipse cx="([\d.]+)" cy="([\d.]+)"/g)];
+    expect(exits).toHaveLength(MAP_SCHEMATICS[slug]!.portals.length);
+    for (const [, cx, cy] of exits) {
+      for (const [, box] of svg.matchAll(/data-box="([^"]+)"/g)) {
+        const [x, y, w, h] = box!.split(" ").map(Number) as [number, number, number, number];
+        expect(x + w <= Number(cx) - 6 || x >= Number(cx) + 6 ||
+          y + h <= Number(cy) - 10 || y >= Number(cy) + 10).toBe(true);
+      }
+    }
+  });
+
   it("retries at 1x when the 2x render throws, and throws if 1x fails too", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const render = vi.spyOn(Resvg.prototype, "render");
@@ -505,8 +518,8 @@ describe("canonical schematic geometry", () => {
   it.each([
     ["pd3", 4, 15, 2, 1, 2],
     ["rotting2", 3, 10, 5, 4, 1],
-    ["sleepy3", 2, 6, 6, 1, 1],
-    ["sleepy4", 4, 4, 3, 1, 1],
+    ["sleepy3", 2, 6, 6, 1, 2],
+    ["sleepy4", 4, 4, 3, 1, 2],
     ["dv2", 5, 12, 2, 1, 1],
     ["tomb", 4, 17, 3, 4, 2]
   ] as const)("%s keeps its wall/platform/rope/ladder/portal counts", (slug, walls, platforms, ropes, ladders, portals) => {
@@ -520,7 +533,12 @@ describe("canonical schematic geometry", () => {
     ]);
   });
 
-  it("places the Tomb exits on the middle-right ledge and bottom-left floor", () => {
+  it("marks only exits to other maps on each preset", () => {
+    expect(MAP_SCHEMATICS.pd3!.portals).toEqual([[0.09, 0.213], [0.1, 0.915]]);
+    expect(MAP_SCHEMATICS.rotting2!.portals).toEqual([[0.79, 0.945]]);
+    expect(MAP_SCHEMATICS.sleepy3!.portals).toEqual([[0.32, 0.087], [0.76, 0.86]]);
+    expect(MAP_SCHEMATICS.sleepy4!.portals).toEqual([[0.76, 0.11], [0.15, 0.82]]);
+    expect(MAP_SCHEMATICS.dv2!.portals).toEqual([[0.86, 0.83]]);
     expect(MAP_SCHEMATICS.tomb!.portals).toEqual([[0.86, 0.55], [0.15, 0.91]]);
   });
 
