@@ -73,6 +73,7 @@ import {
   getRoomStubForId,
   getSubcommand,
   ignRequiredReply,
+  managerEntryReply,
   parseWorldInput,
   repostStickyLauncher,
   saveMapTemplate,
@@ -587,10 +588,9 @@ async function handleComponent(
   if (!linkedActor && parsed.roomId !== "launcher" && MANAGER_COMPONENTS.has(parsed.action)) {
     const active = await panelState().catch(() => null);
     if (active && active.roomId === parsed.roomId && discordManager(active, actor.id)) linkedActor = actor;
-    else if (parsed.action === "leader_tools") {
-      return ephemeralReply("Link an IGN or enter the private code from your Party Leader.", [
-        { type: 1, components: [{ type: 2, style: 2, label: "Enter Manager Code", custom_id: buildCustomId(parsed.roomId, "manager_enter") }] }
-      ]);
+    else if (parsed.action === "leader_tools" || (active?.roomId === parsed.roomId &&
+      active.status === "active" && (!sourceMessageId || sourceMessageId !== active.messageId))) {
+      return managerEntryReply(parsed.roomId, parsed.action !== "leader_tools");
     }
   }
   if (!linkedActor) {
@@ -664,8 +664,12 @@ async function handleComponent(
     const state = await panelState();
     if (!state || state.roomId !== parsed.roomId) return ephemeralReply("That queue has ended.");
     const result = await managerAccess(stub, state, env.DISCORD_BOT_TOKEN, parsed.action, linkedActor, isMod);
-    if (!result.managerCode) return ephemeralReply(result.reply);
-    return ephemeralReply("Private Manager Code: `" + result.managerCode +
+    if (!result.ok) return ephemeralReply(result.reply);
+    const panel = (content: string, components: unknown[]) => parsed.action === "manager_share"
+      ? ephemeralReply(content, components)
+      : Response.json({ type: 7, data: { content, components, allowed_mentions: { parse: [] } } });
+    if (!result.managerCode) return panel(result.reply, []);
+    return panel("Private Manager Code: `" + result.managerCode +
       "`\nShare privately. Anyone with this code can manage players and platforms. Replacing or disabling it revokes all managers.", [
       { type: 1, components: [
         { type: 2, style: 2, label: "Replace Code", custom_id: buildCustomId(state.roomId, "manager_rotate") },

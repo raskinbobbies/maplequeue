@@ -1,5 +1,5 @@
 import { createDiscordClient } from "./discord-api.ts";
-import { sanitizeLabel, validateAvatarHash } from "./discord-security.ts";
+import { buildCustomId, sanitizeLabel, validateAvatarHash } from "./discord-security.ts";
 import { buildIgnRequiredPayload, buildLauncherPayload } from "./format.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 import {
@@ -31,6 +31,14 @@ export function ephemeralReply(content: string, components?: unknown[]): Respons
       allowed_mentions: { parse: [] }
     }
   });
+}
+
+export function managerEntryReply(roomId: string, expired = false): Response {
+  return ephemeralReply(expired
+    ? "Manager access ended. Ask the Party Leader for the current code."
+    : "Link an IGN or enter the private code from your Party Leader.", [
+    { type: 1, components: [{ type: 2, style: 2, label: "Enter Manager Code", custom_id: buildCustomId(roomId, "manager_enter") }] }
+  ]);
 }
 
 export function ignRequiredReply(autoJoinRoomId?: string): Response {

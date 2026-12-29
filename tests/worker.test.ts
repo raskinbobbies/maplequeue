@@ -1472,6 +1472,7 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
       custom_id: "mq:w_abcd1234:editch_modal",
       components: [{ type: 18, component: { type: 4, custom_id: "ch", value: String(ch) } }]
     }, id);
+    expect((await redeem("u1")).data.content).toContain("Leader Tools");
     for (const id of ["u2", "u3"]) {
       expect((await press("manager_enter", undefined, id)).type).toBe(9);
       expect((await redeem(id)).data.content).toContain("Manager Tools");
@@ -1495,10 +1496,15 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     await press("close", undefined, "u2");
     expect((await state()).status).toBe("active");
     expect((await press("manager_share", undefined, "u2")).data.content).not.toContain(code);
-    await press("manager_rotate");
+    const updated = await press("manager_rotate");
+    expect(updated.type).toBe(7);
+    expect(updated.data.content).not.toContain(code);
+    expect(JSON.stringify((await press("lt_back", undefined, "u3")).data)).toContain("Enter Manager Code");
+    expect((await change("u3", 9)).data.content).toContain("Manager access ended");
     await change("u2", 9);
     expect((await state()).ch).toBe(8);
     expect((await redeem("u3")).data.content).toContain("expired");
+    expect(await press("manager_revoke")).toMatchObject({ type: 7, data: { components: [] } });
   });
 
   it("lets a seated player queue elsewhere and asks before Leave drops the seat", async () => {

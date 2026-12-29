@@ -1178,7 +1178,10 @@ export async function handleWebApiRequest(
         ? { ok: true, managerToken: result.managerToken, managerVersion: state.managerVersion }
         : { ok: false, error: result.reply }, result.ok ? 200 : 403);
     }
-    const delegated = await validManager(state, request.headers.get("X-Manager-Token"), secret);
+    const managerToken = request.headers.get("X-Manager-Token");
+    const delegated = await validManager(state, managerToken, secret);
+    const expiredManager = () => jsonWithCors(request,
+      { ok: false, error: "Manager access ended. Ask the Party Leader for the current code.", canManage: false }, 403);
     const resolvedActor = await resolveWebActionActor({
       delegated: delegated && managerActions.has(body.action ?? ""),
       env,
@@ -1192,7 +1195,14 @@ export async function handleWebApiRequest(
       lookupIgn
     });
     if (!resolvedActor.ok) {
-      return jsonWithCors(request, resolvedActor.body, resolvedActor.status);
+      if (managerToken && !delegated && managerActions.has(body.action ?? "") && resolvedActor.body.canManage === false) {
+        return expiredManager();
+      }
+      // A failed personal action does not invalidate a valid manager grant.
+      const failure = delegated && resolvedActor.body.canManage === false
+        ? { ...resolvedActor.body, canManage: true }
+        : resolvedActor.body;
+      return jsonWithCors(request, failure, resolvedActor.status);
     }
     const { actor, authActor, isMod, reissueToken, canEstablishSession, liveIgn } = resolvedActor;
 
@@ -1240,6 +1250,9 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: "Room command failed." }, 500);
     }
     const result = (await cmdRes.json()) as RoomCommandResponse & { state?: RoomState };
+    if (!result.ok && !result.state && (delegated || (validTok && discordManager(state, validTok.u)))) {
+      return expiredManager();
+    }
     const latestState = result.state ?? state;
     // A no-op adopt_guest changes nothing, so it must not register the caller anywhere
     const mutated = result.ok && (body.action !== "adopt_guest" || result.adopted === true);
@@ -1282,6 +1295,8 @@ export async function handleWebApiRequest(
     const managerDiscord = !!validTok && discordManager(latestState, validTok.u);
     const managerOnly = !fullAccess && (managerDiscord || (delegated && latestState.status === "active" &&
       latestState.managerVersion === state.managerVersion));
+    if (!result.ok && !fullAccess && !managerOnly && managerActions.has(cmd.type) &&
+      (managerToken || (validTok && discordManager(state, validTok.u)))) return expiredManager();
     const stale = !result.ok && result.reply === ETA_STALE_ERROR;
     return jsonWithCors(
       request,

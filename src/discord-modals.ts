@@ -13,6 +13,7 @@ import {
   getRoomStub,
   getRoomStubForId,
   ignRequiredReply,
+  managerEntryReply,
   parseWorldInput,
   repostStickyLauncher,
   saveMapTemplate,
@@ -154,12 +155,16 @@ export async function handleModalSubmit(
     const result = await managerAccess(stub, state, env.DISCORD_BOT_TOKEN, parsed.action,
       actor, false, extractModalField(interaction, "code"), actor.id);
     if (!result.ok || !result.state) return ephemeralReply(result.reply);
-    return Response.json({ type: 4, data: buildLeaderToolsPayload(result.state, true, actor) });
+    const viewer = (await requireLinkedActor(actor, env, interaction.guild_id)) ?? actor;
+    const limited = !canManageRoom(result.state, viewer, hasModPermission(interaction.member?.permissions));
+    return Response.json({ type: 4, data: buildLeaderToolsPayload(result.state, limited, viewer) });
   }
   let linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
   if (!linkedActor && ["addign_modal", "editch_modal", "editspots_modal"].includes(parsed.action)) {
     const state = await fetchRoomState(getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.roomId));
-    if (state && state.roomId === parsed.roomId && discordManager(state, actor.id)) linkedActor = actor;
+    if (!state || state.roomId !== parsed.roomId || state.status !== "active") return ephemeralReply("That queue has ended.");
+    if (!discordManager(state, actor.id)) return managerEntryReply(parsed.roomId, true);
+    linkedActor = actor;
   }
   if (!linkedActor) {
     return ignRequiredReply();

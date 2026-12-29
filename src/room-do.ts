@@ -2104,7 +2104,8 @@ export class MapRoomDO extends DurableObject<Env> {
     if (!outcome.ok) {
       const res: RoomCommandResponse = { ok: false, reply: outcome.error };
       this.recordSeen(cmd.interactionId, res, now);
-      return res;
+      // Re-evaluate permissions against the room that rejected the write, after any slow lookups.
+      return cmd.interactionId.startsWith("web:") ? { ...res, state: current } : res;
     }
 
     const res: RoomCommandResponse = {

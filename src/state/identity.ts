@@ -235,7 +235,8 @@ export function formatUserMention(user: { id: string; name?: string; ign?: strin
 }
 
 export function setLeader(state: RoomState, user: UserRef): void {
-  if (state.leaderId !== user.id) {
+  // Proving a typed IGN retires any authority held by unverified namesakes.
+  if (state.leaderId !== user.id || (isIgnUserId(user.id) && user.verified && !state.leader?.verified)) {
     delete state.managerVersion;
     delete state.managerDiscordIds;
   }

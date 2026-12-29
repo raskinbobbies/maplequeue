@@ -2268,9 +2268,13 @@ describe("direct Web entry into Discord-opened rooms", () => {
     edit.newCh = 9;
     expect(replacement).not.toBe(secret);
     expect((await redeem(secret)).status).toBe(403);
-    expect((await api(edit, grant)).body.ok).toBe(false);
+    for (const headers of [grant, { ...member, ...grant }]) {
+      expect(await api(edit, headers)).toMatchObject({ status: 403, body: { ok: false, canManage: false } });
+    }
     expect(await (await command({ type: "edit_ch", newCh: 8, actorId: "web_old", roomId: "r1", isMod: false,
-      managerGrantVersion: view.body.state.managerVersion, interactionId: "stale" })).json()).toMatchObject({ ok: false });
+      managerGrantVersion: view.body.state.managerVersion, interactionId: "web:stale" })).json()).toMatchObject({
+        ok: false, state: { managerVersion: (await rawState()).managerVersion }
+      });
     const second = { "X-Manager-Token": (await redeem(replacement)).body.managerToken };
     expect((await api(edit, second)).body.ok).toBe(true);
     await share("manager_revoke");
