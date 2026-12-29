@@ -508,7 +508,7 @@ describe("canonical schematic geometry", () => {
     ["sleepy3", 2, 6, 6, 1, 1],
     ["sleepy4", 4, 4, 3, 1, 1],
     ["dv2", 5, 12, 2, 1, 1],
-    ["tomb", 4, 17, 3, 4, 1]
+    ["tomb", 4, 17, 3, 4, 2]
   ] as const)("%s keeps its wall/platform/rope/ladder/portal counts", (slug, walls, platforms, ropes, ladders, portals) => {
     const map = MAP_SCHEMATICS[slug]!;
     expect([map.walls, map.platforms, map.ropes, map.ladders, map.portals].map((list) => list.length)).toEqual([
@@ -518,6 +518,10 @@ describe("canonical schematic geometry", () => {
       ladders,
       portals
     ]);
+  });
+
+  it("places the Tomb exits on the middle-right ledge and bottom-left floor", () => {
+    expect(MAP_SCHEMATICS.tomb!.portals).toEqual([[0.86, 0.55], [0.15, 0.91]]);
   });
 
   it("keeps zone tints inside the shaft and rejects non-hex tint colors", () => {
