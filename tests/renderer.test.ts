@@ -462,8 +462,10 @@ describe("full-width schematic card", () => {
     }
   });
 
-  it("shows open spots and an empty dock", () => {
+  it("shows a single centered bottom spot on an empty Dangerous Valley II board", () => {
     const preset = resolvePreset("dv2")!;
+    expect(preset.spots.map(spot => spot.label)).toEqual(["Top", "Mid", "Bot"]);
+    expect(preset.spots[2]).toMatchObject({ x: 0.5, y: 0.89 });
     const room = createRoom({
       roomId: "r-empty",
       guildId: "g1",
@@ -481,6 +483,7 @@ describe("full-width schematic card", () => {
     room.queue = [];
     const svg = buildTacticalCardSvg(room, new Map(), {});
     expect(svg).toContain('data-label="TOP · OPEN"');
+    expect(svg).toContain('data-label="BOT · OPEN"');
     expect(svg).toContain('data-label="NO WAITERS"');
   });
 });
