@@ -95,7 +95,7 @@ export function renderEditorErrorHtml(title: string, message: string): string {
 </html>`;
 }
 
-export function renderVisualPinEditorHtml(state: RoomState, token: string): string {
+export function renderVisualPinEditorHtml(state: RoomState, token: string, allowDefault = true): string {
   const preset = resolvePreset(state.mapSlug);
   const pngAsset = Object.hasOwn(MAP_PNG_ASSETS, state.mapSlug)
     ? MAP_PNG_ASSETS[state.mapSlug]
@@ -112,7 +112,7 @@ export function renderVisualPinEditorHtml(state: RoomState, token: string): stri
     maxSpots: MAX_SPOTS,
     aspect,
     minimapUri: pngAsset?.dataUri ?? null,
-    canSaveDefault: state.mapSlug !== "custom",
+    canSaveDefault: allowDefault && state.mapSlug !== "custom",
     builtinDefaults,
     spots: state.spots.map((s) => ({
       label: s.label,

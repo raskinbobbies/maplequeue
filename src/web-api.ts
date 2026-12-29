@@ -1,3 +1,4 @@
+import { discordManager, isAccessOperation, managerAccess, managerActions, validManager } from "./managers.ts";
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
 import { MAX_CHANNEL } from "./types.ts";
 import { MAP_PRESETS, parseCustomPlatforms, resolvePreset } from "./presets.ts";
@@ -120,7 +121,7 @@ export function corsHeaders(request: Request): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": allowOrigin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Verified-Token",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Verified-Token, X-Manager-Token",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin"
   };
@@ -1121,11 +1122,15 @@ export async function handleWebApiRequest(
       },
       isMod
     );
+    const managerDiscord = !!callerId && discordManager(state, callerId);
+    const managerOnly = !canManage && (managerDiscord || await validManager(state, request.headers.get("X-Manager-Token"), env.DISCORD_BOT_TOKEN));
     return jsonWithCors(request, {
       ok: true,
       code,
       state: sanitizeRoomForWeb(state),
-      canManage,
+      canManage: canManage || managerOnly,
+      managerOnly,
+      managerDiscord,
       isMod,
       userId: callerId ? opaqueRoomUserId(state, callerId) : null
     });
@@ -1164,7 +1169,21 @@ export async function handleWebApiRequest(
       ? tokenPayload
       : null;
 
+    const secret = env.DISCORD_BOT_TOKEN;
+    if (body.action === "manager_redeem") {
+      const result = await managerAccess(stub, state, secret, body.action,
+        { id: "", name: "Manager", avatar: null }, false, body.managerCode);
+      // A grant never creates or replaces a participant session.
+      return jsonWithCors(request, result.ok
+        ? { ok: true, managerToken: result.managerToken, managerVersion: state.managerVersion }
+        : { ok: false, error: result.reply }, result.ok ? 200 : 403);
+    }
+    const managerToken = request.headers.get("X-Manager-Token");
+    const delegated = await validManager(state, managerToken, secret);
+    const expiredManager = () => jsonWithCors(request,
+      { ok: false, error: "Manager access ended. Ask the Party Leader for the current code.", canManage: false }, 403);
     const resolvedActor = await resolveWebActionActor({
+      delegated: delegated && managerActions.has(body.action ?? ""),
       env,
       state,
       code,
@@ -1176,7 +1195,14 @@ export async function handleWebApiRequest(
       lookupIgn
     });
     if (!resolvedActor.ok) {
-      return jsonWithCors(request, resolvedActor.body, resolvedActor.status);
+      if (managerToken && !delegated && managerActions.has(body.action ?? "") && resolvedActor.body.canManage === false) {
+        return expiredManager();
+      }
+      // A failed personal action does not invalidate a valid manager grant.
+      const failure = delegated && resolvedActor.body.canManage === false
+        ? { ...resolvedActor.body, canManage: true }
+        : resolvedActor.body;
+      return jsonWithCors(request, failure, resolvedActor.status);
     }
     const { actor, authActor, isMod, reissueToken, canEstablishSession, liveIgn } = resolvedActor;
 
@@ -1192,6 +1218,12 @@ export async function handleWebApiRequest(
     const interactionId = `web:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
     if (validTok) await persistLateLeaderProof(stub, state, actor, liveIgn);
 
+    if (isAccessOperation(body.action)) {
+      const result = await managerAccess(stub, state, secret, body.action, authActor, isMod);
+      return jsonWithCors(request, result.ok
+        ? { ok: true, managerCode: result.managerCode, state: sanitizeRoomForWeb(result.state!), canManage: true, managerOnly: false }
+        : { ok: false, error: result.reply }, result.ok ? 200 : 403);
+    }
     const built = await buildWebActionCommand({
       env,
       state,
@@ -1207,6 +1239,7 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: built.error }, built.status);
     }
     const cmd = built.cmd;
+    if (delegated && managerActions.has(cmd.type)) cmd.managerGrantVersion = state.managerVersion;
 
     const cmdRes = await stub.fetch("https://room.internal/command", {
       method: "POST",
@@ -1217,6 +1250,9 @@ export async function handleWebApiRequest(
       return jsonWithCors(request, { ok: false, error: "Room command failed." }, 500);
     }
     const result = (await cmdRes.json()) as RoomCommandResponse & { state?: RoomState };
+    if (!result.ok && !result.state && (delegated || (validTok && discordManager(state, validTok.u)))) {
+      return expiredManager();
+    }
     const latestState = result.state ?? state;
     // A no-op adopt_guest changes nothing, so it must not register the caller anywhere
     const mutated = result.ok && (body.action !== "adopt_guest" || result.adopted === true);
@@ -1255,6 +1291,12 @@ export async function handleWebApiRequest(
       );
     }
 
+    const fullAccess = canManageRoom(latestState, authActor, isMod);
+    const managerDiscord = !!validTok && discordManager(latestState, validTok.u);
+    const managerOnly = !fullAccess && (managerDiscord || (delegated && latestState.status === "active" &&
+      latestState.managerVersion === state.managerVersion));
+    if (!result.ok && !fullAccess && !managerOnly && managerActions.has(cmd.type) &&
+      (managerToken || (validTok && discordManager(state, validTok.u)))) return expiredManager();
     const stale = !result.ok && result.reply === ETA_STALE_ERROR;
     return jsonWithCors(
       request,
@@ -1263,7 +1305,9 @@ export async function handleWebApiRequest(
         ...(stale ? { error: result.reply } : {}),
         reply: sanitizeWebReply(result.reply, state, latestState),
         state: sanitizeRoomForWeb(latestState),
-        canManage: canManageRoom(latestState, authActor, isMod),
+        canManage: fullAccess || managerOnly,
+        managerOnly,
+        managerDiscord,
         // A proof-only caller has no participant identity to hand back
         userId:
           hasRoomSession && (mutated || latestState.publicAliases?.[actor.id])

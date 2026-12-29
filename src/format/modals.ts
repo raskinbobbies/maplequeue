@@ -88,7 +88,7 @@ export function buildAddGuestModal(state: RoomState): {
   };
 }
 
-export function buildEditSpotsModal(state: RoomState): {
+export function buildEditSpotsModal(state: RoomState, allowDefault = true): {
   type: number;
   data: {
     custom_id: string;
@@ -115,7 +115,7 @@ export function buildEditSpotsModal(state: RoomState): {
     }
   ];
 
-  if (state.mapSlug !== "custom") {
+  if (allowDefault && state.mapSlug !== "custom") {
     rows.push({
       type: 1,
       components: [

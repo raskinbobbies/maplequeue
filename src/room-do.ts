@@ -1,3 +1,4 @@
+import { discordManager, managerActions, type AccessOperation } from "./managers.ts";
 import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
 import {
@@ -75,7 +76,17 @@ import {
 import { fetchRoomAvatars } from "./avatars.ts";
 import { renderTacticalCardPng } from "./renderer.ts";
 
-export type RoomCommand =
+export type RoomCommand = { managerGrantVersion?: string } & (
+  | {
+      type: "manager_access";
+      operation: AccessOperation;
+      interactionId: string;
+      roomId: string;
+      actor: UserRef;
+      isMod: boolean;
+      expectedVersion?: string;
+      discordId?: string;
+    }
   | {
       type: "open";
       interactionId: string;
@@ -349,7 +360,7 @@ export type RoomCommand =
       /** When set, only that room is refreshed, never a replacement in the same channel. */
       roomId?: string;
       actor: UserRef;
-    };
+    });
 
 export interface RoomCommandResponse {
   ok: boolean;
@@ -1865,6 +1876,37 @@ export class MapRoomDO extends DurableObject<Env> {
       return res;
     }
 
+    if (cmd.type === "manager_access") {
+      if (cmd.expectedVersion !== current.managerVersion) {
+        return { ok: false, reply: "Manager access changed. Try again." };
+      }
+      if (cmd.operation === "manager_redeem") {
+        if (!current.managerVersion || !cmd.discordId || cmd.discordId !== cmd.actor.id) {
+          return { ok: false, reply: "Invalid or expired Manager Code." };
+        }
+        current.managerDiscordIds = [...new Set([...(current.managerDiscordIds ?? []), cmd.discordId])];
+        this.saveState(current, false);
+        return { ok: true, reply: "Manager access granted.", state: current };
+      }
+      if (!canManageRoom(current, cmd.actor, cmd.isMod)) {
+        return { ok: false, reply: "Only the Party Leader or a Mod can change Manager Codes." };
+      }
+      if (cmd.operation !== "manager_share" || !current.managerVersion) {
+        delete current.managerDiscordIds;
+        if (cmd.operation === "manager_revoke") delete current.managerVersion;
+        else current.managerVersion = crypto.randomUUID();
+        current.revision++;
+        this.saveState(current);
+      }
+      return { ok: true, reply: cmd.operation === "manager_revoke" ? "Manager access revoked." : "Manager Code ready.", state: current };
+    }
+
+    // Check against the live generation at mutation time, including after any slow IGN lookup.
+    // Only the operational commands below may use this capability. Never change the caller's Mod flag.
+    const operatorId = "actor" in cmd && typeof cmd.actor === "object" ? cmd.actor?.id : undefined;
+    const delegated = managerActions.has(cmd.type) && Boolean(current.managerVersion &&
+      (current.managerVersion === cmd.managerGrantVersion || (operatorId && discordManager(current, operatorId))));
+
     if (cmd.type === "bump") {
       const canBump = canManageRoom(current, cmd.actor ?? cmd.actorId, cmd.isMod);
       if (!canBump) {
@@ -1917,10 +1959,10 @@ export class MapRoomDO extends DurableObject<Env> {
         break;
       case "set_eta": {
         const actor = cmd.actor ?? cmd.actorId;
-        const isMod = cmd.isMod ?? false;
+        const canEditOthers = cmd.isMod || delegated;
         let spotIndex = cmd.spotIndex ?? -1;
         if (cmd.targetUserId) {
-          if (!canManageRoom(current, actor, isMod)) {
+          if (!canManageRoom(current, actor, canEditOthers)) {
             outcome = { ok: false, error: "Only the current Leader or a Mod can manage players." };
             break;
           }
@@ -1934,7 +1976,7 @@ export class MapRoomDO extends DurableObject<Env> {
         const expected = cmd.expectedOccupantId
           ? resolveRealRoomUserId(current, cmd.expectedOccupantId)
           : undefined;
-        outcome = setSpotEta(current, spotIndex, cmd.minutes, actor, isMod, now, expected);
+        outcome = setSpotEta(current, spotIndex, cmd.minutes, actor, canEditOthers, now, expected);
         break;
       }
       case "set_pref":
@@ -1947,7 +1989,7 @@ export class MapRoomDO extends DurableObject<Env> {
         );
         break;
       case "set_guest_train": {
-        if (!canManageRoom(current, cmd.actor, cmd.isMod)) {
+        if (!canManageRoom(current, cmd.actor, cmd.isMod || delegated)) {
           outcome = { ok: false, error: "Only the Party Leader or a Mod can set guest training times." };
         } else if (!isGuestUserId(cmd.targetUserId) || !current.queue.some(q => q.user.id === cmd.targetUserId)) {
           outcome = { ok: false, error: "That guest is no longer waiting. Check the roster." };
@@ -1964,7 +2006,7 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.anchorUserId,
           cmd.position,
           cmd.actor ?? cmd.actorId,
-          cmd.isMod,
+          cmd.isMod || delegated,
           now
         );
         break;
@@ -1976,14 +2018,14 @@ export class MapRoomDO extends DurableObject<Env> {
           current,
           cmd.spotIndex,
           cmd.actor,
-          cmd.isMod,
+          cmd.isMod || delegated,
           now,
           cmd.targetUserId,
           Boolean(cmd.allowOccupied)
         );
         break;
       case "claim":
-        outcome = claimSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod, now);
+        outcome = claimSpot(current, cmd.spotIndex, cmd.actor, cmd.isMod || delegated, now);
         break;
       case "request_cover":
         outcome = requestCover(current, cmd.spotIndex, cmd.actor, now);
@@ -1994,7 +2036,7 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.targetUserId,
           cmd.spotIndex,
           cmd.actor ?? cmd.actorId,
-          cmd.isMod,
+          cmd.isMod || delegated,
           now
         );
         break;
@@ -2004,14 +2046,14 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.guest,
           cmd.spotIndex,
           cmd.actor ?? cmd.actorId,
-          cmd.isMod,
+          cmd.isMod || delegated,
           now,
           cmd.preferredSpots,
           cmd.trainMinutes
         );
         break;
       case "remove":
-        outcome = removeUser(current, cmd.targetUserId, cmd.actor ?? cmd.actorId, cmd.isMod, now, cmd.scope);
+        outcome = removeUser(current, cmd.targetUserId, cmd.actor ?? cmd.actorId, cmd.isMod || delegated, now, cmd.scope);
         break;
       case "pass_leader": {
         const target = cmd.targetUser ?? cmd.targetUserId;
@@ -2029,7 +2071,7 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.targetUserId,
           cmd.preferredSpots,
           cmd.actor ?? cmd.actorId,
-          cmd.isMod,
+          cmd.isMod || delegated,
           now,
           {
             keepSeat: Boolean(cmd.keepSeat),
@@ -2045,10 +2087,10 @@ export class MapRoomDO extends DurableObject<Env> {
         outcome = claimLeader(current, cmd.actor, cmd.isMod, now);
         break;
       case "edit_ch":
-        outcome = editChannel(current, cmd.newCh, cmd.actor ?? cmd.actorId, cmd.isMod, now);
+        outcome = editChannel(current, cmd.newCh, cmd.actor ?? cmd.actorId, cmd.isMod || delegated, now);
         break;
       case "edit_spots":
-        outcome = editSpots(current, cmd.spots, cmd.actor ?? cmd.actorId, cmd.isMod, now);
+        outcome = editSpots(current, cmd.spots, cmd.actor ?? cmd.actorId, cmd.isMod || delegated, now);
         break;
       case "reopen":
         // Closed rooms returned above, so this only explains why nothing happened
@@ -2062,7 +2104,8 @@ export class MapRoomDO extends DurableObject<Env> {
     if (!outcome.ok) {
       const res: RoomCommandResponse = { ok: false, reply: outcome.error };
       this.recordSeen(cmd.interactionId, res, now);
-      return res;
+      // Re-evaluate permissions against the room that rejected the write, after any slow lookups.
+      return cmd.interactionId.startsWith("web:") ? { ...res, state: current } : res;
     }
 
     const res: RoomCommandResponse = {

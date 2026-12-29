@@ -1,3 +1,5 @@
+import { managerAccess, canOperate, discordManager } from "./managers.ts";
+import { buildLeaderToolsPayload } from "./format.ts";
 import { IGN_RE, lookupClassicRankCharacter } from "./classicrank.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
 import {
@@ -11,6 +13,7 @@ import {
   getRoomStub,
   getRoomStubForId,
   ignRequiredReply,
+  managerEntryReply,
   parseWorldInput,
   repostStickyLauncher,
   saveMapTemplate,
@@ -145,8 +148,24 @@ export async function handleModalSubmit(
     return ephemeralReply(reply.content, reply.components);
   }
 
-  // All non-IGN modals require a linked IGN
-  const linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
+  if (parsed.action === "manager_redeem" && parsed.roomId !== "launcher") {
+    const stub = getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.roomId);
+    const state = await fetchRoomState(stub);
+    if (!state || state.roomId !== parsed.roomId) return ephemeralReply("That queue has ended.");
+    const result = await managerAccess(stub, state, env.DISCORD_BOT_TOKEN, parsed.action,
+      actor, false, extractModalField(interaction, "code"), actor.id);
+    if (!result.ok || !result.state) return ephemeralReply(result.reply);
+    const viewer = (await requireLinkedActor(actor, env, interaction.guild_id)) ?? actor;
+    const limited = !canManageRoom(result.state, viewer, hasModPermission(interaction.member?.permissions));
+    return Response.json({ type: 4, data: buildLeaderToolsPayload(result.state, limited, viewer) });
+  }
+  let linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
+  if (!linkedActor && ["addign_modal", "editch_modal", "editspots_modal"].includes(parsed.action)) {
+    const state = await fetchRoomState(getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.roomId));
+    if (!state || state.roomId !== parsed.roomId || state.status !== "active") return ephemeralReply("That queue has ended.");
+    if (!discordManager(state, actor.id)) return managerEntryReply(parsed.roomId, true);
+    linkedActor = actor;
+  }
   if (!linkedActor) {
     return ignRequiredReply();
   }
@@ -390,7 +409,7 @@ export async function handleModalSubmit(
       if (!current || current.status !== "active" || current.roomId !== roomId) {
         return "That map queue is no longer active.";
       }
-      if (!canManageRoom(current, linkedActor, isMod)) {
+      if (!canOperate(current, linkedActor, isMod)) {
         return "Only the current Leader or a Mod can add in-game players.";
       }
 
@@ -545,7 +564,7 @@ export async function handleModalSubmit(
 
     const saveRaw = extractModalField(interaction, "save_default").trim().toLowerCase();
     const wantsSave = saveRaw === "yes" || saveRaw === "y" || saveRaw === "true" || saveRaw === "1";
-    if (wantsSave && current.mapSlug !== "custom") {
+    if (wantsSave && current.mapSlug !== "custom" && canManageRoom(current, linkedActor, hasModPermission(interaction.member?.permissions))) {
       const saved = await saveMapTemplate(env, interaction.guild_id, current.mapSlug, parsedSpots);
       if (saved) {
         return ephemeralReply(

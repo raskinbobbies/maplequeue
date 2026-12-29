@@ -1224,7 +1224,7 @@ describe("verified-IGN Leadership across Discord and Web", () => {
       return ((await res.json()) as { data: { content: string } }).data.content;
     };
     expect(await press("42")).toContain("Map Settings —");
-    expect(await press("7")).toContain("Only the current Leader");
+    expect(await press("7")).toContain("Enter a private Manager Code");
 
     // Second device with no room session
     const second = { "X-Verified-Token": await pass("web:two") };
@@ -2234,6 +2234,79 @@ describe("direct Web entry into Discord-opened rooms", () => {
     expect((await api(edit, leader)).body.ok).toBe(false);
     expect((await api({ ...edit, targetUserId: claim.body.userId }, leader)).body.ok).toBe(false);
     expect((await rawState()).queue[0]!.trainMinutes).toBeUndefined();
+  });
+
+  it("separates manager capabilities from membership and invalidates old sessions on rotate, disable and close", async () => {
+    const { api, discordSession, rawState, code, request, command } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    const member = await discordSession(MEMBER, "Bravo");
+    expect((await api({ action: "manager_share" }, member)).status).toBe(403);
+    const share = async (action = "manager_share") => (await api({ action }, leader)).body.managerCode;
+    const redeem = async (managerCode: string) => api({ action: "manager_redeem", managerCode });
+    const secret = await share();
+    expect(secret).toHaveLength(16);
+    expect(await share()).toBe(secret);
+    expect((await redeem(code)).status).toBe(403);
+    const first = await redeem(secret);
+    expect(first.body.managerToken).toBeTruthy();
+    expect(first.body.sessionToken).toBeUndefined();
+    const grant = { "X-Manager-Token": first.body.managerToken };
+    const view = await request(code, { headers: grant });
+    expect(view.body).toMatchObject({ canManage: true, managerOnly: true, userId: null, isMod: false });
+    expect(JSON.stringify(view.body)).not.toContain(secret);
+    expect(view.body.state.managerDiscordIds).toBeUndefined();
+    const edit = { action: "edit_ch", newCh: 6 };
+    expect((await api({ ...edit, managerGrantVersion: view.body.state.managerVersion }, member)).body.ok).toBe(false);
+    expect((await api(edit, grant)).body.state.ch).toBe(6);
+    expect((await api({ action: "add_guest", guest: { ign: "Guest" }, trainMinutes: 30 }, grant)).body.ok).toBe(true);
+    expect((await api({ action: "seat_move", targetUserId: "guest_guest", spotIndex: 1 }, grant)).body.ok).toBe(true);
+    expect((await api({ action: "remove", targetUserId: "guest_guest" }, grant)).body.ok).toBe(true);
+    for (const action of ["pass_leader", "step_down_leader", "close", "manager_share", "manager_revoke", "manager_rotate"]) {
+      expect((await api({ action, targetUserId: MEMBER }, { ...member, ...grant })).body.ok, action).toBe(false);
+    }
+    const replacement = await share("manager_rotate");
+    edit.newCh = 9;
+    expect(replacement).not.toBe(secret);
+    expect((await redeem(secret)).status).toBe(403);
+    for (const headers of [grant, { ...member, ...grant }]) {
+      expect(await api(edit, headers)).toMatchObject({ status: 403, body: { ok: false, canManage: false } });
+    }
+    expect(await (await command({ type: "edit_ch", newCh: 8, actorId: "web_old", roomId: "r1", isMod: false,
+      managerGrantVersion: view.body.state.managerVersion, interactionId: "web:stale" })).json()).toMatchObject({
+        ok: false, state: { managerVersion: (await rawState()).managerVersion }
+      });
+    const second = { "X-Manager-Token": (await redeem(replacement)).body.managerToken };
+    expect((await api(edit, second)).body.ok).toBe(true);
+    await share("manager_revoke");
+    edit.newCh = 10;
+    expect((await api(edit, second)).body.ok).toBe(false);
+    const third = await share();
+    expect((await api({ action: "close" }, leader)).body.ok).toBe(true);
+    expect((await rawState()).managerVersion).toBeUndefined();
+    expect((await api({ action: "reopen" }, leader)).body.ok).toBe(true);
+    expect((await redeem(third)).status).toBe(403);
+  });
+
+  it("revokes both interfaces on leadership handoff and keeps Discord IDs off the web", async () => {
+    const { api, discordSession, code, request, rawState, command } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    const member = await discordSession(MEMBER, "Bravo");
+    const issued = await api({ action: "manager_share" }, leader);
+    const guest = { id: MEMBER, name: "Bravo", ign: "Bravo", avatar: null };
+    await command({ type: "manager_access", operation: "manager_redeem", discordId: MEMBER, actor: guest,
+      roomId: "r1", expectedVersion: issued.body.state.managerVersion, interactionId: "discord-code", isMod: false });
+    const view = await request(code, { headers: member });
+    expect(view.body).toMatchObject({ canManage: true, managerOnly: true, managerDiscord: true, isMod: false });
+    expect(view.body.state.managerDiscordIds).toBeUndefined();
+    const web = await api({ action: "manager_redeem", managerCode: issued.body.managerCode });
+    const grant = { "X-Manager-Token": web.body.managerToken };
+    expect((await api({ action: "join" }, member)).body.ok).toBe(true);
+    expect((await api({ action: "pass_leader", targetUserId: MEMBER }, leader)).body.ok).toBe(true);
+    const latest = await rawState();
+    expect(latest.managerVersion).toBeUndefined();
+    expect(latest.managerDiscordIds).toBeUndefined();
+    expect((await api({ action: "edit_ch", newCh: 4 }, grant)).body.ok).toBe(false);
+    expect((await api({ action: "manager_share" }, member)).body.ok).toBe(true);
   });
 
   it("allows cover for an unverified occupant after losing the room token without reclaiming the requester ID", async () => {

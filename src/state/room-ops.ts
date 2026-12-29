@@ -291,6 +291,8 @@ export function closeRoom(
   }
   const next = cloneState(state);
   next.status = "closed";
+  delete next.managerVersion;
+  delete next.managerDiscordIds;
   next.pendingLeaderClaim = null;
   endAllStints(next, now);
   bumpRevision(next, now, false);
@@ -343,6 +345,8 @@ export function reopenRoom(
 export function expireRoom(state: RoomState, now: number): RoomState {
   const next = cloneState(state);
   next.status = "closed";
+  delete next.managerVersion;
+  delete next.managerDiscordIds;
   next.pendingLeaderClaim = null;
   // A failed "opening" reservation was never a room, and a closed one has its stints already
   if (state.status === "active") endAllStints(next, now);

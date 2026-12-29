@@ -204,6 +204,7 @@ const ACTIONS_NO_ARG = new Set([
   "qtrain",
   "open_web",
   "leader_tools",
+  "manager_enter", "manager_share", "manager_rotate", "manager_revoke", "manager_redeem",
   "lt_back",
   "lt_players",
   "lt_eta",

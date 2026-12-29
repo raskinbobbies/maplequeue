@@ -114,6 +114,8 @@ export function stepDownLeader(
   }
   const next = cloneState(state);
   next.leaderId = null;
+  delete next.managerVersion;
+  delete next.managerDiscordIds;
   next.leaderName = null;
   next.pendingLeaderClaim = null;
   bumpRevision(next, now, true);

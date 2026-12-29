@@ -795,6 +795,17 @@ describe("passing Leader by IGN", () => {
     expect(isRoomLeader(room, { id: "web_x", ign: "Stranger", verified: true, verifiedWorld: "Zenith" })).toBe(false);
   });
 
+  it("retires grants from an unproven typed leader when the owner proves the same IGN", () => {
+    const room = mustOk(passLeader(makeRoom(), typed("Proven"), "1", false, 2000));
+    room.managerVersion = "before-proof";
+    room.managerDiscordIds = ["42"];
+    const owner = typed("Proven", { verified: true, verifiedWorld: "Windia" });
+    const locked = mustOk(passLeader(room, owner, owner, false, 3000));
+    expect(locked.leaderId).toBe(room.leaderId);
+    expect(locked.managerVersion).toBeUndefined();
+    expect(locked.managerDiscordIds).toBeUndefined();
+  });
+
   it("requires proof on Discord too once the ign_* Leader is verified", () => {
     const proven = { verified: true, verifiedWorld: "Windia" as const };
     const room = mustOk(passLeader(makeRoom(), typed("Proven", proven), "1", false, 2000));

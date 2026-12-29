@@ -476,6 +476,7 @@ const SESSION_ONLY = ["join", "leave", "set_pref", "claim", "claim_leader", "ado
  *   or leader in the room.
  */
 export async function resolveWebActionActor(params: {
+  delegated?: boolean;
   env: Env;
   state: RoomState;
   code: string;
@@ -588,6 +589,9 @@ export async function resolveWebActionActor(params: {
     ) {
       actor = { ...actor, verified: true, verifiedWorld: state.world };
     }
+  } else if (params.delegated) {
+    // An operational grant does not sign the holder in as a room participant.
+    actor = { id: `web_${crypto.randomUUID()}`, name: "Manager", avatar: null };
   } else if (canEstablishSession || isCover) {
     const rawIgn = String(body.actor?.ign ?? body.actor?.name ?? "").trim();
     const rawId: unknown = body.actor?.id;

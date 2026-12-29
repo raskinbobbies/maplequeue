@@ -1,3 +1,4 @@
+import { managerAccess, canOperate, discordManager } from "./managers.ts";
 import type {
   DiscordInteraction,
   Env,
@@ -72,6 +73,7 @@ import {
   getRoomStubForId,
   getSubcommand,
   ignRequiredReply,
+  managerEntryReply,
   parseWorldInput,
   repostStickyLauncher,
   saveMapTemplate,
@@ -92,6 +94,14 @@ import {
 import { handleModalSubmit } from "./discord-modals.ts";
 
 export { MapRoomDO } from "./room-do.ts";
+
+// No IGN is needed for delegated controls. Personal actions retain the normal identity checks.
+const MANAGER_COMPONENTS = new Set([
+  "leader_tools", "lt_back", "lt_players", "lt_eta", "mp_pick", "mp_more", "mp_back",
+  "mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_unoffer", "mp_remove",
+  "eta_menu", "eta_pick", "eta_set", "editch", "editspots", "editspots_text", "addign",
+  "seat_to", "offer_to", "fill", "fill_next", "claim", "rmseat", "rmq"
+]);
 
 /** Component actions whose first step is reading the live room state. */
 const STATE_PANEL_ACTIONS = new Set([
@@ -566,8 +576,23 @@ async function handleComponent(
   earlyState?.catch(() => {});
   const panelState = () => earlyState ?? fetchRoomState(stub);
 
-  // Require a linked ClassicRank IGN for all other actions (opening maps, joining, managing, claiming)
-  const linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
+  if (parsed.action === "manager_enter") {
+    return Response.json({ type: 9, data: {
+      title: "Enter Manager Code", custom_id: buildCustomId(parsed.roomId, "manager_redeem"),
+      components: [{ type: 18, label: "Private code from the Party Leader", component: {
+        type: 4, style: 1, custom_id: "code", required: true, max_length: 64
+      } }]
+    } });
+  }
+  let linkedActor = await requireLinkedActor(actor, env, interaction.guild_id);
+  if (!linkedActor && parsed.roomId !== "launcher" && MANAGER_COMPONENTS.has(parsed.action)) {
+    const active = await panelState().catch(() => null);
+    if (active && active.roomId === parsed.roomId && discordManager(active, actor.id)) linkedActor = actor;
+    else if (parsed.action === "leader_tools" || (active?.roomId === parsed.roomId &&
+      active.status === "active" && (!sourceMessageId || sourceMessageId !== active.messageId))) {
+      return managerEntryReply(parsed.roomId, parsed.action !== "leader_tools");
+    }
+  }
   if (!linkedActor) {
     const autoJoinRoomId =
       parsed.roomId !== "launcher" && parsed.action === "join" ? parsed.roomId : undefined;
@@ -635,6 +660,24 @@ async function handleComponent(
     return ephemeralReply("Invalid button payload.");
   }
 
+  if (parsed.action === "manager_share" || parsed.action === "manager_rotate" || parsed.action === "manager_revoke") {
+    const state = await panelState();
+    if (!state || state.roomId !== parsed.roomId) return ephemeralReply("That queue has ended.");
+    const result = await managerAccess(stub, state, env.DISCORD_BOT_TOKEN, parsed.action, linkedActor, isMod);
+    if (!result.ok) return ephemeralReply(result.reply);
+    const panel = (content: string, components: unknown[]) => parsed.action === "manager_share"
+      ? ephemeralReply(content, components)
+      : Response.json({ type: 7, data: { content, components, allowed_mentions: { parse: [] } } });
+    if (!result.managerCode) return panel(result.reply, []);
+    return panel("Private Manager Code: `" + result.managerCode +
+      "`\nShare privately. Anyone with this code can manage players and platforms. Replacing or disabling it revokes all managers.", [
+      { type: 1, components: [
+        { type: 2, style: 2, label: "Replace Code", custom_id: buildCustomId(state.roomId, "manager_rotate") },
+        { type: 2, style: 4, label: "Disable Code", custom_id: buildCustomId(state.roomId, "manager_revoke") }
+      ] }
+    ]);
+  }
+
   if (parsed.action === "leader_tools" || parsed.action === "lt_back") {
     const fromBoard = parsed.action === "leader_tools";
     const state = await panelState();
@@ -646,10 +689,10 @@ async function handleComponent(
     ) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor, isMod)) {
+    if (!canOperate(state, linkedActor, isMod)) {
       return Response.json({ type: fromBoard ? 4 : 7, data: buildLeaderRequestPayload(state, linkedActor) });
     }
-    return Response.json({ type: fromBoard ? 4 : 7, data: buildLeaderToolsPayload(state) });
+    return Response.json({ type: fromBoard ? 4 : 7, data: buildLeaderToolsPayload(state, !canManageRoom(state, linkedActor, isMod), linkedActor) });
   }
 
   // Old posted boards and ephemerals still send the move/remove ids
@@ -665,7 +708,7 @@ async function handleComponent(
     ) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor, isMod)) {
+    if (!canOperate(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can manage players.");
     }
     return Response.json({
@@ -740,16 +783,16 @@ async function handleComponent(
       state = await fetchRoomState(stub).catch(() => null);
     }
 
-    const manager = isActive(state) && canManageRoom(state, linkedActor, isMod);
+    const manager = isActive(state) && canOperate(state, linkedActor, isMod);
     const panel = isActive(state)
-      ? buildEtaPanelPayload(state, linkedActor, isMod, selected, { showBack: !fromBoard && manager })
+      ? buildEtaPanelPayload(state, linkedActor, manager, selected, { showBack: !fromBoard && manager })
       : "That map queue is no longer active.";
     if (fromBoard) {
       return typeof panel === "string" ? ephemeralReply(panel) : Response.json({ type: 4, data: panel });
     }
     if (typeof panel === "string") {
       if (isActive(state) && manager) {
-        const hub = buildLeaderToolsPayload(state);
+        const hub = buildLeaderToolsPayload(state, !canManageRoom(state, linkedActor, isMod), linkedActor);
         return Response.json({
           type: 7,
           data: { ...hub, content: `${notice || panel}\n\n${hub.content}` }
@@ -805,12 +848,12 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor, isMod)) {
+    if (!canOperate(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can manage players.");
     }
     const selected = interaction.data?.values?.[0];
     if (!selected) return ephemeralReply("No player selected.");
-    const subPanel = buildPlayerPanelPayload(state, resolveRealRoomUserId(state, selected));
+    const subPanel = buildPlayerPanelPayload(state, resolveRealRoomUserId(state, selected), !canManageRoom(state, linkedActor, isMod));
     if (!subPanel) return ephemeralReply("That player is no longer in this room.");
     return Response.json({ type: 7, data: subPanel });
   }
@@ -858,8 +901,8 @@ async function handleComponent(
     // Refresh the panel in place; fall back to the player list once the target is gone
     const state = await fetchRoomState(stub).catch(() => null);
     const panel =
-      state && state.status === "active" && canManageRoom(state, linkedActor, isMod)
-        ? (buildPlayerPanelPayload(state, resolveRealRoomUserId(state, targetUserId)) ??
+      state && state.status === "active" && canOperate(state, linkedActor, isMod)
+        ? (buildPlayerPanelPayload(state, resolveRealRoomUserId(state, targetUserId), !canManageRoom(state, linkedActor, isMod)) ??
           buildPlayerListPayload(state, { showBack: true }))
         : null;
     return Response.json({
@@ -929,7 +972,7 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor, isMod)) {
+    if (!canOperate(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can change the channel.");
     }
     // Modals MUST be the immediate response (no defer)
@@ -941,7 +984,7 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor, isMod)) {
+    if (!canOperate(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can edit platform spots.");
     }
     const token = await signEditorToken(
@@ -990,10 +1033,10 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor, isMod)) {
+    if (!canOperate(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can edit platform spots.");
     }
-    return Response.json(buildEditSpotsModal(state));
+    return Response.json(buildEditSpotsModal(state, canManageRoom(state, linkedActor, isMod)));
   }
 
   if (parsed.action === "addign") {
@@ -1001,7 +1044,7 @@ async function handleComponent(
     if (!state || state.status !== "active" || state.roomId !== parsed.roomId) {
       return ephemeralReply("That map queue is no longer active.");
     }
-    if (!canManageRoom(state, linkedActor, isMod)) {
+    if (!canOperate(state, linkedActor, isMod)) {
       return ephemeralReply("Only the current Leader or a Mod can add in-game players.");
     }
     return Response.json(buildAddGuestModal(state));
@@ -1197,7 +1240,8 @@ async function handleEditorPage(url: URL, env: Env): Promise<Response> {
       { status: 404, headers: editorHeaders() }
     );
   }
-  if (!canManageRoom(state, await editorActor(env, payload.g, payload.u), payload.m === 1)) {
+  const actor = await editorActor(env, payload.g, payload.u);
+  if (!canOperate(state, actor, payload.m === 1)) {
     return new Response(
       renderEditorErrorHtml(
         "Leader or Mod Required",
@@ -1207,7 +1251,7 @@ async function handleEditorPage(url: URL, env: Env): Promise<Response> {
     );
   }
 
-  return new Response(renderVisualPinEditorHtml(state, token), {
+  return new Response(renderVisualPinEditorHtml(state, token, canManageRoom(state, actor, payload.m === 1)), {
     status: 200,
     headers: editorHeaders()
   });
@@ -1266,7 +1310,7 @@ async function handleEditorSave(request: Request, env: Env): Promise<Response> {
     );
   }
   const actor = await editorActor(env, payload.g, payload.u);
-  if (!canManageRoom(current, actor, payload.m === 1)) {
+  if (!canOperate(current, actor, payload.m === 1)) {
     return Response.json(
       { ok: false, error: "Only the current Party Leader or a Mod can edit spots." },
       { status: 403, headers: jsonHeaders }
@@ -1287,7 +1331,7 @@ async function handleEditorSave(request: Request, env: Env): Promise<Response> {
   }
 
   let message = "Saved! Your Discord board is updating now — you can close this tab.";
-  if (body.saveDefault && current.mapSlug !== "custom") {
+  if (body.saveDefault && current.mapSlug !== "custom" && canManageRoom(current, actor, payload.m === 1)) {
     const saved = await saveMapTemplate(env, payload.g, current.mapSlug, cleanSpots);
     if (saved) {
       message = `Saved & set as your server's default layout for ${current.mapName}! You can close this tab.`;
