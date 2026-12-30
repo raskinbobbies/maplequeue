@@ -212,7 +212,7 @@ export function buildAttachWebModal(): {
   };
 }
 
-export function buildLauncherOpenModal(preset: MapPreset | null): {
+export function buildLauncherOpenModal(preset: MapPreset | null, world = "Windia"): {
   type: number;
   data: {
     custom_id: string;
@@ -250,7 +250,7 @@ export function buildLauncherOpenModal(preset: MapPreset | null): {
                 custom_id: "world",
                 style: 1,
                 label: "World (Windia or Zenith)",
-                value: "Windia",
+                value: world,
                 placeholder: "Windia or Zenith",
                 min_length: 1,
                 max_length: 12,
@@ -324,7 +324,7 @@ export function buildLauncherOpenModal(preset: MapPreset | null): {
               custom_id: "world",
               style: 1,
               label: "World (Windia or Zenith)",
-              value: "Windia",
+              value: world,
               placeholder: "Windia or Zenith",
               min_length: 1,
               max_length: 12,
@@ -352,7 +352,7 @@ export function buildLauncherOpenModal(preset: MapPreset | null): {
   };
 }
 
-export function buildLinkIgnModal(autoJoinRoomId?: string): {
+export function buildLinkIgnModal(autoJoinRoomId?: string, state?: RoomState): {
   type: number;
   data: {
     custom_id: string;
@@ -360,6 +360,18 @@ export function buildLinkIgnModal(autoJoinRoomId?: string): {
     components: DiscordComponent[];
   };
 } {
+  const world = state?.world ?? "Windia";
+  if (autoJoinRoomId && state) {
+    return { type: 9, data: {
+      custom_id: buildCustomId("launcher", "ign_modal", autoJoinRoomId),
+      title: `Link IGN & Join · ${world}`,
+      components: [
+        { type: 18, label: `Exact IGN on ${world}`, component:
+          { type: 4, custom_id: "ign", style: 1, max_length: 13, required: true } },
+        { type: 18, label: "Queue for", component: joinChoice(state, "platforms") }
+      ]
+    } };
+  }
   return {
     type: 9, // MODAL
     data: {
@@ -388,7 +400,7 @@ export function buildLinkIgnModal(autoJoinRoomId?: string): {
               custom_id: "world",
               style: 1,
               label: "World (Windia or Zenith)",
-              value: "Windia",
+              value: world,
               placeholder: "Windia or Zenith",
               min_length: 1,
               max_length: 12,
@@ -399,4 +411,17 @@ export function buildLinkIgnModal(autoJoinRoomId?: string): {
       ]
     }
   };
+}
+
+export function joinChoice(state: RoomState, id: string, userId?: string) {
+  const spots = state.spots.filter(s => !userId || s.occupant?.id !== userId);
+  const options = [{ label: spots.length < state.spots.length ? "Any other platform" : "Any platform", value: "any" },
+    ...spots.map(s => ({ label: truncateCodePoints(`${s.index + 1} · ${s.label}`, 100), value: String(s.index) }))];
+  return { type: 3, custom_id: id, placeholder: "Choose platforms or Any", min_values: 1, max_values: options.length, options };
+}
+
+export function joinPreferences(values: string[], state: RoomState) {
+  if (values.length === 1 && values[0] === "any") return [];
+  if (!values.length || values.some(v => !/^\d$/.test(v) || !state.spots[Number(v)])) return null;
+  return values.map(Number);
 }

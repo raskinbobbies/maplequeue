@@ -1224,7 +1224,7 @@ describe("verified-IGN Leadership across Discord and Web", () => {
       return ((await res.json()) as { data: { content: string } }).data.content;
     };
     expect(await press("42")).toContain("Map Settings —");
-    expect(await press("7")).toContain("Enter a private Manager Code");
+    expect(await press("7")).toContain("Party Tools");
 
     // Second device with no room session
     const second = { "X-Verified-Token": await pass("web:two") };

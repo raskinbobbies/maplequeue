@@ -130,25 +130,26 @@ export function bumpRevision(state: RoomState, now: number, visualChanged: boole
 }
 
 export interface RankedWaiter {
-  /** 1-based position in the whole FIFO queue. */
+  /** 1-based position among eligible players on this platform, or in the Any list. */
   rank: number;
   entry: QueueEntry;
 }
 
-/** Who the board image shows: Any-Spot waiters in the dock, targeted waiters on their spots. */
+/** Keep platform ranks identical in the board, map and automatic offers. */
+export function eligibleWaiters(state: RoomState, spotIndex: number) {
+  const occupant = state.spots[spotIndex]?.occupant;
+  return state.queue.filter(entry => entry.user.id !== occupant?.id &&
+    (!entry.preferredSpots?.length || entry.preferredSpots.includes(spotIndex)));
+}
+
 export function selectVisibleWaiters(state: RoomState): {
   dock: RankedWaiter[];
   dockOverflow: number;
   spotWaiters: RankedWaiter[][];
 } {
-  const any: RankedWaiter[] = [];
-  const spotWaiters: RankedWaiter[][] = state.spots.map(() => []);
-  state.queue.forEach((entry, i) => {
-    const waiter = { rank: i + 1, entry };
-    const prefs = entry.preferredSpots ?? [];
-    if (prefs.length === 0) any.push(waiter);
-    else for (const idx of prefs) spotWaiters[idx]?.push(waiter);
-  });
+  const ranked = (entry: QueueEntry, index: number) => ({ rank: index + 1, entry });
+  const any = state.queue.filter(entry => !entry.preferredSpots?.length).map(ranked);
+  const spotWaiters = state.spots.map(spot => eligibleWaiters(state, spot.index).map(ranked));
   const dock = any.slice(0, MAX_VISUAL_QUEUE);
   return { dock, dockOverflow: any.length - dock.length, spotWaiters };
 }

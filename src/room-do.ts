@@ -1,3 +1,4 @@
+import { eligibleWaiters } from "./state/shared.ts";
 import { discordManager, managerActions, type AccessOperation } from "./managers.ts";
 import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
@@ -177,7 +178,16 @@ export type RoomCommand = { managerGrantVersion?: string } & (
       scope?: LeaveScope;
     }
   | {
+      type: "seat_self";
+      interactionId: string;
+      roomId: string;
+      spotIndex: number;
+      actor: UserRef;
+      isMod: boolean;
+    }
+  | {
       type: "fill";
+      expectedNext?: string;
       interactionId: string;
       roomId: string;
       sourceMessageId?: string;
@@ -2013,7 +2023,29 @@ export class MapRoomDO extends DurableObject<Env> {
       case "leave":
         outcome = leaveRoom(current, cmd.actor ?? cmd.actorId, now, cmd.scope);
         break;
+      case "seat_self": {
+        const spot = current.spots[cmd.spotIndex];
+        if (!spot || spot.occupant || spot.pendingOffer || !canManageRoom(current, cmd.actor, cmd.isMod) ||
+            current.spots.some(s => s.occupant?.id === cmd.actor.id || s.pendingOffer?.user.id === cmd.actor.id) ||
+            current.queue.some(q => q.user.id === cmd.actor.id) || eligibleWaiters(current, spot.index).length) {
+          outcome = { ok: false, error: "Cannot seat yourself here. Check the queue and open spots." };
+          break;
+        }
+        // Reuse normal identity and seat checks in one atomic command, without publishing a temporary waiter.
+        const joined = joinQueue(current, cmd.actor, now, [spot.index]);
+        outcome = joined.ok ? seatOrMoveUser(joined.state, cmd.actor.id, spot.index, cmd.actor, cmd.isMod, now) : joined;
+        break;
+      }
       case "fill":
+        if (cmd.expectedNext) {
+          const spot = current.spots[cmd.spotIndex];
+          const first = eligibleWaiters(current, cmd.spotIndex)[0];
+          if (!first || resolveRealRoomUserId(current, cmd.expectedNext) !== first.user.id ||
+              Boolean(spot?.occupant) !== Boolean(cmd.allowOccupied)) {
+            outcome = { ok: false, error: "The queue changed. Check who’s next on the latest board." };
+            break;
+          }
+        }
         outcome = offerSpot(
           current,
           cmd.spotIndex,

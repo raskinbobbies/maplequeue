@@ -563,13 +563,9 @@ function drawDock(
     );
     defs.push(av.defs);
     const name = displayName(user, "PLAYER");
-    const rankLabel = `#${waiter.rank}`;
-    const rankW = textWidth(rankLabel, 0.6) + 4;
     const color = idx === 0 ? "#ffd156" : "#d3d8e2";
     parts.push(
-      `<g data-dock-rank="${waiter.rank}" data-label="${rankLabel} ${name}" data-slot="${slotX} ${box.y} ${slotW} ${box.h}">${av.body}${drawVerifiedRing(user, ax, avCy, 13)}
-        <rect x="${(ax - rankW / 2).toFixed(1)}" y="${avCy + 6}" width="${rankW.toFixed(1)}" height="10" rx="4" fill="#0d0f16" stroke="#59627a" stroke-width="0.8"/>
-        ${drawVectorText(rankLabel, ax, avCy + 11, 0.6, color, 2.1)}
+      `<g data-label="${name}" data-slot="${slotX} ${box.y} ${slotW} ${box.h}">${av.body}${drawVerifiedRing(user, ax, avCy, 13)}
         <g data-dock-name="${name}">${drawVectorText(name, ax, box.y + 46, fitTextScale(name, slotW - 4, 0.82, DOCK_MIN_SCALE), color, 2)}</g></g>`
     );
   });

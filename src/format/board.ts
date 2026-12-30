@@ -1,6 +1,7 @@
-import { buildCustomId, truncateCodePoints } from "../discord-security.ts";
+import { eligibleWaiters } from "../state/shared.ts";
+import { buildCustomId, isGuestUserId, truncateCodePoints } from "../discord-security.ts";
 import { MAP_PRESETS } from "../presets.ts";
-import { formatTrainDuration, isLeaderPlayer } from "../state.ts";
+import { formatTrainDuration, isLeaderPlayer, opaqueRoomUserId } from "../state.ts";
 import { DISCORD_IS_COMPONENTS_V2, type RoomState, type Spot } from "../types.ts";
 import { buildWebRoomUrl } from "../web-api.ts";
 import {
@@ -17,13 +18,7 @@ import {
 
 /** Discord's cap on the combined text of a Components V2 message. */
 const MAX_BOARD_TEXT = 4000;
-/** [waiters listed per platform, Any-Spot waiters listed], from roomiest to tightest. */
-const WAITER_LIMITS: ReadonlyArray<readonly [number, number]> = [
-  [3, 10],
-  [2, 6],
-  [1, 4],
-  [0, 2]
-];
+const WAITER_LIMITS = [3, 2, 1, 0];
 
 function textLength(value: unknown): number {
   if (Array.isArray(value)) return value.reduce<number>((n, v) => n + textLength(v), 0);
@@ -38,8 +33,8 @@ export function buildBoardPayload(
   opts: BoardPayloadOptions = {}
 ): DiscordMessagePayload {
   let payload!: DiscordMessagePayload;
-  for (const [spotLimit, anyLimit] of WAITER_LIMITS) {
-    payload = renderBoard(state, opts, spotLimit, anyLimit);
+  for (const spotLimit of WAITER_LIMITS) {
+    payload = renderBoard(state, opts, spotLimit);
     if (textLength(payload.components) <= MAX_BOARD_TEXT) break;
   }
   return payload;
@@ -48,8 +43,7 @@ export function buildBoardPayload(
 function renderBoard(
   state: RoomState,
   opts: BoardPayloadOptions,
-  spotLimit: number,
-  anyLimit: number
+  spotLimit: number
 ): DiscordMessagePayload {
   const activeCount = state.spots.filter((s) => s.occupant !== null).length;
   const openCount = state.spots.length - activeCount;
@@ -99,16 +93,10 @@ function renderBoard(
     });
   }
 
-  const hasEligibleWaiter = (spot: Spot): boolean =>
-    state.queue.some(
-      (q) =>
-        q.user.id !== spot.occupant?.id &&
-        (!q.preferredSpots?.length || q.preferredSpots.includes(spot.index))
-    );
-
+  const eligible = (spot: Spot) => eligibleWaiters(state, spot.index);
   const interactiveSpotRows =
     state.status === "active"
-      ? state.spots.filter((s) => Boolean(s.pendingOffer) || hasEligibleWaiter(s)).length
+      ? state.spots.filter((s) => Boolean(s.pendingOffer) || eligible(s).length).length
       : 0;
   // Keep worst-case 8-open-spot custom boards safely within Discord's 40-component cap
   const includeDividers = interactiveSpotRows < 7;
@@ -120,7 +108,7 @@ function renderBoard(
   // Angle brackets stop Discord from unfurling a link preview
   const boardInfo = [
     `## ${state.mapName} · Ch. ${state.ch} · ${state.world}`,
-    ...(state.webCode ? [`🌐 <${buildWebRoomUrl(state.webCode)}>`] : []),
+    ...(state.webCode ? [`Share room · <${buildWebRoomUrl(state.webCode)}>`] : []),
     `${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening}`,
     `👑 Leader: ${leaderDisplay}`
   ];
@@ -153,33 +141,21 @@ function renderBoard(
       state.status === "active" ? ` · <t:${Math.floor(entry.joinedAt / 1000)}:R>` : "";
     return `\`#${rank}\` ${formatBoardUser(entry.user)}${train}${since}`;
   };
-  const ranked = state.queue.map((entry, i) => ({ entry, rank: i + 1 }));
-  const anyWaiters = ranked.filter((w) => !w.entry.preferredSpots?.length);
-
-  const formatSpotQueue = (spotIndex: number): string | null => {
-    const waiters = ranked.filter((w) => w.entry.preferredSpots?.includes(spotIndex));
-    if (waiters.length === 0) return null;
-    const lines = waiters
-      .slice(0, spotLimit)
-      .map((w) => `> ↳ ${waiterLine(w.rank, w.entry)}`);
-    if (waiters.length > spotLimit) lines.push(`> ↳ _+${waiters.length - spotLimit} waiting_`);
-    return lines.join("\n");
-  };
-
-  const coverSection = (spot: RoomState["spots"][number], content: string): DiscordComponent => ({
-    type: 9, // Section
-    components: [{ type: 10, content }],
-    accessory: {
-      type: 2, // Button
-      style: 2, // Secondary
-      label: "Request Cover",
-      custom_id: buildCustomId(state.roomId, "cover", spot.index)
-    }
-  });
-
   for (const spot of state.spots) {
-    const queueLine = formatSpotQueue(spot.index);
-    const hasWaiters = anyWaiters.length > 0 || queueLine !== null;
+    const waiters = eligible(spot);
+    const first = waiters[0]?.user;
+    const lines = waiters.slice(0, spotLimit).map((entry, i) =>
+      `> ↳ ${waiterLine(i + 1, entry)}${entry.preferredSpots?.length ? "" : " · Any"}`);
+    if (waiters.length > spotLimit) lines.push(`> ↳ _+${waiters.length - spotLimit} waiting_`);
+    const queueLine = lines.join("\n");
+    const directSeat = first && !spot.occupant && isGuestUserId(first.id) &&
+      !state.spots.some(s => s.occupant?.id === first.id);
+    const nextButton = first ? {
+      type: 2, style: spot.occupant ? 2 : 1,
+      label: truncateCodePoints(`${directSeat ? "Seat" : "Offer to"} ${first.ign || first.name}`, 80),
+      custom_id: buildCustomId(state.roomId, spot.occupant ? "next_named" : "fill_named",
+        `${spot.index}_${opaqueRoomUserId(state, first.id)}`)
+    } : null;
     const noteLine = formatSpotNote(spot.note);
     if (spot.occupant) {
       const crown = isLeaderPlayer(state, spot.occupant) ? " 👑" : "";
@@ -202,21 +178,13 @@ function renderBoard(
             `${seatedLine}\n↳ ⏳ Offered to ${formatBoardUser(offer.user)} · expires <t:${Math.floor(offer.expiresAt / 1000)}:R>${rest}`
           )
         );
-      } else if (state.status === "active" && hasEligibleWaiter(spot)) {
+      } else if (state.status === "active" && nextButton) {
         flushOccupied();
         containerChildren.push({
           type: 9, // Section
           components: [{ type: 10, content: seatedLine + rest }],
-          accessory: {
-            type: 2, // Button
-            style: 2, // Secondary (uniform across all occupied spots)
-            label: "↑ Offer Next",
-            custom_id: buildCustomId(state.roomId, "fill_next", spot.index)
-          }
+          accessory: nextButton
         });
-      } else if (state.status === "active") {
-        flushOccupied();
-        containerChildren.push(coverSection(spot, seatedLine + rest));
       } else {
         occupiedBuffer.push(seatedLine + rest);
       }
@@ -230,7 +198,7 @@ function renderBoard(
             (queueLine ? `\n${queueLine}` : "")
         )
       );
-    } else if (state.status === "active" && hasWaiters) {
+    } else if (state.status === "active" && nextButton) {
       flushOccupied();
       containerChildren.push({
         type: 9, // Section
@@ -243,16 +211,10 @@ function renderBoard(
               (queueLine ? `\n${queueLine}` : "")
           }
         ],
-        accessory: {
-          type: 2, // Button
-          style: 1, // Primary (Leader-only offer #1)
-          label: "↑ Offer #1",
-          custom_id: buildCustomId(state.roomId, "fill", spot.index)
-        }
+        accessory: nextButton
       });
     } else if (state.status === "active") {
-      flushOccupied();
-      containerChildren.push(coverSection(spot, `**${spot.index + 1} · ${spot.label}** — 🟢 Open${noteLine}`));
+      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — 🟢 Open${noteLine}`);
     } else {
       occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — _Open_${noteLine}`);
     }
@@ -263,22 +225,13 @@ function renderBoard(
     containerChildren.push({ type: 14, divider: true, spacing: 1 });
   }
 
-  const anyBlock =
-    anyWaiters.length > 0
-      ? [
-          "**⏳ Any Spot Queue**",
-          ...anyWaiters.slice(0, anyLimit).map((w) => `> ${waiterLine(w.rank, w.entry)}`),
-          ...(anyWaiters.length > anyLimit ? [`> _+${anyWaiters.length - anyLimit} more_`] : [])
-        ].join("\n") + "\n"
-      : "";
-
   const summaryText =
     state.queue.length > 0
-      ? `**Queued (${state.queue.length})** · _Unofficial fan tool · Data & avatars by [ClassicRank](<https://classicrank.com>)_`
+      ? `**Queued (${state.queue.length})** · ranks by platform · _Unofficial fan tool · Data & avatars by [ClassicRank](<https://classicrank.com>)_`
       : state.status === "active"
         ? "_No one queued — click + Join Queue below · Data & avatars by [ClassicRank](<https://classicrank.com>)_"
         : "_None_";
-  const footerText = `${anyBlock}${summaryText}`;
+  const footerText = summaryText;
 
   containerChildren.push({
     type: 10,
@@ -325,13 +278,13 @@ function renderBoard(
         {
           type: 2,
           style: 2, // Secondary
-          label: "Verify IGN",
-          custom_id: buildCustomId("launcher", "verify")
+          label: "🌐 Open in Web",
+          custom_id: buildCustomId(state.roomId, "open_web")
         },
         {
           type: 2,
           style: 1, // Primary
-          label: "Leader Tools",
+          label: "Party Tools",
           custom_id: buildCustomId(state.roomId, "leader_tools")
         },
         contextButton
@@ -462,20 +415,21 @@ export function buildDiscordHelpText(): string {
   return [
     "## MapleQueue — Quick Guide",
     "**Join a queue**",
-    "1. Click **Link Maple IGN** once (or **Verify IGN** on a map board).",
-    "2. Click **+ Join Queue** and pick your platform spot(s), or Any.",
-    "3. When the Party Leader offers you a spot, click **✓ Claim Spot** within **5 minutes**, or open the MapleLounge link under the map title for live chimes and drag-and-drop.",
+    "1. Click **+ Join Queue**. Enter your IGN if prompted and choose your platforms or Any.",
+    "2. Use **Party Tools** to edit preferences or set your leave time. Ranks are per platform.",
+    "3. Click **✓ Claim Spot** within **5 minutes** of an offer. If it expires, rejoin at the back.",
+    "Use **Open in Web** to sign in privately. Share only the public room link.",
     "",
     "**Verify your IGN (optional)**",
-    "Click **Verify IGN** on any board (or run `/map verify`). Already verified on [ClassicRank](<https://classicrank.com>)? You verify instantly; otherwise whisper the ClassicRank Scanner in game. A verified IGN is locked to you and takes over a matching in-game guest seat.",
+    "Use **Party Tools → Verify IGN** or `/map verify` to lock your IGN and take over a matching guest seat.",
     "",
-    "**Leader Tools**",
-    "• On the board: **↑ Offer #1** / **↑ Offer Next** / **Request Cover**, plus **Leader Tools**.",
-    "• Inside **Leader Tools:** **+ Add Player** (add in-game guests), **Move Players** (seat, queue, offer, pass Leader, remove), **⏰ Leaving in~**, and **Map Settings** (edit channel 1–40 or spots, pass leadership or step down, bump, end map).",
-    "• **Leader Tools → Manager Code** lets the Leader share queue and map controls privately. Use **Enter Manager Code** on Discord or web. Replacing the code revokes all managers.",
-    "• Seated players can also click **Leader Tools → ⏰ Leaving in~** to share when they're leaving.",
+    "**Party Tools**",
+    "• **Request Cover** asks you to confirm before pinging @here.",
+    "• Leaders can pick a player to seat, queue, offer, pass Leader or remove. Use **+ Add Player** for guests and **Map Settings** to edit or close the map.",
+    "• **Party Tools → Manager Code** lets the Leader share queue and map controls privately. Use **Enter Manager Code** on Discord or web. Replacing the code revokes all managers.",
+    "• Seated players can also click **Party Tools → a leave time** to share when they're leaving.",
     "• The Leader stays Leader even after leaving their spot or the queue.",
-    "• **Leader AFK?** Seated players use **Leader Tools → Request Leadership** (3m unless the Leader keeps it).",
+    "• **Leader AFK?** Seated players use **Party Tools → Request Leadership** (3m unless the Leader keeps it).",
     "",
     "**Sync a web room**",
     "Start a map on [maplelounge.app](<https://maplelounge.app>), copy its room code, then click **Sync Web Room** on the launcher (or `/map attach <code>`).",

@@ -231,6 +231,13 @@ export async function buildWebActionCommand(params: {
         }
       };
 
+    case "seat_self":
+      if (typeof body.spotIndex !== "number" || !Number.isInteger(body.spotIndex)) {
+        return { ok: false, status: 400, error: "Invalid spot index." };
+      }
+      return { ok: true, cmd: { type: "seat_self", interactionId, roomId: state.roomId,
+        spotIndex: body.spotIndex, actor, isMod } };
+
     case "claim_leader":
       return {
         ok: true,

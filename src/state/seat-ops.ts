@@ -1,3 +1,4 @@
+import { eligibleWaiters } from "./shared.ts";
 import { isGuestUserId, sanitizeLabel } from "../discord-security.ts";
 import {
   COVER_REQUEST_COOLDOWN_MS,
@@ -113,13 +114,8 @@ export function offerSpot(
   if (targetUserId && holder === targetUserId) {
     return { ok: false, error: `That player is already on **${nextSpot.index + 1} · ${nextSpot.label}**.` };
   }
-  const qIdx = targetUserId
-    ? next.queue.findIndex((q) => q.user.id === targetUserId)
-    : next.queue.findIndex(
-        (q) =>
-          q.user.id !== holder &&
-          (!q.preferredSpots || q.preferredSpots.length === 0 || q.preferredSpots.includes(spotIndex))
-      );
+  const recipient = targetUserId ?? eligibleWaiters(next, spotIndex)[0]?.user.id;
+  const qIdx = next.queue.findIndex(q => q.user.id === recipient);
   if (qIdx === -1) {
     return {
       ok: false,

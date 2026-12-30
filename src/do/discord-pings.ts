@@ -347,8 +347,10 @@ export async function flushExpiryPings(
       const leader = mentionId
         ? `<@${mentionId}>`
         : `**${sanitizeLabel(leaderName, 32) || "Leader"}**`;
-      const content = `⏰ ${leader} — **${ping.offered_name}** didn't claim **${spot.index + 1} · ${sanitizeLabel(spot.label, 24)}** in time.${spot.occupant ? "" : " The spot is open again."}`;
-      return host.discord.sendNotice(ping.channel_id, content, mentionId ? [mentionId] : [], ping.id);
+      const player = /^\d{15,22}$/.test(ping.offered_user_id ?? "") && !latest.queue.some(q => q.user.id === ping.offered_user_id)
+        ? ping.offered_user_id : null;
+      const content = `⏰ ${leader} — **${ping.offered_name}** didn't claim **${spot.index + 1} · ${sanitizeLabel(spot.label, 24)}** in time.${spot.occupant ? "" : " The spot is open again."}${player ? ` <@${player}> Offer expired · use **+ Join Queue** to rejoin at the back.` : ""}`;
+      return host.discord.sendNotice(ping.channel_id, content, [...new Set([mentionId, player].filter((id): id is string => !!id))], ping.id);
     };
     try {
       const messageId = await withUnarchive(host.discord, ping.channel_id, send);

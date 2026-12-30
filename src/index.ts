@@ -1,3 +1,6 @@
+import { joinChoice, joinPreferences } from "./format/modals.ts";
+import { selfSeatOptions } from "./format/panels.ts";
+import { selectRow } from "./format/shared.ts";
 import { managerAccess, canOperate, discordManager } from "./managers.ts";
 import type {
   DiscordInteraction,
@@ -100,12 +103,12 @@ const MANAGER_COMPONENTS = new Set([
   "leader_tools", "lt_back", "lt_players", "lt_eta", "mp_pick", "mp_more", "mp_back",
   "mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_unoffer", "mp_remove",
   "eta_menu", "eta_pick", "eta_set", "editch", "editspots", "editspots_text", "addign",
-  "seat_to", "offer_to", "fill", "fill_next", "claim", "rmseat", "rmq"
+  "seat_to", "offer_to", "fill_named", "next_named", "fill", "fill_next", "claim", "rmseat", "rmq"
 ]);
 
 /** Component actions whose first step is reading the live room state. */
 const STATE_PANEL_ACTIONS = new Set([
-  "open_web", "leader_tools", "lt_back", "lt_players", "lt_eta", "lt_manage",
+  "join", "join_pick", "edit_queue", "seat_menu", "cover_menu", "cover_pick", "open_web", "leader_tools", "lt_back", "lt_players", "lt_eta", "lt_manage",
   "manage_players", "move_menu", "remove_menu", "mp_back", "move_back", "manage",
   "manage_back", "eta_menu", "eta_pick", "eta_set", "editch", "editspots", "editspots_text", "addign",
   "mp_pick", "mp_more", "assign_user"
@@ -318,7 +321,7 @@ async function handleSlashCommand(
     const canAttachFiles = hasBotAttachPermission(interaction.app_permissions);
     const rawMap = String(getOptionValue(sub.options, "map") ?? "").trim();
     const rawCh = Number(getOptionValue(sub.options, "ch"));
-    const rawWorld = String(getOptionValue(sub.options, "world") ?? "Windia");
+    const rawWorld = String(getOptionValue(sub.options, "world") ?? linkedCreator.world ?? "Windia");
     const rawPlatforms = String(getOptionValue(sub.options, "platforms") ?? "").trim();
 
     if (!Number.isInteger(rawCh) || rawCh < 1 || rawCh > MAX_CHANNEL) {
@@ -596,7 +599,13 @@ async function handleComponent(
   if (!linkedActor) {
     const autoJoinRoomId =
       parsed.roomId !== "launcher" && parsed.action === "join" ? parsed.roomId : undefined;
-    return ignRequiredReply(autoJoinRoomId);
+    if (autoJoinRoomId) {
+      const state = await panelState();
+      if (!state || state.roomId !== autoJoinRoomId || state.status !== "active" ||
+          (sourceMessageId && state.messageId && state.messageId !== sourceMessageId)) return ephemeralReply("That board is no longer active.");
+      return Response.json(buildLinkIgnModal(autoJoinRoomId, state));
+    }
+    return ignRequiredReply();
   }
 
   if (parsed.roomId !== "launcher" && parsed.action === "open_web") {
@@ -639,10 +648,10 @@ async function handleComponent(
       const slug = interaction.data?.values?.[0] ?? "";
       const preset = resolvePreset(slug);
       if (!preset) return ephemeralReply("Unknown map preset.");
-      return Response.json(buildLauncherOpenModal(preset));
+      return Response.json(buildLauncherOpenModal(preset, linkedActor.world));
     }
     if (parsed.action === "custom") {
-      return Response.json(buildLauncherOpenModal(null));
+      return Response.json(buildLauncherOpenModal(null, linkedActor.world));
     }
     if (parsed.action === "attach") {
       return Response.json(buildAttachWebModal());
@@ -1050,27 +1059,40 @@ async function handleComponent(
     return Response.json(buildAddGuestModal(state));
   }
 
-  if (parsed.action === "join") {
-    const res = await sendRoomCommand(stub, {
-      type: "join",
-      interactionId: interaction.id,
-      roomId: parsed.roomId,
-      sourceMessageId,
-      actor: linkedActor
-    });
-    const state = await fetchRoomState(stub).catch(() => null);
+  if (parsed.action === "join" || parsed.action === "join_pick" || parsed.action === "edit_queue") {
+    let state = await panelState();
+    if (!state || state.status !== "active" || state.roomId !== parsed.roomId ||
+        (parsed.action === "join" && sourceMessageId && state.messageId && sourceMessageId !== state.messageId)) {
+      return ephemeralReply("That board is no longer active.");
+    }
+    let notice = "You’re already queued.";
+    const waiting = state.queue.some(q => q.user.id === actor.id);
+    if (!waiting && parsed.action === "join") {
+      if (state.spots.some(s => s.pendingOffer?.user.id === actor.id)) return ephemeralReply("You already have an offer. Claim or decline it first.");
+      return ephemeralReply("Choose your platforms or Any to join the queue.", [
+        { type: 1, components: [joinChoice(state, buildCustomId(state.roomId, "join_pick"), actor.id)] }
+      ]);
+    }
+    if (!waiting && parsed.action === "join_pick") {
+      const preferredSpots = joinPreferences(interaction.data?.values ?? [], state);
+      if (!preferredSpots) return ephemeralReply("Choose Any by itself or select specific platforms.");
+      const res = await sendRoomCommand(stub, { type: "join", interactionId: interaction.id,
+        roomId: parsed.roomId, preferredSpots, actor: linkedActor });
+      if (!res.ok) return ephemeralReply(res.reply);
+      notice = res.reply;
+      state = await fetchRoomState(stub).catch(() => null);
+    }
     const inQueue = state?.queue.find((q) => q.user.id === linkedActor.id);
     if (state && state.status === "active" && state.roomId === parsed.roomId && inQueue) {
       const verifyPass = await handoffForVerifiedActor(env, interaction.guild_id, linkedActor);
       const webUrl = await buildSignedDiscordWebLink(env, state, linkedActor, isMod, verifyPass).catch(
         () => undefined
       );
-      const seated = state.spots.some((s) => s.occupant?.id === linkedActor.id);
       return Response.json({
-        type: 4,
+        type: parsed.action === "join_pick" ? 7 : 4,
         data: buildQueuePreferencePayload(
           state,
-          `${res.reply}\nOptional: pick preferred spot(s) or how long you want to train below (or leave as **${seated ? "Any Other Spot" : "Any Spot"}**):`,
+          `${notice}\nEdit your platforms or set an optional training time below.`,
           inQueue.preferredSpots,
           webUrl,
           Date.now(),
@@ -1078,7 +1100,7 @@ async function handleComponent(
         )
       });
     }
-    return ephemeralReply(res.reply);
+    return ephemeralReply(waiting || parsed.action === "join_pick" ? notice : "You are no longer queued.");
   }
 
   if (parsed.action === "qpref") {
@@ -1112,28 +1134,49 @@ async function handleComponent(
     return ephemeralReply(res.reply);
   }
 
-  if (parsed.action === "cover") {
-    const spotIndex = Number(parsed.arg);
-    const res = await sendRoomCommand(stub, {
-      type: "request_cover",
-      interactionId: interaction.id,
-      roomId: parsed.roomId,
-      sourceMessageId,
-      spotIndex,
-      actor: linkedActor
-    });
+  if (parsed.action === "seat_menu" || parsed.action === "cover_menu") {
+    const state = await panelState();
+    if (!state || state.roomId !== parsed.roomId || state.status !== "active") return ephemeralReply("This room is closed.");
+    const self = parsed.action === "seat_menu";
+    const spots = self ? selfSeatOptions(state) : state.spots.filter(s => !s.pendingOffer);
+    if (!spots.length) return ephemeralReply("No available platforms right now.");
+    return ephemeralReply(self ? "Choose a free platform to take your seat." : "Choose a platform, then confirm the @here ping.", [
+      selectRow(buildCustomId(state.roomId, self ? "seat_pick" : "cover_pick"), "Choose platform",
+        spots.map(s => ({ label: `${s.index + 1} · ${s.label}`, value: String(s.index) })))
+    ]);
+  }
+  if (parsed.action === "seat_pick") {
+    const spotIndex = Number(interaction.data?.values?.[0]);
+    if (!Number.isInteger(spotIndex)) return ephemeralReply("Choose a platform first.");
+    const res = await sendRoomCommand(stub, { type: "seat_self", roomId: parsed.roomId,
+      interactionId: interaction.id, spotIndex, actor: linkedActor, isMod });
     return ephemeralReply(res.reply);
   }
+  if (parsed.action === "cover_pick" || parsed.action === "cover") {
+    const state = await panelState();
+    const spot = state?.spots[Number(parsed.arg ?? interaction.data?.values?.[0])];
+    if (!state || state.roomId !== parsed.roomId || !spot || spot.pendingOffer) return ephemeralReply("That platform is unavailable.");
+    return ephemeralReply(`Request cover for **${spot.label}** in this Discord thread?`, [
+      { type: 1, components: [{ type: 2, style: 4, label: "Ping @here", custom_id: buildCustomId(state.roomId, "ping_cover", spot.index) }] }
+    ]);
+  }
+  if (parsed.action === "ping_cover") {
+    const res = await sendRoomCommand(stub, { type: "request_cover", interactionId: interaction.id,
+      roomId: parsed.roomId, spotIndex: Number(parsed.arg), actor: linkedActor });
+    return Response.json({ type: 7, data: { content: res.reply, components: [], allowed_mentions: { parse: [] } } });
+  }
 
-  if (parsed.action === "fill" || parsed.action === "fill_next" || parsed.action === "claim") {
-    const spotIndex = Number(parsed.arg);
+  if (["fill", "fill_next", "claim", "fill_named", "next_named"].includes(parsed.action)) {
+    const [index, ...expected] = (parsed.arg ?? "").split("_");
+    const spotIndex = Number(index);
     const res = await sendRoomCommand(stub, {
       type: parsed.action === "claim" ? "claim" : "fill",
       interactionId: interaction.id,
       roomId: parsed.roomId,
       sourceMessageId,
       spotIndex,
-      ...(parsed.action === "fill_next" ? { allowOccupied: true } : {}),
+      ...(parsed.action === "fill_next" || parsed.action === "next_named" ? { allowOccupied: true } : {}),
+      ...(expected.length ? { expectedNext: expected.join("_") } : {}),
       actor: linkedActor,
       isMod
     });

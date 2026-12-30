@@ -144,8 +144,8 @@ describe("MapRoomDO spot offer expiry", () => {
     expect(after.spots[1]!.pendingOffer).toBeNull();
     expect(notices).toEqual([
       expect.objectContaining({
-        content: `⏰ <@${LEADER}> — **Aimie** didn't claim **2 · Bot** in time. The spot is open again.`,
-        allowed_mentions: { parse: [], users: [LEADER] }
+        content: `⏰ <@${LEADER}> — **Aimie** didn't claim **2 · Bot** in time. The spot is open again. <@${OFFERED}> Offer expired · use **+ Join Queue** to rejoin at the back.`,
+        allowed_mentions: { parse: [], users: [LEADER, OFFERED] }
       })
     ]);
     expect(notices[0]!.nonce.length).toBeLessThanOrEqual(25);
@@ -172,15 +172,15 @@ describe("MapRoomDO spot offer expiry", () => {
     expect(rows("pending_expiry_pings")).toEqual([]);
   });
 
-  it.each(["web_lead", "guest_lead"])("names a %s Leader without any mention", async (leaderId) => {
+  it.each(["web_lead", "guest_lead"])("names a %s Leader and only mentions the player", async (leaderId) => {
     const { state } = await setup({ leaderId });
     vi.setSystemTime(EXPIRY);
     await state();
     expect(notices).toHaveLength(1);
     expect(notices[0]!.content).toBe(
-      "⏰ **Lead** — **Aimie** didn't claim **2 · Bot** in time. The spot is open again."
+      `⏰ **Lead** — **Aimie** didn't claim **2 · Bot** in time. The spot is open again. <@${OFFERED}> Offer expired · use **+ Join Queue** to rejoin at the back.`
     );
-    expect(notices[0]!.allowed_mentions).toEqual({ parse: [] });
+    expect(notices[0]!.allowed_mentions).toEqual({ parse: [], users: [OFFERED] });
   });
 
   it("queues nothing for a Web room without a Discord channel", async () => {
@@ -305,7 +305,7 @@ describe("MapRoomDO spot offer expiry", () => {
       );
       noticeStatus = 200;
       await wake(room, EXPIRY + 60_000);
-      expect(notices.map((n) => n.allowed_mentions.users)).toEqual(stepDown ? [] : [[next]]);
+      expect(notices.map((n) => n.allowed_mentions.users)).toEqual(stepDown ? [] : [[next, OFFERED]]);
       expect(room.rows("pending_expiry_pings")).toEqual([]);
     }
   });
@@ -329,7 +329,7 @@ describe("MapRoomDO spot offer expiry", () => {
       duringUnarchive = () => room.post({ type, targetUserId: next, actor: room.leader, isMod: false });
       vi.setSystemTime(EXPIRY);
       await room.state();
-      expect(notices.map((n) => n.allowed_mentions.users)).toEqual(type === "pass_leader" ? [[next]] : []);
+      expect(notices.map((n) => n.allowed_mentions.users)).toEqual(type === "pass_leader" ? [[next, OFFERED]] : []);
       expect(room.rows("pending_expiry_pings")).toEqual([]);
     }
   );
@@ -361,7 +361,7 @@ describe("MapRoomDO spot offer expiry", () => {
 
     expect((await state()).spots[0]!.occupant?.id).toBe(seated);
     expect(notices.map((n) => n.content)).toContain(
-      `⏰ <@${LEADER}> — **Next** didn't claim **1 · Top** in time.`
+      `⏰ <@${LEADER}> — **Next** didn't claim **1 · Top** in time. <@${next}> Offer expired · use **+ Join Queue** to rejoin at the back.`
     );
   });
 
