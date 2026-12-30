@@ -124,7 +124,7 @@ export async function handleIgnUpdate(
 
   const lookup = await lookupClassicRankCharacter(trimmed, world, fetch, env.CLASSICRANK_API_KEY);
   if (!lookup.ok) {
-    return { content: lookupFailureText(lookup.reason, trimmed, world) };
+    return { content: lookupFailureText(lookup.reason, trimmed, world), blocked: true };
   }
 
   const c = lookup.character;

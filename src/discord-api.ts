@@ -439,7 +439,7 @@ export function createDiscordClient(
       const headline = spotOccupied ? "you're up next for" : "your spot is up on";
       const content =
         offerExpiresAt !== null
-          ? `<@${userId}> ${headline} **${spotLabel}** at **${mapName} (Ch. ${ch})**! Click **✓ Claim Spot** below (expires <t:${Math.floor(offerExpiresAt / 1000)}:R>), or click **Leave** to pass.`
+          ? `<@${userId}> ${headline} **${spotLabel}** at **${mapName} (Ch. ${ch})**! Click **✓ Claim Spot** below (expires <t:${Math.floor(offerExpiresAt / 1000)}:R>), or choose **Leave → Decline Offer** to pass.`
           : `<@${userId}> your spot is up! You're on **${spotLabel}** at **${mapName} (Ch. ${ch})**.`;
       await requestJson(
         "POST",

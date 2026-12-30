@@ -1,3 +1,4 @@
+import { eligibleWaiters } from "../state/shared.ts";
 import { buildCustomId, sanitizeNote, truncateCodePoints } from "../discord-security.ts";
 import {
   actorUserId,
@@ -43,6 +44,15 @@ const MANAGE_ETA_OPTIONS = [
 
 function etaButtonLabel(minutes: number): string {
   return minutes < 60 ? `${minutes}m` : `${minutes / 60}h`;
+}
+
+function etaButtons(state: RoomState, target: Spot, userId: string, presets: readonly number[]) {
+  const occupantId = opaqueRoomUserId(state, userId);
+  const make = (minutes: number) => ({
+    type: 2, style: minutes ? 1 : 2, label: minutes ? etaButtonLabel(minutes) : "Clear time",
+    custom_id: buildCustomId(state.roomId, "eta_set", `${target.index}_${minutes}_${occupantId}`)
+  });
+  return { presets: presets.map(make), clear: make(0) };
 }
 
 /** Every player in the room: seated, claiming an offer, then waitlisted. */
@@ -144,8 +154,8 @@ export function buildQueuePreferencePayload(
           type: 3, // StringSelect (multi-select)
           custom_id: buildCustomId(state.roomId, "qpref"),
           placeholder: own
-            ? "Which other spot(s) do you prefer? (default: Any)"
-            : "Which spot(s) do you prefer? (default: Any spot)",
+            ? "Which other spot(s) do you prefer?"
+            : "Which spot(s) do you prefer?",
           min_values: 1,
           max_values: options.length,
           options
@@ -221,15 +231,16 @@ export function buildIgnRequiredPayload(autoJoinRoomId?: string): {
 /** Asks a seated player who is also waiting what "Leave" should drop; null when it is unambiguous. */
 export function buildLeaveChoicePayload(state: RoomState, userId: string): EphemeralPanel | null {
   const seated = state.spots.find((s) => s.occupant?.id === userId);
-  if (!seated) return null;
   const offered = state.spots.find((s) => s.pendingOffer?.user.id === userId);
-  if (!offered && !state.queue.some((q) => q.user.id === userId)) return null;
+  if (!offered && (!seated || !state.queue.some((q) => q.user.id === userId))) return null;
   const button = (scope: string, label: string, style: number): DiscordComponent => ({
     type: 2,
     style,
     label,
     custom_id: buildCustomId(state.roomId, "leave", scope)
   });
+  if (!seated) return offered ? ephemeralPanel(`Decline **${offered.label}**? You will need to rejoin the queue.`,
+    [{ type: 1, components: [button("offer", "Decline Offer", 4)] }]) : null;
   const waiting = offered
     ? `have an offer for **${offered.index + 1} · ${offered.label}**`
     : "are in the waitlist";
@@ -237,32 +248,44 @@ export function buildLeaveChoicePayload(state: RoomState, userId: string): Ephem
     {
       type: 1,
       components: offered
-        ? [button("offer", "Pass on Offer Only", 2), button("all", "Leave Spot & Offer", 4)]
+        ? [button("offer", "Decline Offer", 2), button("all", "Leave Spot & Offer", 4)]
         : [button("queue", "Leave Queue Only", 2), button("all", "Leave Spot & Queue", 4)]
     }
   ]);
 }
 
-/** Leader Tools hub: Add Player, Move Players, Leaving in~, and Map Settings. */
+function personalTools(state: RoomState, actor?: LeaderActor): DiscordComponent[] {
+  const tools: DiscordComponent[] = [
+    { type: 2, style: 2, label: "Request Cover", custom_id: buildCustomId(state.roomId, "cover_menu") },
+    { type: 2, style: 2, label: "Verify IGN", custom_id: buildCustomId("launcher", "verify") }
+  ];
+  if (actor && state.queue.some(q => q.user.id === actorUserId(actor))) {
+    tools.unshift({ type: 2, style: 2, label: "Edit queue", custom_id: buildCustomId(state.roomId, "edit_queue") });
+  }
+  return tools;
+}
+
 export function buildLeaderToolsPayload(state: RoomState, limited = false, actor?: LeaderActor): EphemeralPanel {
-  return ephemeralPanel(`**${limited ? "Manager" : "Leader"} Tools — ${state.mapName} (Ch. ${state.ch})**`, [
-    {
-      type: 1,
-      components: [
-        { type: 2, style: 1, label: "+ Add Player", custom_id: buildCustomId(state.roomId, "addign") },
-        { type: 2, style: 2, label: "Move Players", custom_id: buildCustomId(state.roomId, "lt_players") },
-        { type: 2, style: 2, label: "⏰ Leaving in~", custom_id: buildCustomId(state.roomId, "lt_eta") },
-        ...(limited ? [
-          { type: 2, style: 2, label: "Edit Ch", custom_id: buildCustomId(state.roomId, "editch") },
-          { type: 2, style: 2, label: "Edit Spots", custom_id: buildCustomId(state.roomId, "editspots") }
-        ] : [
-          { type: 2, style: 2, label: "Map Settings", custom_id: buildCustomId(state.roomId, "lt_manage") },
-          { type: 2, style: 2, label: "Manager Code", custom_id: buildCustomId(state.roomId, "manager_share") }
-        ])
-      ]
-    },
+  const control = (action: string, label: string, style = 2) =>
+    ({ type: 2, style, label, custom_id: buildCustomId(state.roomId, action) });
+  const admin = limited ? [control("editch", "Edit Ch"), control("editspots", "Edit Spots")]
+    : [control("lt_manage", "Map Settings"), control("manager_share", "Manager Code")];
+  const personal = personalTools(state, actor);
+  if (!limited && actor && !state.spots.some(s => s.occupant?.id === actorUserId(actor) ||
+      s.pendingOffer?.user.id === actorUserId(actor)) && !state.queue.some(q => q.user.id === actorUserId(actor)) &&
+      selfSeatOptions(state).length) personal.push(control("seat_menu", "Seat myself"));
+  const players = buildPlayerListPayload(state).components.slice(0, -1);
+  return ephemeralPanel(`**Party Tools — ${state.mapName} (Ch. ${state.ch})** · ${limited ? "Manager" : "Leader"}`, [
+    ...players,
+    { type: 1, components: [control("addign", "+ Add Player", 1), control("lt_eta", "Set leave time"), ...admin] },
+    { type: 1, components: personal },
     ...(limited && actor ? buildLeaderRequestPayload(state, actor, Date.now(), true).components : [])
   ]);
+}
+
+export function selfSeatOptions(state: RoomState) {
+  return state.spots.filter(s => !s.occupant && !s.pendingOffer &&
+    !eligibleWaiters(state, s.index).length);
 }
 
 /** Step 1 of Manage/Move Players: pick anyone in the room. */
@@ -288,7 +311,7 @@ export function buildPlayerListPayload(
     components: [
       { type: 2, style: 1, label: "+ Add Player", custom_id: buildCustomId(state.roomId, "addign") },
       ...(opts.showBack
-        ? [{ type: 2, style: 2, label: "← Leader Tools", custom_id: buildCustomId(state.roomId, "lt_back") }]
+        ? [{ type: 2, style: 2, label: "← Party Tools", custom_id: buildCustomId(state.roomId, "lt_back") }]
         : [])
     ]
   });
@@ -336,25 +359,13 @@ export function buildEtaPanelPayload(
       )
     );
   }
-  const occupantId = opaqueRoomUserId(state, target.occupant.id);
-  const button = (minutes: number, label: string, style: number): DiscordComponent => ({
-    type: 2,
-    style,
-    label,
-    custom_id: buildCustomId(state.roomId, "eta_set", `${target.index}_${minutes}_${occupantId}`)
-  });
-  rows.push({
-    type: 1,
-    components: [
-      ...ETA_PRESET_MINUTES.map((m) => button(m, etaButtonLabel(m), 1)),
-      button(0, "Clear time", 2)
-    ]
-  });
+  const { presets, clear } = etaButtons(state, target, target.occupant.id, ETA_PRESET_MINUTES);
+  rows.push({ type: 1, components: [...presets, clear] });
   if (opts.showBack) {
     rows.push({
       type: 1,
       components: [
-        { type: 2, style: 2, label: "← Leader Tools", custom_id: buildCustomId(state.roomId, "lt_back") }
+        { type: 2, style: 2, label: "← Party Tools", custom_id: buildCustomId(state.roomId, "lt_back") }
       ]
     });
   }
@@ -473,7 +484,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
   return ephemeralPanel(`**Manage ${formatBoardUser(target)}** (${where})`, rows);
 }
 
-/** Shown to non-managers who open Leader Tools / Map Settings: a way out when the Leader is AFK. */
+/** Shown to non-managers who open Party Tools / Map Settings: a way out when the Leader is AFK. */
 export function buildLeaderRequestPayload(
   state: RoomState,
   actor: LeaderActor,
@@ -481,14 +492,20 @@ export function buildLeaderRequestPayload(
   forManager = false
 ): EphemeralPanel {
   const uid = actorUserId(actor);
-  const seated = state.spots.some((s) => s.occupant?.id === uid);
-  const etaBtn: DiscordComponent | null = seated
-    ? { type: 2, style: 2, label: "⏰ Leaving in~", custom_id: buildCustomId(state.roomId, "lt_eta") }
-    : null;
+  const seated = state.spots.find(s => s.occupant?.id === uid);
+  const time = seated ? `\nSet leave time for **${seated.label}**${seated.leavingAt ? ` · currently <t:${Math.floor(seated.leavingAt / 1000)}:R>` : ""}` : "";
   const actionRow = (btn?: DiscordComponent): DiscordComponent[] => {
     if (forManager) return btn ? [{ type: 1, components: [btn] }] : [];
-    const items = [btn, etaBtn, button("manager_enter", "Enter Manager Code", 2)].filter((b): b is DiscordComponent => b != null);
-    return items.length > 0 ? [{ type: 1, components: items }] : [];
+    const rows: DiscordComponent[] = [];
+    const personal = personalTools(state, actor);
+    if (seated) {
+      const { presets, clear } = etaButtons(state, seated, uid, [15, 30, 45, 60, 120]);
+      rows.push({ type: 1, components: presets });
+      personal.unshift(clear);
+    }
+    rows.push({ type: 1, components: personal });
+    rows.push({ type: 1, components: [...(btn ? [btn] : []), button("manager_enter", "Enter Manager Code", 2)] });
+    return rows;
   };
   const button = (action: string, label: string, style: number): DiscordComponent => ({
     type: 2,
@@ -497,7 +514,7 @@ export function buildLeaderRequestPayload(
     custom_id: buildCustomId(state.roomId, action)
   });
   const panel = (detail: string, btn?: DiscordComponent) =>
-    ephemeralPanel(`Enter a private Manager Code to help run this party.\n${detail}`, actionRow(btn));
+    ephemeralPanel(`**Party Tools**${time}\n${detail}`, actionRow(btn));
   const claim = state.pendingLeaderClaim;
   const isOwnClaim =
     claim &&
@@ -604,7 +621,7 @@ export function buildManagePanelPayload(
     {
       type: 2,
       style: 4, // Danger
-      label: "End Map",
+      label: "Close Map",
       custom_id: buildCustomId(state.roomId, "close")
     }
   );
@@ -626,7 +643,7 @@ export function buildManagePanelPayload(
     footerButtons.push({
       type: 2,
       style: 2, // Secondary
-      label: "← Leader Tools",
+      label: "← Party Tools",
       custom_id: buildCustomId(state.roomId, "lt_back")
     });
   }

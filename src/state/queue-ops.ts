@@ -100,7 +100,7 @@ export function joinQueue(
   }
   const qIdx = state.queue.findIndex((q) => q.user.id === user.id);
   if (qIdx !== -1) {
-    return { ok: false, error: `You are already **#${qIdx + 1}** in the waitlist.` };
+    return { ok: false, error: `You are already **#${qIdx + 1}** overall in the waitlist.` };
   }
   // One verified character holds one place, whichever device it came from
   const twin = findVerifiedTwin(state, user);
@@ -154,7 +154,7 @@ export function joinQueue(
     ok: true,
     state: next,
     visualChanged,
-    reply: `Joined waitlist at **#${next.queue.length}** (${formatQueuePrefs(next, prefs, wanted.anyOther)}${trainNote}). The Party Leader will bump you when a spot opens.`
+    reply: `Joined waitlist at **#${next.queue.length}** overall (${formatQueuePrefs(next, prefs, wanted.anyOther)}${trainNote}). The Party Leader will bump you when a spot opens.`
   };
 }
 
@@ -346,8 +346,8 @@ export function updateQueuePreference(
       visualChanged,
       reply:
         nextTrain !== null
-          ? `Updated your planned training time to **${formatTrainDuration(nextTrain)}** (still **#${qIdx + 1}** in queue).`
-          : `Cleared your planned training time (still **#${qIdx + 1}** in queue).`
+          ? `Updated your planned training time to **${formatTrainDuration(nextTrain)}** (still **#${qIdx + 1}** overall in queue).`
+          : `Cleared your planned training time (still **#${qIdx + 1}** overall in queue).`
     };
   }
   const trainNote = trainChanged
@@ -359,7 +359,7 @@ export function updateQueuePreference(
     ok: true,
     state: next,
     visualChanged,
-    reply: `Updated your waitlist spot preference to ${formatQueuePrefs(next, nextPrefs, nextAnyOther)}${trainNote} (still **#${qIdx + 1}** in queue).`
+    reply: `Updated your waitlist spot preference to ${formatQueuePrefs(next, nextPrefs, nextAnyOther)}${trainNote} (still **#${qIdx + 1}** overall in queue).`
   };
 }
 
@@ -398,7 +398,7 @@ export function reorderQueue(
       ok: true,
       state: next,
       visualChanged: false,
-      reply: `${formatUserMention(moved.user)} is already **#${fromIdx + 1}** in the waitlist.`
+      reply: `${formatUserMention(moved.user)} is already **#${fromIdx + 1}** overall in the waitlist.`
     };
   }
   const visualChanged = beforeVis !== visibleQueueSignature(next);
@@ -407,7 +407,7 @@ export function reorderQueue(
     ok: true,
     state: next,
     visualChanged,
-    reply: `Moved ${formatUserMention(moved.user)} to **#${insertAt + 1}** in the waitlist.`
+    reply: `Moved ${formatUserMention(moved.user)} to **#${insertAt + 1}** overall in the waitlist.`
   };
 }
 
@@ -610,7 +610,7 @@ export function addGuestPlayer(
     }
     return {
       ok: false,
-      error: `**${guest.ign || guest.name}** is already **#${qIdx + 1}** in the waitlist.`
+      error: `**${guest.ign || guest.name}** is already **#${qIdx + 1}** overall in the waitlist.`
     };
   }
 
@@ -622,7 +622,7 @@ export function addGuestPlayer(
     if (ownQIdx === -1 && qIdx !== -1) {
       return {
         ok: false,
-        error: `**${guest.ign || guest.name}** already matches another player at **#${qIdx + 1}** in the waitlist.`
+        error: `**${guest.ign || guest.name}** already matches another player at **#${qIdx + 1}** overall in the waitlist.`
       };
     }
     if (ownQIdx === -1 && next.queue.length >= MAX_QUEUE) {

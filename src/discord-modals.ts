@@ -1,5 +1,6 @@
 import { managerAccess, canOperate, discordManager } from "./managers.ts";
-import { buildLeaderToolsPayload } from "./format.ts";
+import { joinPreferences } from "./format/modals.ts";
+import { buildQueuePreferencePayload, buildLeaderToolsPayload } from "./format.ts";
 import { IGN_RE, lookupClassicRankCharacter } from "./classicrank.ts";
 import { createDiscordClient, DiscordApiError } from "./discord-api.ts";
 import {
@@ -86,7 +87,12 @@ export async function handleModalSubmit(
 
   if (parsed.roomId === "launcher" && parsed.action === "ign_modal") {
     const rawIgn = extractModalField(interaction, "ign").trim();
-    const world = parseWorldInput(extractModalField(interaction, "world"));
+    const target = parsed.arg ? await fetchRoomState(getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.arg)) : null;
+    if (parsed.arg && (!target || target.roomId !== parsed.arg || target.status !== "active")) return ephemeralReply("This queue has ended.");
+    const choices = interaction.data?.components?.find(c => c.component?.custom_id === "platforms")?.component?.values;
+    const preferredSpots = target ? joinPreferences(choices ?? [], target) : undefined;
+    if (target && (!rawIgn || !preferredSpots)) return ephemeralReply("Click + Join Queue again. Enter your IGN and choose specific platforms or Any by itself.");
+    const world = target?.world ?? parseWorldInput(extractModalField(interaction, "world"));
     if (!world) {
       return ephemeralReply("World must be **Windia** or **Zenith**.");
     }
@@ -114,12 +120,20 @@ export async function handleModalSubmit(
         type: "join",
         interactionId: `${interaction.id}:autojoin`,
         roomId: autoJoinRoomId,
+        preferredSpots: preferredSpots ?? undefined,
         actor: linked
       }).catch(() => null);
       if (joinRes?.ok) {
-        return { ...linkReply, content: `${linkReply.content}\n${joinRes.reply}` };
+        const content = `${linkReply.content}\n${joinRes.reply}`;
+        const fresh = await fetchRoomState(roomStub).catch(() => null);
+        const entry = fresh?.queue.find(q => q.user.id === linked.id);
+        if (fresh && fresh.roomId === autoJoinRoomId && entry) {
+          const panel = buildQueuePreferencePayload(fresh, content, entry.preferredSpots, undefined, Date.now(), linked.id);
+          return { content, components: [...panel.components, ...(linkReply.components ?? [])].slice(0, 5) };
+        }
+        return { ...linkReply, content };
       }
-      return linkReply;
+      return { ...linkReply, content: `${linkReply.content}\nCouldn’t join the queue. ${joinRes?.reply ?? "Please try again."}` };
     };
 
     if (ctx && appId && interaction.token) {

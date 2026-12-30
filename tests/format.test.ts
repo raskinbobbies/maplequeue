@@ -95,7 +95,7 @@ describe("format and Discord limits", () => {
     expect(countTextChars(payload.components)).toBeLessThanOrEqual(4000);
     expect(payload.attachments).toEqual([{ id: 0, filename: "map-r42.png" }]);
     expect(JSON.stringify(payload.components)).toContain("<t:2:R>");
-    expect(JSON.stringify(payload.components)).toContain("↑ Offer #1");
+    expect(JSON.stringify(payload.components)).toContain("Offer to ");
 
     // Offering a spot renders the 5-min pending offer + ✓ Claim Spot button
     const offered = mustOk(offerSpot(room, 0, "mod", true, 4000));
@@ -154,12 +154,12 @@ describe("format and Discord limits", () => {
     expect(boardJson).not.toContain("<@1>");
     expect(boardJson).not.toContain("<@2>");
     expect(boardJson).not.toContain("Maple Chat");
-    expect(boardJson).not.toContain("Open in Web");
+    expect(boardJson).toContain("Open in Web");
     expect(boardJson).not.toContain("📌 Bump");
-    expect(boardJson).toContain("mq:launcher:verify");
+    expect(boardJson).toContain("mq:r1:open_web");
     expect(boardJson).toContain("mq:r1:leader_tools");
     expect(boardJson).not.toContain("Claim Leader");
-    expect(boardJson).toContain("Leader Tools");
+    expect(boardJson).toContain("Party Tools");
 
     // Manage panel shows Claim Leader button ONLY to Admins/Mods who are not already the leader
     const leaderManage = JSON.stringify(buildManagePanelPayload(room, { isMod: true, actor: "1" }).components);
@@ -408,14 +408,14 @@ describe("unified board and Manage Players panel", () => {
     return rows[0]!.components.map((b) => b.label);
   };
 
-  it("shows a single clean board row, swapping Help for Claim Leader when vacant, with Leader Tools hub", () => {
+  it("shows a single clean board row, swapping Help for Claim Leader when vacant, with Party Tools hub", () => {
     const room = room8();
-    expect(buttons(room)).toEqual(["+ Join Queue", "Leave", "Verify IGN", "Leader Tools", "? Help"]);
+    expect(buttons(room)).toEqual(["+ Join Queue", "Leave", "🌐 Open in Web", "Party Tools", "? Help"]);
     const boardJson = JSON.stringify(buildBoardPayload(room).components);
     expect(boardJson).not.toContain(":addign");
-    expect(boardJson).not.toContain(":open_web");
-    expect(boardJson).toContain("mq:r8:cover:0");
-    expect(boardJson).toContain("Request Cover");
+    expect(boardJson).toContain(":open_web");
+    expect(boardJson).not.toContain("mq:r8:cover:0");
+    expect(JSON.stringify(buildLeaderToolsPayload(room))).toContain("Request Cover");
     expect(buttons(mustOk(stepDownLeader(room, "100000000000000001", false, 2000)))[4]).toBe("👑 Claim Leader");
 
     const tools = buildLeaderToolsPayload(room);
@@ -424,8 +424,7 @@ describe("unified board and Manage Players panel", () => {
     );
     expect(toolLabels).toEqual([
       ["+ Add Player", "mq:r8:addign"],
-      ["Move Players", "mq:r8:lt_players"],
-      ["⏰ Leaving in~", "mq:r8:lt_eta"],
+      ["Set leave time", "mq:r8:lt_eta"],
       ["Map Settings", "mq:r8:lt_manage"],
       ["Manager Code", "mq:r8:manager_share"]
     ]);
@@ -438,7 +437,7 @@ describe("unified board and Manage Players panel", () => {
     expect(settings).toContain("mq:r8:lt_back");
   });
 
-  it("indents spot waiters, lists Any Spot waiters once and keeps the Leader in the header", () => {
+  it("indents spot waiters, ranks Any waiters on each platform and keeps the Leader in the header", () => {
     let room = room8();
     room = mustOk(joinQueue(room, u("100000000000000002", "Anyone"), 2000));
     room = mustOk(joinQueue(room, u("100000000000000003", "Picky"), 3000, [1]));
@@ -446,8 +445,8 @@ describe("unified board and Manage Players panel", () => {
     const json = JSON.stringify(buildBoardPayload(room).components);
     expect(json).toContain("Leader: <@100000000000000001>");
     expect(json).toContain("> ↳ `#2` <@100000000000000003> · <t:3:R>");
-    expect(json.match(/Any Spot Queue/g)).toHaveLength(1);
-    expect(json.match(/<@100000000000000002>/g)).toHaveLength(1);
+    expect(json).toContain("Offer to Anyone");
+    expect(json.match(/<@100000000000000002>/g)).toHaveLength(8);
     expect(json).not.toContain("in-game");
     const picker = JSON.stringify(buildQueuePreferencePayload(room, "x").components);
     expect(picker).toContain("Open · Priest / HS spot");
@@ -739,24 +738,24 @@ describe("Manage Players hub", () => {
     expect(descriptions("100000000000000003")).toEqual([replace, replace, undefined]);
   });
 
-  it("points to Leader Tools for adding and moving players in the help text", () => {
+  it("points to Party Tools for adding and moving players in the help text", () => {
     const help = buildDiscordHelpText();
-    expect(help).toContain("**Leader Tools**");
-    expect(help).toContain("**+ Add Player** (add in-game guests)");
-    expect(help).toContain("**Move Players**");
-    expect(help).toContain("**Verify IGN**");
-    expect(help).not.toContain("Open in Web");
+    expect(help).toContain("**Party Tools**");
+    expect(help).toContain("**+ Add Player** for guests");
+    expect(help).toContain("pick a player");
+    expect(help).toContain("Verify IGN");
+    expect(help).toContain("Open in Web");
   });
 
-  it("offers seated non-leaders a Leaving in~ button inside Leader Tools fallback", () => {
+  it("offers seated non-leaders a Leaving in~ button inside Party Tools fallback", () => {
     const joined = mustOk(joinQueue(make(), u("100000000000000002", "Two"), 1050));
     const seatedRoom = mustOk(seatOrMoveUser(joined, "100000000000000002", 0, leader, false, 1100));
     const seatedPanel = buildLeaderRequestPayload(seatedRoom, "100000000000000002", 1200);
-    expect(JSON.stringify(seatedPanel.components)).toContain("mq:hub:lt_eta");
+    expect(JSON.stringify(seatedPanel.components)).toContain("mq:hub:eta_set:0_45_");
     const unseatedPanel = buildLeaderRequestPayload(seatedRoom, "100000000000000003", 1200);
-    expect(JSON.stringify(unseatedPanel.components)).not.toContain("mq:hub:lt_eta");
+    expect(JSON.stringify(unseatedPanel.components)).not.toContain("mq:hub:eta_set:0_45_");
     const cooldown = buildLeaderRequestPayload({ ...seatedRoom, leaderClaimCooldownUntil: 5000 }, "100000000000000003", 1200);
-    expect(cooldown.components[0]?.components).toEqual([expect.objectContaining({ custom_id: "mq:hub:manager_enter" })]);
+    expect(cooldown.components.at(-1)?.components).toEqual([expect.objectContaining({ custom_id: "mq:hub:manager_enter" })]);
   });
 });
 
@@ -805,7 +804,7 @@ describe("seated players who are also waiting", () => {
     expect(options.map((o) => o.value)).toEqual(["any", "1", "2", "3", "4"]);
     expect(options[0]!.label).toBe("Any Other Spot (fastest)");
     expect(options.filter((o) => o.default)).toEqual([]);
-    expect(select.placeholder).toBe("Which other spot(s) do you prefer? (default: Any)");
+    expect(select.placeholder).toBe("Which other spot(s) do you prefer?");
   });
 
   it("asks what to leave, and lists them once in Manage Players", () => {
@@ -826,7 +825,7 @@ describe("seated players who are also waiting", () => {
     expect(panel).toContain("mq:r1:mp_unoffer:");
     expect(panel).toContain("Vacate & queue for");
     const choice = JSON.stringify(buildLeaveChoicePayload(state, "1"));
-    for (const text of ["Pass on Offer Only", "Leave Spot & Offer", "leave:offer", "leave:all"]) {
+    for (const text of ["Decline Offer", "Leave Spot & Offer", "leave:offer", "leave:all"]) {
       expect(choice).toContain(text);
     }
   });
@@ -887,7 +886,7 @@ describe("board header Web room link", () => {
     });
     return { ...base, webCode };
   };
-  const link = "🌐 <https://maplelounge.app/#queue/BCDFGH>";
+  const link = "Share room · <https://maplelounge.app/#queue/BCDFGH>";
 
   it("places the shareable link directly under the map title on active and closed boards", () => {
     for (const state of [room("BCDFGH"), { ...room("BCDFGH"), status: "closed" as const }]) {
@@ -946,7 +945,7 @@ describe("optional queue training duration on Discord", () => {
     expect(board).toContain("~2h");
   });
 
-  it("shows ↑ Offer Next on occupied spots when eligible waiters exist and stays within Discord limits", () => {
+  it("shows Offer to Waiter on occupied spots when eligible waiters exist and stays within Discord limits", () => {
     const preset = resolvePreset("pd3")!;
     let room = seatCreator(
       createRoom({
@@ -960,13 +959,13 @@ describe("optional queue training duration on Discord", () => {
 
     const payload = buildBoardPayload(room);
     const json = JSON.stringify(payload.components);
-    expect(json).toContain("↑ Offer Next");
-    expect(json).toContain("mq:r1:fill_next:0");
+    expect(json).toContain("Offer to Waiter");
+    expect(json).toContain("mq:r1:next_named:0_");
     // Occupied Offer Next buttons stay uniform Secondary (style 2) even when leavingAt is set
     const withLeaving = { ...room, spots: room.spots.map((s, i) => (i === 0 ? { ...s, leavingAt: 60_000 } : s)) };
     const leavingComponents = JSON.stringify(buildBoardPayload(withLeaving).components);
-    expect(leavingComponents).toContain('"style":2,"label":"↑ Offer Next"');
-    expect(leavingComponents).not.toContain('"style":1,"label":"↑ Offer Next"');
+    expect(leavingComponents).toContain('"style":2,"label":"Offer to Waiter"');
+    expect(leavingComponents).not.toContain('"style":1,"label":"Offer to Waiter","custom_id":"mq:r1:next_named:');
     // Offering via allowOccupied pre-offers spot 0 to Waiter while Lead remains seated
     const offered = mustOk(offerSpot(room, 0, "1", false, 3_000, undefined, true));
     expect(offered.spots[0]?.occupant?.id).toBe("1");

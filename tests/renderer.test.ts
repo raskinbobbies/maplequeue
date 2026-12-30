@@ -385,13 +385,13 @@ describe("full-width schematic card", () => {
     expect(onMap).toContain('data-label="OFFERED: BABYMILO"');
     expect(onMap).toContain('data-verified="true"');
     expect(onMap).toContain('data-waiter-spot="0" data-rank="1"');
-    expect(onMap).toContain('data-waiter-spot="0" data-rank="3"');
-    expect(onMap).toContain('data-waiter-spot="0" data-overflow="2"');
-    expect(onMap).toContain('data-waiter-spot="2" data-rank="5"');
+    expect(onMap).toContain('data-waiter-spot="0" data-rank="2"');
+    expect(onMap).toContain('data-waiter-spot="0" data-overflow="8"');
+    expect(onMap).toContain('data-waiter-spot="2" data-rank="2"');
     for (const spot of room.spots) expect(onMap).toContain(`data-spot="${spot.index}"`);
 
     const dock = svg.slice(svg.indexOf('id="queue-dock"'));
-    expect(dock).toContain('data-label="#2 ASIANEU"');
+    expect(dock).toContain('data-label="ASIANEU"');
     expect(dock).not.toContain("SPOTFAN");
     expect(dock).toContain('data-dock-overflow="1"');
     expect(dock).toContain(`data-occupancy="2 / ${room.spots.length}"`);

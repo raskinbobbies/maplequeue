@@ -394,7 +394,16 @@ describe("verified IGN co-ownership across Web and Discord", () => {
           { type: 1, components: [{ type: 4, custom_id: "world", value: "Windia" }] }
         ]
       });
-    const press = (custom_id: string) => send(3, { custom_id });
+    const press = (custom_id: string, values?: string[]) => send(3, { custom_id, values });
+    const openQueue = async () => {
+      const room = env.MAP_ROOMS.get("web:abcd1234" as never);
+      await room.fetch("https://room.internal/command", { method: "POST", body: JSON.stringify({
+        type: "open_web", interactionId: "open", roomId: "w_abcd1234", webCode: "abcd1234",
+        mapSlug: "custom", mapName: "Map", shortName: "Map", ch: 1, world: "Windia",
+        spots: [{ label: "Top", x: .2, y: .2 }, { label: "Bot", x: .3, y: .7 }],
+        creator: { id: "u1", name: "Lead", ign: "Lead", avatar: null }
+      }) });
+    };
 
     const web = async (path: string, body: unknown) => {
       const res = await worker.fetch(
@@ -428,7 +437,7 @@ describe("verified IGN co-ownership across Web and Discord", () => {
       const res = await env.MAP_ROOMS.get("g1:profiles" as never).fetch("https://room.internal/profile?userId=42");
       return ((await res.json()) as { profile: { verified?: boolean } | null }).profile;
     };
-    return { env, state, commands, directory, slash, link, modal, press, web, webVerify, owners, profile };
+    return { env, state, commands, directory, slash, link, modal, press, send, openQueue, web, webVerify, owners, profile };
   }
 
   it("auto-verifies Discord on a web-verified IGN, and each side releases independently", async () => {
@@ -502,13 +511,28 @@ describe("verified IGN co-ownership across Web and Discord", () => {
     }
   );
 
+  it("links and joins only the selected platform from the first-time modal", async () => {
+    const { send, openQueue, commands } = await setup();
+    await openQueue();
+    const reply = await send(5, { custom_id: "mq:launcher:ign_modal:w_abcd1234", components: [
+      { type: 18, component: { type: 4, custom_id: "ign", value: "Alpha" } },
+      { type: 18, component: { type: 3, custom_id: "platforms", values: ["1"] } }
+    ] });
+    expect(commands.find(cmd => cmd.type === "join")).toMatchObject({ preferredSpots: [1], actor: { ign: "Alpha" } });
+    expect(JSON.stringify(reply.components)).toContain("qtrain");
+    expect(JSON.stringify(reply.components)).toContain("qpref");
+  });
+
   it("drops the verified badge from a displaced Discord owner", async () => {
-    const { state, link, press, directory, commands } = await setup();
+    const { state, link, press, directory, commands, openQueue } = await setup();
+    await openQueue();
     state.discordVerified = [{ name: "Alpha", world: "windia" }];
     await link();
     const joinedVerified = async () => {
-      await press("mq:r1:join");
-      return commands.filter((c) => c.type === "join").at(-1)?.actor?.verified;
+      await press("mq:w_abcd1234:join_pick", ["any"]);
+      const joined = commands.filter(c => c.type === "join").at(-1)!;
+      await press("mq:w_abcd1234:leave");
+      return joined.actor?.verified;
     };
     expect(await joinedVerified()).toBe(true);
     await directory().fetch("https://room.internal/verified-ign", {

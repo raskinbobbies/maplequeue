@@ -226,7 +226,7 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
 
       // Table-driven component & modal routes
       const componentCases: Array<{ custom_id: string; values?: string[]; expectedType?: string }> = [
-        { custom_id: "mq:room77:join", expectedType: "join" },
+        { custom_id: "mq:room77:join_pick", values: ["any"], expectedType: "join" },
         { custom_id: "mq:room77:leave", expectedType: "leave" },
         { custom_id: "mq:room77:fill:1", expectedType: "fill" },
         { custom_id: "mq:room77:claim:1", expectedType: "claim" },
@@ -298,8 +298,8 @@ describe("worker routing, deferred open, error boundary, and Discord client", ()
           env
         )
       ).json()) as { data: { content: string; components?: unknown[] } };
-      expect(unlinkedJoin.data.content).toContain("Link your **MapleStory Classic IGN**");
-      expect(JSON.stringify(unlinkedJoin.data.components)).toContain("mq:launcher:ign:room77");
+      expect(JSON.stringify(unlinkedJoin.data)).toContain("mq:launcher:ign_modal:room77");
+      expect(JSON.stringify(unlinkedJoin.data.components)).toContain("platforms");
       expect(sentCmds).toHaveLength(0);
 
       const unlinkedLeave = await worker.fetch(
@@ -1472,10 +1472,10 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
       custom_id: "mq:w_abcd1234:editch_modal",
       components: [{ type: 18, component: { type: 4, custom_id: "ch", value: String(ch) } }]
     }, id);
-    expect((await redeem("u1")).data.content).toContain("Leader Tools");
+    expect((await redeem("u1")).data.content).toContain("· Leader");
     for (const id of ["u2", "u3"]) {
       expect((await press("manager_enter", undefined, id)).type).toBe(9);
-      expect((await redeem(id)).data.content).toContain("Manager Tools");
+      expect((await redeem(id)).data.content).toContain("· Manager");
       const tools = await press("leader_tools", undefined, id);
       expect(JSON.stringify(tools.data.components)).not.toMatch(/manager_share|lt_manage|close/);
       expect(JSON.stringify(tools.data.components)).toContain("editspots");
@@ -1507,10 +1507,51 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     expect(await press("manager_revoke")).toMatchObject({ type: 7, data: { components: [] } });
   });
 
+  it("requires a platform and rejects a named offer when the next player has changed", async () => {
+    const { press, state } = await setup();
+    const old = (await state()).publicAliases!["u2"]!;
+    const choice = await press("join");
+    expect(JSON.stringify(choice.data.components)).toContain("join_pick");
+    expect(JSON.stringify(choice.data.components)).not.toContain('"default":true');
+    await press("join_pick", ["any", "1"]);
+    expect((await state()).queue).toHaveLength(1);
+    await press("join_pick", ["1"]);
+    await press("leave", undefined, "u2");
+    expect((await press(`fill_named:1_${old}`)).data.content).toContain("queue changed");
+    expect((await state()).spots[1]!.pendingOffer).toBeNull();
+    const next = (await state()).publicAliases!["u1"]!;
+    await press(`fill_named:1_${next}`);
+    expect((await state()).spots[1]!.pendingOffer?.user.id).toBe("u1");
+  });
+
+  it("only seats the leader on an empty platform with no eligible waiter", async () => {
+    const { press, state } = await setup();
+    await press("leave");
+    await press("seat_pick", ["0"]);
+    expect((await state()).spots[0]!.occupant).toBeNull();
+    await press("leave", undefined, "u2");
+    await press("seat_pick", ["0"], "u2");
+    expect((await state()).spots[0]!.occupant).toBeNull();
+    await press("seat_pick", ["0"]);
+    expect((await state()).spots[0]!.occupant?.id).toBe("u1");
+    expect((await state()).queue).toHaveLength(0);
+  });
+
+  it("keeps cover selection private until a separate ping confirmation", async () => {
+    const { press, state } = await setup();
+    expect(JSON.stringify((await press("cover_menu")).data)).toContain("cover_pick");
+    const confirm = await press("cover_pick", ["1"], "u2");
+    expect(JSON.stringify(confirm.data)).toContain("ping_cover:1");
+    expect(JSON.stringify(confirm.data)).toContain("Ping @here");
+    expect((await state()).spots[1]!.coverRequestedAt).toBeFalsy();
+  });
+
   it("lets a seated player queue elsewhere and asks before Leave drops the seat", async () => {
     const { press, state } = await setup();
-    const joined = await press("join");
-    expect(joined.data.content).toContain("Any Other Spot");
+    const picker = await press("join");
+    expect(JSON.stringify(picker.data.components)).toContain("Any other platform");
+    expect((await state()).queue).toHaveLength(1);
+    const joined = await press("join_pick", ["any"]);
     expect(JSON.stringify(joined.data.components)).not.toContain("1 · Top");
     const choice = await press("leave");
     expect(JSON.stringify(choice.data.components)).toContain("Leave Queue Only");
@@ -1523,11 +1564,11 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
 
   it("lets a seated player pass on an offer without losing their seat", async () => {
     const { press, state } = await setup();
-    await press("join");
+    await press("join_pick", ["any"]);
     const alias = (await state()).publicAliases!["u1"]!;
     await press(`mp_hand:${alias}`, ["1"]);
     const choice = JSON.stringify((await press("leave")).data.components);
-    expect(choice).toContain("Pass on Offer Only");
+    expect(choice).toContain("Decline Offer");
     expect(choice).toContain("Leave Spot & Offer");
     await press("leave:offer");
     expect((await state()).spots[1]!.pendingOffer).toBeNull();
@@ -1586,7 +1627,7 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
       method: "POST",
       body: JSON.stringify({ type: "add_guest", interactionId: "g", roomId: "w_abcd1234", guest: { id: "guest_zed", name: "Zed", ign: "Zed", avatar: null }, spotIndex: 1, actorId: "u1", isMod: false })
     });
-    await press("join", undefined, "u3");
+    await press("join_pick", ["any"], "u3");
     const after = await state();
     expect(after.spots[1]?.occupant?.id).toBe("guest_zed");
     expect(after.queue.find((q) => q.user.id === "u3")?.user.verified).toBeUndefined();
@@ -1603,7 +1644,7 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     const proof = await proofFor("Zed", "web:zed");
     await command({ type: "join", interactionId: "w1", roomId: "w_abcd1234", actor: { id: "web_zed", name: "Zed", ign: "Zed", avatar: null, verified: true, verifiedWorld: "Windia" } });
 
-    expect((await press("join", undefined, "u3")).data.content).toContain("from another device");
+    expect((await press("join_pick", ["any"], "u3")).data.content).toContain("from another device");
     // A Discord-issued web session without a proof header is checked live
     const session = await signWebToken(
       { code: "abcd1234", doName: "web:abcd1234", r: "w_abcd1234", u: "u3", name: "Zed", ign: "Zed", v: 1, m: 0, exp: Date.now() + 60_000 },
@@ -1615,7 +1656,7 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     expect((await state()).queue.some((q) => q.user.id === "web_zed")).toBe(false);
 
     // And the other way round: seated from Discord, refused and then left from Web
-    await press("join", undefined, "u3");
+    await press("join_pick", ["any"], "u3");
     const web = await webAction(env, { action: "join", actor: { id: "web_zed2", ign: "Zed" } }, proof);
     expect(web.status).toBe(400);
     expect(web.body.reply).toContain("from another device");
@@ -1802,27 +1843,27 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     expect((await add("GuestG", "q9")).data.content).toContain("Unknown spot");
   });
 
-  it("navigates Leader Tools hub sub-panels and exposes Leaving in~ to seated non-leaders", async () => {
+  it("navigates Party Tools hub sub-panels and exposes Leaving in~ to seated non-leaders", async () => {
     const { press, state } = await setup();
     await press(`mp_remove:${(await state()).publicAliases!["u1"]!}`);
 
-    // Leader opens Leader Tools hub (4 buttons)
+    // Leader opens Party Tools hub (4 buttons)
     const rid = (await state()).roomId;
     const hub = await press("leader_tools", undefined, "u1");
     expect(hub.type).toBe(4);
-    expect(hub.data.content).toContain("Leader Tools —");
+    expect(hub.data.content).toContain("Party Tools —");
     const hubJson = JSON.stringify(hub.data.components);
-    for (const id of ["addign", "lt_players", "lt_eta", "lt_manage"]) {
+    for (const id of ["addign", "cover_menu", "lt_eta", "lt_manage"]) {
       expect(hubJson).toContain(`mq:${rid}:${id}`);
     }
 
-    // Empty-room Leaving in~ keeps the Leader Tools buttons with the notice above
+    // Empty-room Leaving in~ keeps the Party Tools buttons with the notice above
     const emptyEta = await press("lt_eta", undefined, "u1");
     expect(emptyEta.type).toBe(7);
     expect(emptyEta.data.content).toContain("No one is seated");
     expect(JSON.stringify(emptyEta.data.components)).toContain(`mq:${rid}:lt_manage`);
 
-    // Move Players and Map Settings navigate in-place and include ← Leader Tools
+    // Move Players and Map Settings navigate in-place and include ← Party Tools
     const players = await press("lt_players", undefined, "u1");
     expect(players.type).toBe(7);
     expect(players.data.content).toContain("Move Players —");
@@ -1835,9 +1876,9 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
 
     const back = await press("lt_back", undefined, "u1");
     expect(back.type).toBe(7);
-    expect(back.data.content).toContain("Leader Tools —");
+    expect(back.data.content).toContain("Party Tools —");
 
-    // Seat u2, then verify non-leader clicking Leader Tools gets both Request Leadership and Leaving in~
+    // Seat u2, then verify non-leader clicking Party Tools gets both Request Leadership and Leaving in~
     const u2Alias = (await state()).publicAliases!["u2"]!;
     await press(`mp_seat:${u2Alias}`, ["0"], "u1");
 
@@ -1848,9 +1889,9 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
 
     const nonLeader = await press("leader_tools", undefined, "u2");
     expect(nonLeader.type).toBe(4);
-    expect(nonLeader.data.content).toContain("Enter a private Manager Code");
+    expect(JSON.stringify(nonLeader.data.components)).toContain("Enter Manager Code");
     expect(JSON.stringify(nonLeader.data.components)).toContain(`mq:${rid}:claim_leader`);
-    expect(JSON.stringify(nonLeader.data.components)).toContain(`mq:${rid}:lt_eta`);
+    expect(JSON.stringify(nonLeader.data.components)).toContain(`mq:${rid}:eta_set:0_45_`);
 
     const ownEta = await press("lt_eta", undefined, "u2");
     expect(ownEta.type).toBe(7);
