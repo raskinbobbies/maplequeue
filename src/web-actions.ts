@@ -287,7 +287,17 @@ export async function buildWebActionCommand(params: {
       };
     }
 
+    case "replace_guest":
     case "add_guest": {
+      const spotIndex = typeof body.spotIndex === "number" && Number.isInteger(body.spotIndex)
+        ? body.spotIndex : null;
+      let replaceOccupantId: string | undefined;
+      if (body.action === "replace_guest") {
+        if (spotIndex === null || typeof body.expectedOccupantId !== "string" || !body.expectedOccupantId.trim()) {
+          return { ok: false, status: 400, error: "Choose the seated player to replace." };
+        }
+        replaceOccupantId = resolveRealRoomUserId(state, body.expectedOccupantId);
+      }
       const parsed = parseTrainMinutes(body.trainMinutes);
       if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
       const rawIgn = String(body.guest?.ign ?? "").trim();
@@ -305,14 +315,11 @@ export async function buildWebActionCommand(params: {
           level = level ?? lookup.character.level;
         }
       }
-      const spotIndex =
-        typeof body.spotIndex === "number" && Number.isInteger(body.spotIndex)
-          ? body.spotIndex
-          : null;
       return {
         ok: true,
         cmd: {
           type: "add_guest",
+          replaceOccupantId,
           ...(parsed.value != null ? { trainMinutes: parsed.value } : {}),
           interactionId,
           roomId: state.roomId,

@@ -4,7 +4,7 @@ import type { RoomState, UserRef } from "./types.ts";
 import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export const managerActions = new Set([
-  "add_guest", "remove", "reorder_queue", "move_to_queue", "fill", "claim",
+  "add_guest", "replace_guest", "remove", "reorder_queue", "move_to_queue", "fill", "claim",
   "seat_move", "seat_replace", "set_guest_train", "set_eta", "edit_ch", "edit_spots"
 ]);
 

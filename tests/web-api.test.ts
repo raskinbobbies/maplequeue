@@ -1386,6 +1386,25 @@ describe("web AFK Leader takeover and pass by IGN", () => {
     return { env, pass, api, open };
   }
 
+  it("uses the public player ID to replace a web member in a full party without changing other seats", async () => {
+    const { open } = await setup();
+    const room = await open();
+    const member = await room.join("Cipro");
+    const seated = await room.act({ action: "seat_move", targetUserId: member.id, spotIndex: 0 });
+    const spots = seated.body.state.spots;
+    for (let i = 1; i < spots.length; i++) {
+      const other = await room.act({ action: "add_guest", guest: { ign: "Guest" + i }, spotIndex: i });
+      expect(other.body.ok).toBe(true);
+    }
+    const result = await room.act({ action: "replace_guest", spotIndex: 0,
+      expectedOccupantId: spots[0].occupant.id, guest: { ign: "Fresh" } });
+    expect(result.body.ok).toBe(true);
+    expect(result.body.state.spots.map((s: { occupant: UserRef }) => s.occupant.ign))
+      .toEqual(spots.map((_: unknown, i: number) => i === 0 ? "Fresh" : "Guest" + i));
+    expect(result.body.state.queue).toEqual([]);
+    expect(result.body.state.spotHistory.at(-1)).toMatchObject({ ign: "Cipro", reason: "replaced" });
+  });
+
   it("requires a manager and both expected seats for a web replacement", async () => {
     const { open } = await setup();
     const room = await open();
@@ -2234,6 +2253,34 @@ describe("direct Web entry into Discord-opened rooms", () => {
     expect(direct.leavingAt).toBe(direct.seatedAt! + 45 * 60_000);
   });
 
+  it("replaces one named occupant with a fresh IGN and rejects stale, duplicate or unauthorized changes", async () => {
+    const { api, discordSession, rawState } = await setup();
+    const leader = await discordSession(LEADER, "Alpha");
+    const member = await discordSession(MEMBER, "Other");
+    const first = await api({ action: "add_guest", guest: { ign: "Cipro" }, spotIndex: 0, trainMinutes: 90 }, leader);
+    const expectedOccupantId = first.body.state.spots[0].occupant.id;
+    await api({ action: "add_guest", guest: { ign: "Waiting" }, preferredSpots: [0] }, leader);
+    const before = await rawState();
+    const replace = { action: "replace_guest", expectedOccupantId, spotIndex: 0, guest: { ign: "NewPlayer" }, trainMinutes: 30 };
+    expect((await api(replace, member)).body.ok).toBe(false);
+    expect((await api({ ...replace, expectedOccupantId: null }, leader)).status).toBe(400);
+    expect((await api({ ...replace, spotIndex: null }, leader)).status).toBe(400);
+    expect((await api({ ...replace, spotIndex: 1 }, leader)).body.ok).toBe(false);
+    expect((await api({ ...replace, action: "add_guest" }, leader)).body.ok).toBe(false);
+    for (const ign of ["cipro", "Waiting", "!!!"]) {
+      expect((await api({ ...replace, guest: { ign } }, leader)).body.ok).toBe(false);
+    }
+    expect((await rawState()).revision).toBe(before.revision);
+    expect((await api(replace, leader)).body.ok).toBe(true);
+    expect((await api({ ...replace, guest: { ign: "Late" } }, leader)).body.ok).toBe(false);
+    const after = await rawState();
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.spots[0]!.occupant?.ign).toBe("NewPlayer");
+    expect(after.spots[0]!.leavingAt).toBe(after.spots[0]!.seatedAt! + 30 * 60_000);
+    expect(after.spotHistory?.at(-1)).toMatchObject({ ign: "Cipro", reason: "replaced", spotIndex: 0 });
+    expect(after.queue).toEqual(before.queue);
+  });
+
   it("only lets managers edit waiting guests and rejects edits after a guest is claimed", async () => {
     const { api, rawState, discordSession, verified } = await setup();
     const leader = await discordSession(LEADER, "Alpha");
@@ -2280,7 +2327,8 @@ describe("direct Web entry into Discord-opened rooms", () => {
     expect((await api(edit, grant)).body.state.ch).toBe(6);
     expect((await api({ action: "add_guest", guest: { ign: "Guest" }, trainMinutes: 30 }, grant)).body.ok).toBe(true);
     expect((await api({ action: "seat_move", targetUserId: "guest_guest", spotIndex: 1 }, grant)).body.ok).toBe(true);
-    expect((await api({ action: "remove", targetUserId: "guest_guest" }, grant)).body.ok).toBe(true);
+    expect((await api({ action: "replace_guest", expectedOccupantId: "guest_guest", spotIndex: 1, guest: { ign: "Fresh" } }, grant)).body.ok).toBe(true);
+    expect((await api({ action: "remove", targetUserId: "guest_fresh" }, grant)).body.ok).toBe(true);
     for (const action of ["pass_leader", "step_down_leader", "close", "manager_share", "manager_revoke", "manager_rotate"]) {
       expect((await api({ action, targetUserId: MEMBER }, { ...member, ...grant })).body.ok, action).toBe(false);
     }

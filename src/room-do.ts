@@ -230,6 +230,7 @@ export type RoomCommand = { managerGrantVersion?: string } & (
     }
   | {
       type: "add_guest";
+      replaceOccupantId?: string;
       interactionId: string;
       roomId: string;
       guest: UserRef;
@@ -2094,7 +2095,8 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.isMod || delegated,
           now,
           cmd.preferredSpots,
-          cmd.trainMinutes
+          cmd.trainMinutes,
+          cmd.replaceOccupantId
         );
         break;
       case "remove":

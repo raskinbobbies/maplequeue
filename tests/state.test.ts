@@ -1146,6 +1146,16 @@ describe("spot stint history", () => {
     expect(brief(mustOk(leaveRoom(moved, "guest_2", T + 150)))[1]).toEqual(["Two", 2, T + 100, T + 150, "left"]);
   });
 
+  it("replaces a seated leader by IGN without handing over leadership, their wait or their timer", () => {
+    const room = mustOk(moveToQueue(duo(), "1", [2], "1", false, T + 20, true));
+    room.spots[0]!.leavingAt = T + 1000;
+    const next = mustOk(addGuestPlayer(room, u("guest_fresh", "Fresh"), 0, "1", false, T + 50, undefined, undefined, "1"));
+    expect(next.leaderId).toBe("1");
+    expect(next.queue).toEqual(room.queue);
+    expect(next.spots[0]).toMatchObject({ occupant: { id: "guest_fresh" }, seatedAt: T + 50, spotSeatedAt: T + 50, leavingAt: null });
+    expect(brief(next)).toEqual([["BabyMilo", 0, T, T + 50, "replaced"]]);
+  });
+
   it("records both stints on a swap and restarts both", () => {
     const swapped = mustOk(seatOrMoveUser(duo(), "guest_2", 0, "1", false, T + 100));
     expect(brief(swapped)).toEqual([
@@ -1295,6 +1305,14 @@ describe("pre-offers on occupied spots", () => {
       expect(room.spots[1]!.pendingOffer).toBeNull();
       expect(room.spots[1]!.occupant?.id).toBe("2");
     }
+  });
+
+  it("refuses to replace an occupant with a new IGN over a live offer", () => {
+    const room = handoff();
+    const result = addGuestPlayer(room, u("guest_new", "New"), 1, "1", false, 2200, undefined, undefined, "2");
+    expect(result.ok).toBe(false);
+    expect(room.spots[1]!.occupant?.id).toBe("2");
+    expect(room.spots[1]!.pendingOffer?.user.id).toBe("3");
   });
 
   it("can vacate a reserved spot by replacing elsewhere without losing a separate wait or offer", () => {
