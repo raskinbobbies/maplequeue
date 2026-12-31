@@ -426,6 +426,24 @@ describe("MapRoomDO lifecycle, migration, Components V2 attachments, and fallbac
     }
   });
 
+  it("upgrades active one-day rooms from their last activity and leaves closed deadlines alone", () => {
+    const day = 86_400_000;
+    const now = Date.now() - day;
+    const preset = resolvePreset("pd3")!;
+    const old = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", ch: 1, world: "Windia", now,
+      mapSlug: preset.slug, mapName: preset.name, shortName: preset.shortName, spots: preset.spots,
+      creator: { id: "lead", name: "Leader", avatar: null }
+    });
+    for (const status of ["active", "closed"]) {
+      const mock = makeMockDOState({ initialRoomJson: JSON.stringify({ ...old, status, expiresAt: now + day }) });
+      new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "test" } as Env);
+      const deadline = now + (status === "active" ? 7 : 1) * day;
+      expect(mock.getState()).toMatchObject({ status, updatedAt: now, expiresAt: deadline });
+      expect(mock.getAlarm()).toBe(deadline);
+    }
+  });
+
   it("migrates legacy PR 1 schema preserving historical pending edits while skipping dormant closed rooms", async () => {
     const legacyPr1Room = {
       roomId: "pr1-room",
