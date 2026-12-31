@@ -196,7 +196,7 @@ interface ClassicRankApiResponse {
   };
 }
 
-async function resolveStaticPhotoUrl(
+export async function resolveStaticPhotoUrl(
   rawPhotoUrl: string,
   fetchImpl: typeof fetch
 ): Promise<string | null> {
@@ -318,7 +318,8 @@ export async function lookupClassicRankCharactersBatch(
   rawIgns: string[],
   world: World,
   apiKey?: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  options: { fresh?: boolean } = {}
 ): Promise<ClassicRankBatchResult> {
   const unique = new Map<string, string>();
   for (const raw of rawIgns) {
@@ -332,7 +333,7 @@ export async function lookupClassicRankCharactersBatch(
   const characters: ClassicRankBatchCharacter[] = [];
   const missing = new Map<string, string>();
   for (const [lower, ign] of unique) {
-    const cached = readCache(batchCache, `${worldSlug}:${lower}`);
+    const cached = options.fresh ? undefined : readCache(batchCache, `${worldSlug}:${lower}`);
     if (!cached) missing.set(lower, ign);
     else if (cached.value) characters.push(cached.value);
   }
