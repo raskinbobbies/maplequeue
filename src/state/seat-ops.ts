@@ -543,7 +543,7 @@ export function removeUser(
   return { ok: true, state: next, visualChanged, reply: done.join(" ") };
 }
 
-function settleDeparture(state: RoomState, departing: UserRef | null): void {
+export function settleDeparture(state: RoomState, departing: UserRef | null): void {
   if (departing?.ign) recordRecentPlayer(state, departing);
   dropAbsentClaim(state, departing?.id);
 }

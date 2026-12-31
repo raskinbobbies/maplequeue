@@ -1,3 +1,4 @@
+import { settleDeparture } from "./seat-ops.ts";
 import { isGuestUserId } from "../discord-security.ts";
 import { MAX_ETA_MINUTES, MAX_QUEUE, type RoomState, type Spot, type UserRef } from "../types.ts";
 import {
@@ -554,13 +555,20 @@ export function addGuestPlayer(
   isMod: boolean,
   now: number,
   preferredSpots?: number[],
-  trainMinutes?: number
+  trainMinutes?: number,
+  replaceOccupantId?: string
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
   }
   if (!canManageRoom(state, actorId, isMod)) {
     return { ok: false, error: "Only the Party Leader or a Mod can add in-game players." };
+  }
+  // A lookup can outlast the original seat. Never redirect a replacement to
+  // an open spot, a different person or the waitlist.
+  if (replaceOccupantId !== undefined &&
+      (spotIndex === null || state.spots[spotIndex]?.occupant?.id !== replaceOccupantId)) {
+    return { ok: false, error: "The player on this spot changed. Check the roster and try again." };
   }
   const train = normalizeTrainMinutes(trainMinutes);
   const guest = normalizeUser(rawGuest, state.world);
@@ -681,10 +689,11 @@ export function addGuestPlayer(
     if (!dest) {
       return { ok: false, error: `Spot #${spotIndex + 1} does not exist on this map.` };
     }
-    if (dest.occupant) {
+    const replaced = dest.occupant;
+    if (replaced && replaceOccupantId === undefined) {
       return {
         ok: false,
-        error: `**${dest.index + 1} · ${dest.label}** is already occupied by ${formatUserMention(dest.occupant)}.`
+        error: `**${dest.index + 1} · ${dest.label}** is already occupied by ${formatUserMention(replaced)}.`
       };
     }
     if (dest.pendingOffer && now < dest.pendingOffer.expiresAt) {
@@ -693,18 +702,22 @@ export function addGuestPlayer(
         error: `**${dest.index + 1} · ${dest.label}** has a pending offer for ${formatUserMention(dest.pendingOffer.user)}.`
       };
     }
+    if (replaced) recordSpotStint(next, dest, now, "replaced");
     dest.pendingOffer = null;
     dest.occupant = guest;
     dest.seatedAt = now;
     dest.spotSeatedAt = now;
     dest.leavingAt = train ? now + train * 60_000 : null;
+    if (replaced) settleDeparture(next, replaced);
     recordRecentPlayer(next, guest);
     bumpRevision(next, now, true);
     return {
       ok: true,
       state: next,
       visualChanged: true,
-      reply: `Seated **${guest.ign || guest.name}** (in-game) on **${dest.index + 1} · ${dest.label}**.`
+      reply: replaced
+        ? `Replaced ${formatUserMention(replaced)} with **${guest.ign || guest.name}** on **${dest.index + 1} · ${dest.label}**.`
+        : `Seated **${guest.ign || guest.name}** (in-game) on **${dest.index + 1} · ${dest.label}**.`
     };
   }
 
