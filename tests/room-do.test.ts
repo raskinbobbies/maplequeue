@@ -1882,6 +1882,62 @@ describe("automatic ClassicRank levels", () => {
     expect(mock.getAlarm()).toBeLessThan(next.nextLevelRefreshAt!);
   });
 
+  it("keeps a refreshed leader's level and portrait when a stale website session rejoins", async () => {
+    const { room, mock, env } = setup("MapleLead");
+    room.source = "web";
+    room.messageId = null;
+    room.leader!.maplePhotoUrl = "https://classicrank.com/photos/123.png?v=old";
+    const stale = { ...room.leader!, verified: false, verifiedWorld: undefined };
+    room.nextLevelRefreshAt = Date.now() + 50 * 60_000; // Pre-upgrade room
+    mock.setState(room);
+    const restarted = new MapRoomDO(mock.ctx, env);
+    expect(mock.getAlarm()).toBeLessThanOrEqual(Date.now());
+    const photo = "https://classicrank.com/photos/123.png?v=new";
+    const request = vi.fn(async (url: string) => url.includes("/api/avatar/")
+      ? new Response(null, { status: 302, headers: { Location: photo } })
+      : Response.json({ data: [{ name: "maplelead", level: 64, photo: "https://classicrank.com/api/avatar/windia/MapleLead?v=new" }] }));
+    vi.stubGlobal("fetch", request);
+    await restarted.alarm();
+    const fresh = mock.getState()!;
+    expect(fresh.leader).toMatchObject({ level: 64, maplePhotoUrl: photo });
+    expect(fresh.visualRevision).toBe(room.visualRevision + 1);
+    expect(fresh.expiresAt).toBe(room.expiresAt);
+    const again = new MapRoomDO(mock.ctx, env);
+    const response = await sendCmd(again, { type: "seat_self", roomId: room.roomId, interactionId: "web:rejoin",
+      actor: stale, spotIndex: 0, isMod: false });
+    expect(response.ok).toBe(true);
+    for (const user of [mock.getState()!.spots[0]!.occupant, mock.getState()!.leader]) {
+      expect(user).toMatchObject({ level: 64, maplePhotoUrl: photo });
+      expect(user?.verified).not.toBe(true);
+    }
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(mock.getAlarm()).toBe(fresh.nextLevelRefreshAt);
+  });
+
+  it("checks newcomers promptly without resetting the hourly schedule or retrying missing IGNs in a loop", async () => {
+    const { room, mock, inst } = setup("RoomLead");
+    room.source = "web";
+    room.messageId = null;
+    mock.setState(room);
+    const request = vi.fn().mockResolvedValueOnce(Response.json({ data: [{ name: "RoomLead", level: 64 }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ name: "Newcomer", level: 52 }] }));
+    vi.stubGlobal("fetch", request);
+    await inst.alarm();
+    const hourly = mock.getState()!.nextLevelRefreshAt;
+    vi.advanceTimersByTime(60_000);
+    for (const ign of ["Newcomer", "Absent"]) {
+      const actor = { id: "web_" + ign, name: ign, ign, avatar: null, level: 45 };
+      expect((await sendCmd(inst, { type: "join", actor, roomId: room.roomId, interactionId: "web:" + ign })).ok).toBe(true);
+    }
+    expect(mock.getAlarm()).toBe(Date.now() + 3000);
+    vi.advanceTimersByTime(3000);
+    await inst.alarm();
+    expect(request.mock.calls[1]![0]).toContain("names=Newcomer,Absent&");
+    expect(mock.getState()!.queue.map(q => q.user.level)).toEqual([52, 45]);
+    expect(mock.getState()!.nextLevelRefreshAt).toBe(hourly);
+    expect(mock.getAlarm()).toBe(hourly);
+  });
+
   it("persists hourly checks across restarts and skips unchanged edits and failed lookups", async () => {
     const { room, mock, inst, env } = setup("NoChange");
     const request = vi.fn().mockResolvedValueOnce(Response.json({ data: [{ name: "NoChange", level: 59 }] }))

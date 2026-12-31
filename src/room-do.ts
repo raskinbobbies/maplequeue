@@ -11,7 +11,7 @@ import {
   PING_TTL_MS,
   SYNC_RECOVERY_ALARM_MS
 } from "./types.ts";
-import { lookupClassicRankCharactersBatch } from "./classicrank.ts";
+import { isAllowedClassicRankPhotoUrl, lookupClassicRankCharactersBatch, MAX_BATCH_NAMES, resolveStaticPhotoUrl } from "./classicrank.ts";
 import { normalizeLevel } from "./state/identity.ts";
 import { isGuestUserId, sanitizeLabel } from "./discord-security.ts";
 import { upsertDirectoryEntry } from "./web-api.ts";
@@ -436,6 +436,29 @@ function listedCharacters(state: RoomState): (UserRef & { ign: string })[] {
     (!user?.verifiedWorld || user.verifiedWorld === state.world));
 }
 
+// Joining, claiming a spot or adopting a guest can supply an old browser profile
+// or signed session. Reuse only the room's own ClassicRank results, never proof.
+function applyRankProfiles(state: RoomState) {
+  let changed = false;
+  let photoChanged = false;
+  if (!state.rankProfiles?.length) return { changed, photoChanged };
+  const profiles = new Map(state.rankProfiles.map(p => [p.ign.toLowerCase(), p]));
+  for (const user of listedCharacters(state)) {
+    const profile = profiles.get(user.ign.toLowerCase());
+    if (!profile) continue;
+    if (profile.level != null && profile.level !== user.level) {
+      user.level = profile.level;
+      changed = true;
+    }
+    if (profile.photoUrl && profile.photoUrl !== user.maplePhotoUrl) {
+      user.maplePhotoUrl = profile.photoUrl;
+      photoChanged = true;
+      changed = true;
+    }
+  }
+  return { changed, photoChanged };
+}
+
 export class MapRoomDO extends DurableObject<Env> {
   private syncInFlight = false;
   private syncDirty = false;
@@ -734,6 +757,7 @@ export class MapRoomDO extends DurableObject<Env> {
   }
 
   private saveState(state: RoomState, broadcast = true): void {
+    if (state.status === "active") applyRankProfiles(state);
     if (!state.publicSalt) state.publicSalt = generatePublicSalt();
     ensureRoomAliases(state);
     const normalized = normalizeRoomState(state);
@@ -1068,7 +1092,11 @@ export class MapRoomDO extends DurableObject<Env> {
     if (!this.env.CLASSICRANK_API_KEY || state.status !== "active" || !listedCharacters(state).length) {
       return null;
     }
-    return state.nextLevelRefreshAt ?? state.createdAt + 3000;
+    // Existing boards without a snapshot get a catch-up check on their next wake.
+    if (!state.rankProfiles || !state.nextLevelRefreshAt) return state.createdAt + 3000;
+    const known = new Set(state.rankProfiles.map(p => p.ign.toLowerCase()));
+    const added = listedCharacters(state).some(user => !known.has(user.ign.toLowerCase()));
+    return added ? Math.min(state.nextLevelRefreshAt, state.updatedAt + 3000) : state.nextLevelRefreshAt;
   }
 
   private async refreshLevels(): Promise<void> {
@@ -1077,29 +1105,49 @@ export class MapRoomDO extends DurableObject<Env> {
     const deadline = this.levelRefreshDeadline(room);
     if (deadline === null || deadline > Date.now() || room.expiresAt <= Date.now()) return;
 
-    const result = await lookupClassicRankCharactersBatch(
-      listedCharacters(room).map(user => user.ign), room.world, this.env.CLASSICRANK_API_KEY
-    );
-    // While ClassicRank was responding the room could have changed, closed, or been replaced.
+    const hourly = !room.rankProfiles || !room.nextLevelRefreshAt || room.nextLevelRefreshAt <= Date.now();
+    const profiles = new Map(room.rankProfiles?.map(p => [p.ign.toLowerCase(), p]));
+    const users = new Map(listedCharacters(room).map(user => [user.ign.toLowerCase(), user]));
+    const names = [...users].filter(([key]) => hourly || !profiles.has(key)).map(([, user]) => user.ign);
+    // Remember misses too, so an unknown IGN cannot cause an immediate alarm loop.
+    for (const ign of names) {
+      if (!profiles.has(ign.toLowerCase())) profiles.set(ign.toLowerCase(), { ign, level: null, photoUrl: null });
+    }
+    for (let i = 0; i < names.length; i += MAX_BATCH_NAMES) {
+      const result = await lookupClassicRankCharactersBatch(
+        names.slice(i, i + MAX_BATCH_NAMES), room.world, this.env.CLASSICRANK_API_KEY, fetch, { fresh: hourly }
+      );
+      if (!result.ok) break;
+      await Promise.all(result.characters.map(async character => {
+        const key = character.ign.toLowerCase();
+        const previous = profiles.get(key)!;
+        let photoUrl = previous.photoUrl;
+        if (character.photoUrl) {
+          // Batch results usually point to avatar redirects. Reuse the same
+          // version of a known static image without fetching the redirect again.
+          const stored = photoUrl ?? users.get(key)?.maplePhotoUrl;
+          const version = character.photoUrl.split("?v=")[1];
+          const unchanged = !isAllowedClassicRankPhotoUrl(character.photoUrl) &&
+            isAllowedClassicRankPhotoUrl(stored) && version && stored.endsWith("?v=" + version);
+          photoUrl = unchanged ? stored : await resolveStaticPhotoUrl(character.photoUrl, fetch) ?? photoUrl;
+        }
+        profiles.set(key, { ign: character.ign, level: normalizeLevel(character.level) ?? previous.level, photoUrl });
+      }));
+    }
+    // The room may have changed while ClassicRank was responding. New arrivals
+    // absent from this batch still get a check, without shifting the hourly timer.
     const current = this.loadState();
     const now = Date.now();
     if (!current || current.status !== "active" || current.roomId !== room.roomId ||
         current.world !== room.world || current.expiresAt <= now) return;
 
-    current.nextLevelRefreshAt = now + LEVEL_REFRESH_MS;
-    let changed = false;
-    if (result.ok) {
-      const levels = new Map(result.characters.map(c => [c.ign.toLowerCase(), normalizeLevel(c.level)]));
-      for (const user of listedCharacters(current)) {
-        const level = levels.get(user.ign.toLowerCase());
-        if (level != null && level !== user.level) {
-          user.level = level;
-          changed = true;
-        }
-      }
-    }
+    if (hourly) current.nextLevelRefreshAt = now + LEVEL_REFRESH_MS;
+    const active = new Set(listedCharacters(current).map(user => user.ign.toLowerCase()));
+    current.rankProfiles = [...profiles.values()].filter(p => active.has(p.ign.toLowerCase()));
+    const { changed, photoChanged } = applyRankProfiles(current);
     this.ctx.storage.transactionSync(() => {
       if (changed) current.revision++;
+      if (photoChanged) current.visualRevision++;
       this.saveState(current, changed);
       if (changed) this.enqueueBoardEdit(current, now);
     });

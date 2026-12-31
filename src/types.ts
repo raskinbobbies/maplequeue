@@ -111,6 +111,8 @@ export interface RoomState {
   leaderClaimCooldownUntil?: number | null;
   /** Internal alarm deadline. Refreshing levels does not count as room activity. */
   nextLevelRefreshAt?: number;
+  /** Internal ClassicRank results for this room's world. Never carries identity or proof. */
+  rankProfiles?: Array<{ ign: string; level: number | null; photoUrl: string | null }>;
   /** Public rotation nonce only. Neither a code nor a credential. */
   managerVersion?: string;
   /** Internal Discord identities, never included in public room views. */
