@@ -4,6 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
 import {
   CLOSED_ROOM_PURGE_MS,
+  ROOM_TTL_MS,
   EXPIRY_PING_MAX_AGE_MS,
   OPENING_TIMEOUT_MS,
   PING_TTL_MS,
@@ -691,7 +692,7 @@ export class MapRoomDO extends DurableObject<Env> {
 
       const existingState = this.loadState();
       if (this.hasPendingWork() || existingState?.status === "closed" ||
-          (existingState?.status === "active" && this.env.CLASSICRANK_API_KEY)) {
+          existingState?.status === "active") {
         await this.rescheduleAlarm(Date.now() + 1000);
       }
     });
@@ -704,6 +705,14 @@ export class MapRoomDO extends DurableObject<Env> {
     const row = rows[0];
     if (!row) return null;
     const raw = JSON.parse(row.state_json) as RoomState;
+    // Migrate the old one-day timer from the last activity, never from a read.
+    // Older Discord attachments advanced updatedAt without advancing expiresAt.
+    const oldExpiry = raw.expiresAt;
+    if (raw.status === "active" && oldExpiry <= raw.updatedAt + 86_400_000) {
+      raw.expiresAt = raw.updatedAt + ROOM_TTL_MS;
+    } else if (raw.status === "closed") {
+      raw.expiresAt = raw.updatedAt + CLOSED_ROOM_PURGE_MS;
+    }
     const hadSalt = Boolean(raw.publicSalt);
     const prevAliasCount =
       raw.publicAliases && typeof raw.publicAliases === "object"
@@ -711,7 +720,7 @@ export class MapRoomDO extends DurableObject<Env> {
         : 0;
     const normalized = normalizeRoomState(raw);
     const nextAliasCount = Object.keys(normalized.publicAliases ?? {}).length;
-    if (!hadSalt || !raw.publicAliases || nextAliasCount !== prevAliasCount) {
+    if (raw.expiresAt !== oldExpiry || !hadSalt || !raw.publicAliases || nextAliasCount !== prevAliasCount) {
       this.ctx.storage.sql.exec(
         `INSERT INTO room (id, state_json) VALUES (1, ?)
          ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json`,
@@ -1463,7 +1472,7 @@ export class MapRoomDO extends DurableObject<Env> {
     const state = this.loadState();
     if (!state || state.status !== "active" || state.source === "web" || !state.webCode) return;
     const outcome = await this.requestDirectoryClaim(state);
-    // The row is purged an hour after it expires, which leaves room for several retries
+    // The directory retains the code throughout the recovery window, leaving time for retries.
     this.saveDirectoryClaimExpiry(outcome === "error" ? now + 10 * 60_000 : state.expiresAt);
   }
 
@@ -1731,6 +1740,7 @@ export class MapRoomDO extends DurableObject<Env> {
       discordLinked: true,
       revision: latest.revision + 1,
       updatedAt: finishedAt,
+      expiresAt: finishedAt + ROOM_TTL_MS,
       lastAttachmentId: postedWithImage ? posted.attachmentId : null,
       lastAttachmentFilename:
         postedWithImage && posted.attachmentId

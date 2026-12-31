@@ -296,6 +296,7 @@ export function closeRoom(
   next.pendingLeaderClaim = null;
   endAllStints(next, now);
   bumpRevision(next, now, false);
+  next.expiresAt = now + CLOSED_ROOM_PURGE_MS;
   return { ok: true, state: next, visualChanged: false, reply: "Ended the map queue." };
 }
 
@@ -353,6 +354,7 @@ export function expireRoom(state: RoomState, now: number): RoomState {
   for (const spot of next.spots) spot.leavingAt = null;
   next.revision += 1;
   next.updatedAt = now;
+  next.expiresAt = now + CLOSED_ROOM_PURGE_MS;
   return next;
 }
 

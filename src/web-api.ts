@@ -199,14 +199,13 @@ export function extractWebRoomCode(input: string): string | null {
   return null;
 }
 
-export async function upsertDirectoryEntry(
-  env: Env,
+function roomListing(
   state: RoomState,
   code: string,
   doName: string,
   isPublic: boolean
-): Promise<void> {
-  const entry: DirectoryRoomEntry = {
+): DirectoryRoomEntry {
+  return {
     code,
     doName,
     roomId: state.roomId,
@@ -224,6 +223,16 @@ export async function upsertDirectoryEntry(
     updatedAt: state.updatedAt,
     expiresAt: state.expiresAt
   };
+}
+
+export async function upsertDirectoryEntry(
+  env: Env,
+  state: RoomState,
+  code: string,
+  doName: string,
+  isPublic: boolean
+): Promise<void> {
+  const entry = roomListing(state, code, doName, isPublic);
   try {
     await getDirectoryStub(env).fetch("https://room.internal/directory", {
       method: "PUT",
@@ -237,19 +246,36 @@ export async function upsertDirectoryEntry(
 
 export async function lookupDirectoryEntry(
   env: Env,
-  code: string
+  code: string,
+  strict = false
 ): Promise<DirectoryRoomEntry | null> {
   if (!/^[a-z0-9_-]{4,24}$/i.test(code)) return null;
   try {
     const res = await getDirectoryStub(env).fetch(
       `https://room.internal/directory?code=${encodeURIComponent(code)}`
     );
-    if (!res.ok) return null;
+    if (!res.ok) throw new Error("Directory unavailable");
     const data = (await res.json()) as { entry?: DirectoryRoomEntry | null };
     return data.entry ?? null;
-  } catch {
+  } catch (err) {
+    if (strict) throw err;
     return null;
   }
+}
+
+// A Discord command or a room alarm can close a board without updating the directory.
+// Check the room itself before removing a saved link or offering recovery.
+async function savedRoomListing(env: Env, code: string): Promise<DirectoryRoomEntry | null> {
+  const discord = code.toLowerCase().startsWith("dc");
+  const doName = discord ? (await lookupDirectoryEntry(env, code, true))?.doName : `web:${code}`;
+  if (!doName) return null;
+  const stub = env.MAP_ROOMS.get(env.MAP_ROOMS.idFromName(doName));
+  const res = await stub.fetch("https://room.internal/state");
+  if (!res.ok) throw new Error("Room unavailable");
+  const { state } = await res.json() as { state: RoomState | null };
+  if (!state || state.status === "opening" || (discord && isStaleDiscordCode(state, code))) return null;
+  if (state.status === "closed" && state.source !== "web" && !state.messageId) return null;
+  return roomListing(state, code, doName, false);
 }
 
 export function sanitizeRoomForWeb(state: RoomState): RoomState {
@@ -819,12 +845,19 @@ export async function handleWebApiRequest(
           .filter((c) => /^[a-z0-9_-]{4,24}$/i.test(c))
       )
     ).slice(0, 12);
+    const includeClosed = url.searchParams.get("includeClosed") === "1";
+    const lookup = includeClosed ? savedRoomListing : lookupDirectoryEntry;
+    let resolved: (DirectoryRoomEntry | null)[];
+    try {
+      resolved = await Promise.all(codes.map(code => lookup(env, code)));
+    } catch {
+      return jsonWithCors(request, { ok: false, error: "Could not refresh saved queues. Please retry." }, 503);
+    }
     const now = Date.now();
-    const resolved = await Promise.all(codes.map((c) => lookupDirectoryEntry(env, c)));
     const rooms = resolved
       .filter(
         (entry): entry is DirectoryRoomEntry =>
-          entry !== null && entry.status === "active" && entry.expiresAt > now
+          entry !== null && (includeClosed || entry.status === "active") && entry.expiresAt > now
       )
       .map((entry) => ({
         code: entry.code,

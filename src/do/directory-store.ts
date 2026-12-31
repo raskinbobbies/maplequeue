@@ -1,3 +1,4 @@
+import { CLOSED_ROOM_PURGE_MS, ROOM_TTL_MS } from "../types.ts";
 import { VERIFIED_PASS_TTL_MS } from "../verify.ts";
 
 const MAX_WEB_OWNERS_PER_IGN = 5;
@@ -63,6 +64,16 @@ function verifiedOwnerRows(
     .toArray();
 }
 
+// Active and reserved rows can outlive the board's inactivity deadline while
+// the board is still recoverable. Closed rows already carry the recovery deadline.
+function pruneRoomCodes(sql: DurableObjectStorage["sql"], now: number) {
+  const cutoff = now - 3600_000;
+  sql.exec(
+    "DELETE FROM web_rooms WHERE expires_at < ? OR (status = 'closed' AND expires_at < ?)",
+    cutoff - CLOSED_ROOM_PURGE_MS, cutoff
+  );
+}
+
 /** Handles `/directory*` and `/verified-ign` Durable Object store routes. */
 export async function handleDirectoryStoreRequest(
   storage: DurableObjectStorage,
@@ -73,7 +84,7 @@ export async function handleDirectoryStoreRequest(
 
   if (url.pathname === "/directory" && request.method === "GET") {
     const now = Date.now();
-    sql.exec("DELETE FROM web_rooms WHERE expires_at < ?", now - 3600_000);
+    pruneRoomCodes(sql, now);
     const code = url.searchParams.get("code");
     if (code) {
       const rows = sql
@@ -104,7 +115,7 @@ export async function handleDirectoryStoreRequest(
       return new Response("Invalid directory claim", { status: 400 });
     }
     const now = Date.now();
-    sql.exec("DELETE FROM web_rooms WHERE expires_at < ?", now - 3600_000);
+    pruneRoomCodes(sql, now);
     // Check and insert run with no await between them, so two boards cannot claim one code.
     // Any row counts as taken: its expiry can lag behind a room that is still in use.
     const holder = sql
@@ -114,7 +125,7 @@ export async function handleDirectoryStoreRequest(
       if (holder.do_name !== b.doName) return Response.json({ claimed: false });
       sql.exec(
         "UPDATE web_rooms SET expires_at = MAX(expires_at, ?) WHERE code = ?",
-        b.expiresAt ?? now + 86_400_000,
+        b.expiresAt ?? now + ROOM_TTL_MS,
         b.code
       );
       return Response.json({ claimed: true });
@@ -129,7 +140,7 @@ export async function handleDirectoryStoreRequest(
       b.doName,
       b.roomId,
       now,
-      b.expiresAt ?? now + 86_400_000
+      b.expiresAt ?? now + ROOM_TTL_MS
     );
     return Response.json({ claimed: true });
   }
@@ -192,7 +203,7 @@ export async function handleDirectoryStoreRequest(
       b.isPublic ? 1 : 0,
       b.status === "active" ? "active" : "closed",
       b.updatedAt ?? Date.now(),
-      b.expiresAt ?? Date.now() + 86_400_000
+      b.expiresAt ?? Date.now() + (b.status === "active" ? ROOM_TTL_MS : CLOSED_ROOM_PURGE_MS)
     );
     return Response.json({ ok: true });
   }

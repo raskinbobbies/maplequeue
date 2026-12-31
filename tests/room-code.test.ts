@@ -121,7 +121,7 @@ describe("room codes", () => {
     expect(log).toHaveBeenCalled();
   });
 
-  it("keeps a board's code its own after more than 25 hours of use", async () => {
+  it("keeps a board's code its own after more than 7 days of use", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const t0 = Date.now();
     const hour = 3_600_000;
@@ -133,16 +133,55 @@ describe("room codes", () => {
     await command("g1:c1", {
       type: "join", interactionId: "j1", roomId: "r-c1", actor: { id: "7", name: "Bee", ign: "Bravo", avatar: null }
     });
-    vi.setSystemTime(t0 + 24 * hour);
+    vi.setSystemTime(t0 + 168 * hour);
     await (env.MAP_ROOMS.get("g1:c1" as never) as unknown as { alarm: () => Promise<void> }).alarm();
 
-    vi.setSystemTime(t0 + 26 * hour);
+    vi.setSystemTime(t0 + 170 * hour);
     expect((await state("g1:c1")).status).toBe("active");
-    expect((await lookupDirectoryEntry(env, "dckmpr"))?.expiresAt).toBe(t0 + 44 * hour);
+    expect((await lookupDirectoryEntry(env, "dckmpr"))?.expiresAt).toBe(t0 + 188 * hour);
     const second = await openBoard("c2");
     expect(second.webCode).toBe("dcnnnn");
     await upsertDirectoryEntry(env, second, "dckmpr", "g1:c2", false);
     expect((await lookupDirectoryEntry(env, "dckmpr"))?.doName).toBe("g1:c1");
+  });
+
+  it("lists only known boards through seven days and their one-day recovery window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    const day = 86_400_000;
+    const { api, createWeb, openBoard } = setup();
+    const web = (await createWeb()).body.code;
+    const discord = (await openBoard("c1")).webCode!;
+    const list = async () => (await api(`?codes=${web},${discord},missing&includeClosed=1`)).body.rooms;
+    vi.setSystemTime(start + 7 * day - 1);
+    expect(await list()).toMatchObject([
+      { code: web, status: "active", expiresAt: start + 7 * day },
+      { code: discord, status: "active", expiresAt: start + 7 * day }
+    ]);
+    vi.setSystemTime(start + 7 * day);
+    const closed = await list();
+    expect(closed).toMatchObject([
+      { code: web, status: "closed", expiresAt: start + 8 * day },
+      { code: discord, status: "closed", expiresAt: start + 8 * day }
+    ]);
+    for (const entry of closed) {
+      for (const key of ["roomId", "doName", "leaderId", "spots", "queue"]) expect(entry).not.toHaveProperty(key);
+    }
+    vi.setSystemTime(start + 8 * day - 1);
+    expect(await list()).toHaveLength(2);
+    expect((await api(`?codes=${web},${discord}`)).body.rooms).toEqual([]);
+    vi.setSystemTime(start + 8 * day);
+    expect(await list()).toEqual([]);
+  });
+
+  it("never substitutes a replacement board or reports a directory failure as an empty lobby", async () => {
+    const { env, api, openBoard } = setup();
+    const board = await openBoard("c1");
+    await upsertDirectoryEntry(env, board, "dcolder", "g1:c1", false);
+    const path = "?codes=dcolder&includeClosed=1";
+    expect((await api(path)).body.rooms).toEqual([]);
+    env.MAP_ROOMS.get = (() => ({ fetch: async () => new Response("busy", { status: 500 }) })) as never;
+    expect((await api(path)).status).toBe(503);
   });
 
   it("does not reuse a closed web room's code", async () => {

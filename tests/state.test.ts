@@ -1325,7 +1325,7 @@ describe("reopening a closed map", () => {
     for (const res of [reopenRoom(closed, creator, false, now), reopenRoom(closed, leader, true, now)]) {
       const next = mustOk(res);
       expect(res).toMatchObject({ visualChanged: true });
-      expect(next).toMatchObject({ roomId: closed.roomId, status: "active", expiresAt: now + 24 * HOUR });
+      expect(next).toMatchObject({ roomId: closed.roomId, status: "active", expiresAt: now + 7 * 24 * HOUR });
       expect(next.visualRevision).toBe(closed.visualRevision + 1);
       expect(next.queue).toEqual(closed.queue);
       expect(next.spotHistory).toEqual(closed.spotHistory);
