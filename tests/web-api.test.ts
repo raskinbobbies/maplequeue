@@ -1386,6 +1386,26 @@ describe("web AFK Leader takeover and pass by IGN", () => {
     return { env, pass, api, open };
   }
 
+  it("requires a manager and both expected seats for a web replacement", async () => {
+    const { open } = await setup();
+    const room = await open();
+    const mover = await room.join("Bravo");
+    const other = await room.join("Charlie");
+    await room.act({ action: "seat_move", targetUserId: mover.id, spotIndex: 0 });
+    await room.act({ action: "seat_move", targetUserId: other.id, spotIndex: 1 });
+    const action = { action: "seat_replace", targetUserId: mover.id, spotIndex: 1,
+      expectedFromSpot: 0, expectedOccupantId: other.id };
+    expect((await room.act({ ...action, expectedFromSpot: null })).status).toBe(400);
+    expect((await room.act({ ...action, expectedOccupantId: "" })).status).toBe(400);
+    expect((await room.act(action, mover.headers)).body.ok).toBe(false);
+    expect((await room.act({ ...action, expectedOccupantId: mover.id })).body.ok).toBe(false);
+    const result = await room.act(action);
+    expect(result.body.ok).toBe(true);
+    expect(result.body.state.spots[0].occupant).toBeNull();
+    expect(result.body.state.spots[1].occupant.id).toBe(mover.id);
+    expect(result.body.state.spotHistory.map((s: { reason: string }) => s.reason)).toEqual(["moved", "replaced"]);
+  });
+
   it("runs the request, withdraw and Keep Leader flow for queued, seated and second-device verified participants", async () => {
     const { env, pass, open } = await setup();
     await claimVerifiedIgn(env, "Alpha", "Windia", "web:one");

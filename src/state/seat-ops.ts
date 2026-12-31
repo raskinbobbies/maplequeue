@@ -256,13 +256,19 @@ export function claimSpot(
   };
 }
 
+export interface SeatReplacement {
+  fromSpot: number;
+  occupantId: string;
+}
+
 export function seatOrMoveUser(
   state: RoomState,
   targetUserId: string,
   targetSpotIndex: number,
   actorId: LeaderActor,
   isMod: boolean,
-  now: number
+  now: number,
+  replacement?: SeatReplacement
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -276,8 +282,12 @@ export function seatOrMoveUser(
   const next = cloneState(state);
   const dest = next.spots[targetSpotIndex]!;
 
-  // Case 1: Target is currently seated -> move or swap spots
+  // Check both seats in the same mutation. A stale replacement must never
+  // fall through to seating a waiter or displacing a different player.
   const fromSpot = next.spots.find((s) => s.occupant?.id === targetUserId);
+  if (replacement && (fromSpot?.index !== replacement.fromSpot || dest.occupant?.id !== replacement.occupantId)) {
+    return { ok: false, error: "The roster changed. Check both spots and try again." };
+  }
   if (fromSpot) {
     if (fromSpot.index === dest.index) {
       return { ok: false, error: `That player is already on **${dest.index + 1} · ${dest.label}**.` };
@@ -288,7 +298,8 @@ export function seatOrMoveUser(
         error: `**${dest.index + 1} · ${dest.label}** has a pending offer for ${formatUserMention(dest.pendingOffer.user)}. Remove it first.`
       };
     }
-    const displaced = dest.occupant;
+    const replaced = replacement ? dest.occupant : null;
+    const displaced = replacement ? null : dest.occupant;
     // A swap would seat the other player on a spot that is promised to someone else
     if (
       displaced &&
@@ -301,8 +312,8 @@ export function seatOrMoveUser(
         error: `**${fromSpot.index + 1} · ${fromSpot.label}** has a pending offer for ${formatUserMention(fromSpot.pendingOffer.user)}. Remove it first.`
       };
     }
-    const displacedSeatedAt = dest.seatedAt;
-    const displacedLeavingAt = dest.leavingAt ?? null;
+    const displacedSeatedAt = displaced ? dest.seatedAt : null;
+    const displacedLeavingAt = displaced ? dest.leavingAt ?? null : null;
     const destOfferPlanned =
       dest.pendingOffer?.user.id === targetUserId ? (dest.pendingOffer.trainMinutes ?? null) : null;
     const displacedOfferPlanned =
@@ -311,7 +322,7 @@ export function seatOrMoveUser(
         : null;
     const reason = displaced ? "swapped" : "moved";
     recordSpotStint(next, fromSpot, now, reason);
-    recordSpotStint(next, dest, now, reason);
+    recordSpotStint(next, dest, now, replaced ? "replaced" : reason);
     dest.spotSeatedAt = now;
     fromSpot.spotSeatedAt = displaced ? now : null;
     dest.occupant = fromSpot.occupant;
@@ -334,6 +345,7 @@ export function seatOrMoveUser(
       }
       recordRecentPlayer(next, displaced);
     }
+    if (replaced) settleDeparture(next, replaced);
     recordRecentPlayer(next, dest.occupant!);
     bumpRevision(next, now, true);
     return {
@@ -342,7 +354,8 @@ export function seatOrMoveUser(
       visualChanged: true,
       reply: displaced
         ? `Swapped ${formatUserMention(dest.occupant!)} (**${dest.index + 1} · ${dest.label}**) and ${formatUserMention(displaced)} (**${fromSpot.index + 1} · ${fromSpot.label}**).`
-        : `Moved ${formatUserMention(dest.occupant!)} to **${dest.index + 1} · ${dest.label}**.`
+        : `Moved ${formatUserMention(dest.occupant!)} to **${dest.index + 1} · ${dest.label}**.` +
+          (replaced ? ` ${displacedText(next, replaced)}` : "")
     };
   }
 

@@ -1156,6 +1156,32 @@ describe("spot stint history", () => {
     expect(swapped.spots[1]).toMatchObject({ seatedAt: T, spotSeatedAt: T + 100 });
   });
 
+  it("moves a seated player over another in one revision, preserving the mover's timers", () => {
+    const room = duo();
+    room.spots[0]!.leavingAt = T + 400;
+    room.spots[1]!.leavingAt = T + 500;
+    const next = mustOk(seatOrMoveUser(room, "guest_2", 0, "1", false, T + 100, { fromSpot: 1, occupantId: "1" }));
+    expect(brief(next)).toEqual([
+      ["Two", 1, T + 10, T + 100, "moved"],
+      ["BabyMilo", 0, T, T + 100, "replaced"]
+    ]);
+    expect(next.spots[0]).toMatchObject({ occupant: { id: "guest_2" }, seatedAt: T + 10, spotSeatedAt: T + 100, leavingAt: T + 500 });
+    expect(next.spots[1]).toMatchObject({ occupant: null, seatedAt: null, spotSeatedAt: null, leavingAt: null });
+    expect(next.revision).toBe(room.revision + 1);
+    expect(next.leaderId).toBe("1");
+    expect(next.queue).toEqual([]);
+    expect(room.spots[0]?.occupant?.id).toBe("1");
+  });
+
+  it("refuses stale replacements even when the mover has since joined the waitlist", () => {
+    const room = duo();
+    const replace = (state: RoomState) => seatOrMoveUser(state, "1", 1, "1", false, T + 100,
+      { fromSpot: 0, occupantId: "guest_2" });
+    expect(replace(mustOk(moveToQueue(room, "1", [], "1", false, T + 30))).ok).toBe(false);
+    expect(replace(mustOk(seatOrMoveUser(room, "guest_2", 2, "1", false, T + 30))).ok).toBe(false);
+    expect(replace(mustOk(seatOrMoveUser(room, "1", 2, "1", false, T + 30))).ok).toBe(false);
+  });
+
   it("records the player a waitlisted one replaces", () => {
     const room = mustOk(joinQueue(duo(), u("3", "Three"), T + 20));
     const next = mustOk(seatOrMoveUser(room, "3", 1, "1", false, T + 100));
@@ -1269,6 +1295,19 @@ describe("pre-offers on occupied spots", () => {
       expect(room.spots[1]!.pendingOffer).toBeNull();
       expect(room.spots[1]!.occupant?.id).toBe("2");
     }
+  });
+
+  it("can vacate a reserved spot by replacing elsewhere without losing a separate wait or offer", () => {
+    const room = mustOk(moveToQueue(handoff(), "1", [2], "1", false, 2200, true));
+    const blocked = seatOrMoveUser(room, "1", 1, "1", false, 2300, { fromSpot: 0, occupantId: "2" });
+    expect(blocked.ok).toBe(false);
+    const next = mustOk(seatOrMoveUser(room, "2", 0, "1", false, 2400, { fromSpot: 1, occupantId: "1" }));
+    expect(next.spots[0]!.occupant?.id).toBe("2");
+    expect(next.spots[1]!.occupant).toBeNull();
+    expect(next.spots[1]!.pendingOffer).toEqual(room.spots[1]!.pendingOffer);
+    expect(next.queue).toEqual(room.queue);
+    expect(next.queue[0]?.user.id).toBe("1");
+    expect(mustOk(claimSpot(next, 1, u("3", "Cipro"), false, 2500)).spots[1]!.occupant?.id).toBe("3");
   });
 
   it("applies a leave time to the occupant only and refuses a swap onto the promised spot", () => {
