@@ -1,3 +1,4 @@
+import type { SeatReplacement } from "./state/seat-ops.ts";
 import { eligibleWaiters } from "./state/shared.ts";
 import { discordManager, managerActions, type AccessOperation } from "./managers.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -217,6 +218,7 @@ export type RoomCommand = { managerGrantVersion?: string } & (
     }
   | {
       type: "seat_move";
+      replacement?: SeatReplacement;
       interactionId: string;
       roomId: string;
       spotIndex: number;
@@ -2079,7 +2081,8 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.spotIndex,
           cmd.actor ?? cmd.actorId,
           cmd.isMod || delegated,
-          now
+          now,
+          cmd.replacement
         );
         break;
       case "add_guest":

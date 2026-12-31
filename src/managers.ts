@@ -5,7 +5,7 @@ import type { RoomCommand, RoomCommandResponse } from "./room-do.ts";
 
 export const managerActions = new Set([
   "add_guest", "remove", "reorder_queue", "move_to_queue", "fill", "claim",
-  "seat_move", "set_guest_train", "set_eta", "edit_ch", "edit_spots"
+  "seat_move", "seat_replace", "set_guest_train", "set_eta", "edit_ch", "edit_spots"
 ]);
 
 export function discordManager(state: RoomState, id: string): boolean {

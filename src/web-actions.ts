@@ -33,6 +33,7 @@ export interface WebActionBody {
   spots?: PresetSpot[];
   minutes?: number | null;
   expectedOccupantId?: unknown;
+  expectedFromSpot?: unknown;
   verifiedToken?: string | null;
 }
 
@@ -250,18 +251,31 @@ export async function buildWebActionCommand(params: {
         }
       };
 
-    case "seat_move":
+    case "seat_replace":
+    case "seat_move": {
       if (
         typeof body.spotIndex !== "number" ||
         !Number.isInteger(body.spotIndex) ||
-        !body.targetUserId
+        typeof body.targetUserId !== "string" || !body.targetUserId
       ) {
         return { ok: false, status: 400, error: "Invalid move request." };
+      }
+      let replacement;
+      if (body.action === "seat_replace") {
+        if (typeof body.expectedFromSpot !== "number" || !Number.isInteger(body.expectedFromSpot) ||
+            typeof body.expectedOccupantId !== "string" || !body.expectedOccupantId.trim()) {
+          return { ok: false, status: 400, error: "Choose the player and occupied spot to replace." };
+        }
+        replacement = {
+          fromSpot: body.expectedFromSpot,
+          occupantId: resolveRealRoomUserId(state, body.expectedOccupantId)
+        };
       }
       return {
         ok: true,
         cmd: {
           type: "seat_move",
+          replacement,
           interactionId,
           roomId: state.roomId,
           spotIndex: body.spotIndex,
@@ -271,6 +285,7 @@ export async function buildWebActionCommand(params: {
           isMod
         }
       };
+    }
 
     case "add_guest": {
       const parsed = parseTrainMinutes(body.trainMinutes);
