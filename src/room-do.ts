@@ -423,6 +423,16 @@ function normalizeRoomState(raw: RoomState): RoomState {
   return normalized;
 }
 
+// One edit per minute per linked board, regardless of the number of ETAs.
+// Include the final tick so past times switch to Discord's live relative display.
+function etaRefreshDeadline(state: RoomState): number | null {
+  if (state.status !== "active" || !state.messageId) return null;
+  const last = state.etaRefresh?.revision === state.revision ? state.etaRefresh.lastAt : state.updatedAt;
+  if (last === null) return null;
+  return state.spots.some(s => s.occupant && s.leavingAt != null && s.leavingAt > last)
+    ? last + 60_000 : null;
+}
+
 const LEVEL_REFRESH_MS = 60 * 60 * 1000;
 
 function listedCharacters(state: RoomState): (UserRef & { ign: string })[] {
@@ -887,7 +897,7 @@ export class MapRoomDO extends DurableObject<Env> {
     );
   }
 
-  private enqueueBoardEdit(state: RoomState, now: number): void {
+  private enqueueBoardEdit(state: RoomState, now: number, clockOnly = false): void {
     if (!state.messageId) return;
     const normalized = normalizeRoomState(state);
     const earliest = Math.max(now, this.getBlockedUntil());
@@ -909,7 +919,7 @@ export class MapRoomDO extends DurableObject<Env> {
       normalized.channelId,
       normalized.roomId,
       normalized.revision,
-      JSON.stringify(normalized),
+      JSON.stringify(clockOnly ? { ...normalized, clockOnly } : normalized),
       earliest
     );
   }
@@ -1158,6 +1168,8 @@ export class MapRoomDO extends DurableObject<Env> {
     const deadlines: number[] = [];
     if (state && state.status === "active") {
       deadlines.push(state.expiresAt);
+      const etaAt = etaRefreshDeadline(state);
+      if (etaAt !== null) deadlines.push(Math.max(etaAt, this.getBlockedUntil()));
       const refreshAt = this.levelRefreshDeadline(state);
       if (refreshAt !== null) deadlines.push(refreshAt);
       // The room has outlived its directory row: wake in time to renew it
@@ -1304,7 +1316,7 @@ export class MapRoomDO extends DurableObject<Env> {
       discord: this.discord,
       waitUntil: (promise) => this.ctx.waitUntil(promise),
       loadState: () => this.loadState(),
-      saveState: (state) => this.saveState(state),
+      saveState: (state, broadcast) => this.saveState(state, broadcast),
       normalizeState: (raw) => normalizeRoomState(raw),
       getBlockedUntil: () => this.getBlockedUntil(),
       setBlockedUntil: (until) => this.setBlockedUntil(until),
@@ -2325,6 +2337,16 @@ export class MapRoomDO extends DurableObject<Env> {
     this.reconcileExpiry(now);
     await this.refreshDirectoryClaim(now);
     await this.refreshLevels();
+    const state = this.loadState();
+    const due = state && etaRefreshDeadline(state);
+    if (state?.messageId && due !== null && due <= now && now >= this.getBlockedUntil()) {
+      this.ctx.storage.transactionSync(() => {
+        state.etaRefresh = { revision: state.revision, lastAt: now };
+        this.saveState(state, false);
+        // A pending edit already renders the current countdown at send time.
+        if (this.getPendingEditRevision(state.messageId!) === null) this.enqueueBoardEdit(state, now, true);
+      });
+    }
     await this.triggerSync();
   }
 }

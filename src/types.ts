@@ -111,6 +111,8 @@ export interface RoomState {
   leaderClaimCooldownUntil?: number | null;
   /** Internal alarm deadline. Refreshing levels does not count as room activity. */
   nextLevelRefreshAt?: number;
+  /** Discord countdown only. A null tick pauses edits until the next room change. */
+  etaRefresh?: { revision: number; lastAt: number | null };
   /** Internal ClassicRank results for this room's world. Never carries identity or proof. */
   rankProfiles?: Array<{ ign: string; level: number | null; photoUrl: string | null }>;
   /** Public rotation nonce only. Neither a code nor a credential. */

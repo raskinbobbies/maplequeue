@@ -75,7 +75,7 @@ export function logImageFallback(
 
 export interface DiscordSyncHost extends DiscordPingHost {
   waitUntil(promise: Promise<unknown>): void;
-  saveState(state: RoomState): void;
+  saveState(state: RoomState, broadcast?: boolean): void;
   normalizeState(raw: RoomState): RoomState;
   getMessageAttachment(messageId: string): MessageAttachmentRow | null;
   saveMessageAttachment(
@@ -336,7 +336,8 @@ async function drainBoardEdits(
       continue;
     }
 
-    const snapshot = host.normalizeState(JSON.parse(entry.state_json) as RoomState);
+    const { clockOnly, ...raw } = JSON.parse(entry.state_json) as RoomState & { clockOnly?: boolean };
+    const snapshot = host.normalizeState(raw);
     const msgMeta = host.getMessageAttachment(entry.message_id);
     const lastRenderedRev =
       msgMeta?.rendered_visual_revision ?? snapshot.lastRenderedVisualRevision;
@@ -357,12 +358,14 @@ async function drainBoardEdits(
       isCurrentActiveBoard &&
       (host.isStickyBumpRequested() || stickyRepostRooms.has(entry.room_id));
     const recentlyActive = Date.now() - host.getLastBoardActivityAt() < STICKY_CHECK_THROTTLE_MS;
-    const checkLatest = isCurrentActiveBoard && !forceRepost && !recentlyActive;
+    // A timer edit should never bump the board past a conversation.
+    const timerEdit = clockOnly && !forceRepost;
+    const checkLatest = !timerEdit && isCurrentActiveBoard && !forceRepost && !recentlyActive;
 
     // Render when reposting fresh board, or when visual state advanced (or missing attachment)
     // Bump is an explicit ask for a fresh board, so it retries the image during the cooldown
     const bumped = isCurrentActiveBoard && host.isBumpImageRetryRequested();
-    const canRender = snapshot.status === "active" && (!imageOnCooldown || bumped);
+    const canRender = !timerEdit && snapshot.status === "active" && (!imageOnCooldown || bumped);
     const visualStale = snapshot.visualRevision > lastRenderedRev || !keepId || !keepFilename;
     const renderNow = canRender && (forceRepost || visualStale);
     const [latestMsgId, earlyFile] = await Promise.all([
@@ -433,7 +436,10 @@ async function drainBoardEdits(
         result: edited,
         uploadedFile,
         imageCooldown
-      } = await editWithImageFallback(host, entry, snapshot, payload, file, hasImagePayload);
+      } = timerEdit
+        // Never unarchive a thread or regenerate the map just to advance a clock.
+        ? { result: await host.discord.editChannelMessage(entry.channel_id, entry.message_id, payload) }
+        : await editWithImageFallback(host, entry, snapshot, payload, file, hasImagePayload);
       const finishedAt = Date.now();
       host.storage.transactionSync(() => {
         sql.exec(
@@ -474,7 +480,7 @@ async function drainBoardEdits(
           current.lastAttachmentId = nextAttId;
           current.lastAttachmentFilename = nextAttFilename;
           current.lastRenderedVisualRevision = nextRenderedRev;
-          host.saveState(current);
+          host.saveState(current, !timerEdit);
         }
       });
       // Only a check that saw the board at the bottom may restart the window: edits alone
@@ -484,7 +490,7 @@ async function drainBoardEdits(
       }
       skippedOnce.delete(entry.message_id);
     } catch (err) {
-      if (err instanceof DiscordApiError && err.status === 404) {
+      if (!timerEdit && err instanceof DiscordApiError && err.status === 404) {
         // Deleted inside the throttle window: redo with the check, which can repost it
         if (isCurrentActiveBoard && !forceRepost && recentlyActive) {
           host.setLastBoardActivityAt(0);
@@ -511,6 +517,13 @@ async function drainBoardEdits(
           entry.message_id,
           entry.revision
         );
+        if (timerEdit) {
+          const current = host.loadState();
+          if (current?.messageId === entry.message_id && current.revision === entry.revision) {
+            current.etaRefresh = { revision: current.revision, lastAt: null };
+            host.saveState(current, false);
+          }
+        }
         console.error("Permanent 4xx syncing board message:", err);
         continue;
       }

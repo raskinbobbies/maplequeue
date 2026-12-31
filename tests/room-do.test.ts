@@ -1623,8 +1623,54 @@ describe("MapRoomDO board image resilience", () => {
       roomDo as unknown as { tryRenderBoardImage: (s: RoomState) => Promise<unknown> },
       "tryRenderBoardImage"
     );
-    return { patches, posts, fail, keep, mock, editCh, join, bump, att, render };
+    return { patches, posts, fail, keep, mock, editCh, join, bump, att, render, roomDo };
   }
+
+  it("ticks linked leave times in place, then stops without extending the room", async () => {
+    const { patches, posts, mock, editCh, render, roomDo } = await setup();
+    const state = mock.getState()!;
+    state.spots[0]!.occupant = state.leader!;
+    state.spots[0]!.leavingAt = Date.now() + 66 * 60_000;
+    mock.setState(state);
+    await editCh();
+    const start = mock.getState()!;
+    const calls = vi.mocked(fetch);
+    calls.mockClear();
+    expect(mock.getAlarm()).toBe(Date.now() + 60_000);
+    vi.setSystemTime(mock.getAlarm()!);
+    await roomDo.alarm();
+    expect(calls).toHaveBeenCalledOnce();
+    expect(readRequestBodyText(calls.mock.calls[0]![1]?.body)).toContain("(~1h 5m)");
+    expect(patches.at(-1)).toMatchObject({ multipart: false, attachments: [{ id: "gal-1" }] });
+    expect(render).not.toHaveBeenCalled();
+    expect(posts).toHaveLength(1);
+    expect(mock.getState()).toMatchObject({
+      revision: start.revision, updatedAt: start.updatedAt, expiresAt: start.expiresAt
+    });
+    expect(mock.getAlarm()).toBe(Date.now() + 60_000);
+    vi.setSystemTime(state.spots[0]!.leavingAt! + 1000);
+    await roomDo.alarm();
+    expect(mock.getAlarm()).toBeGreaterThan(Date.now() + 60_000);
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(readRequestBodyText(calls.mock.calls[1]![1]?.body)).toContain(`(<t:${Math.floor(state.spots[0]!.leavingAt! / 1000)}:R>)`);
+  });
+
+  it("pauses a missing board's clock without closing the room, and resumes after a room change", async () => {
+    const { mock, roomDo, editCh, fail, posts } = await setup();
+    const state = mock.getState()!;
+    state.spots[0]!.occupant = state.leader!;
+    state.spots[0]!.leavingAt = Date.now() + 30 * 60_000;
+    mock.setState(state);
+    await editCh();
+    fail.patch.push(404);
+    vi.setSystemTime(mock.getAlarm()!);
+    await roomDo.alarm();
+    expect(posts).toHaveLength(1);
+    expect(mock.getState()?.status).toBe("active");
+    expect(mock.getAlarm()).toBeGreaterThan(Date.now() + 60_000);
+    await editCh();
+    expect(mock.getAlarm()).toBe(Date.now() + 60_000);
+  });
 
   it("uploads a fresh PNG when a kept attachment is rejected, with no cooldown", async () => {
     const { patches, fail, mock, editCh, att } = await setup();

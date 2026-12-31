@@ -558,8 +558,8 @@ describe("leaving ETA on Discord", () => {
 
   it("shows the countdown on the card and a short ETA in the queue picker", () => {
     const room = mustOk(setSpotEta(make(), 0, 25, "100000000000000001", false, NOW));
-    const card = JSON.stringify(buildBoardPayload(room).components);
-    expect(card).toContain(`<t:${NOW / 1000}:R> · leave time <t:${NOW / 1000 + 1500}:R>`);
+    const card = JSON.stringify(buildBoardPayload(room, {}, NOW).components);
+    expect(card).toContain(`<t:${NOW / 1000}:R> · leave time <t:${NOW / 1000 + 1500}:t> (~25m)`);
     const picker = (now: number) =>
       JSON.stringify(buildQueuePreferencePayload(room, "x", [], undefined, now).components);
     expect(picker(NOW)).toContain("Occupied by Lead · leaving in ~25m");
@@ -851,11 +851,21 @@ describe("board header est. opening", () => {
     const room = mustOk(setSpotEta(fullRoom(), 0, 30, "1", false, NOW));
     return mustOk(setSpotEta(room, 1, 10, "1", false, NOW));
   };
-  const header = (room: RoomState) => JSON.stringify(buildBoardPayload(room).components);
+  const header = (room: RoomState) => JSON.stringify(buildBoardPayload(room, {}, NOW).components);
   const opening = (minutes: number) => {
     const t = Math.floor((NOW + minutes * 60_000) / 1000);
-    return `**Full party** · est. opening <t:${t}:t> (<t:${t}:R>)`;
+    return `**Full party** · est. opening <t:${t}:t> (~${minutes}m)`;
   };
+
+  it("uses the same minute countdown for the opening and player until the ETA passes", () => {
+    const room = mustOk(setSpotEta(fullRoom(), 0, 66, "1", false, NOW));
+    const t = (NOW + 66 * 60_000) / 1000;
+    const board = (minutes: number) => JSON.stringify(buildBoardPayload(room, {}, NOW + minutes * 60_000).components);
+    expect(board(0)).toContain(`est. opening <t:${t}:t> (~1h 6m)`);
+    expect(board(0)).toContain(`leave time <t:${t}:t> (~1h 6m)`);
+    expect(board(1)).toContain(`leave time <t:${t}:t> (~1h 5m)`);
+    expect(board(67)).toContain(`leave time <t:${t}:t> (<t:${t}:R>)`);
+  });
 
   it("shows the earliest leave time on a full party", () => {
     expect(header(withEtas())).toContain(opening(10));
