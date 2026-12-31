@@ -372,7 +372,7 @@ export function buildEtaPanelPayload(
 
   const current =
     target.leavingAt != null
-      ? `Leave time <t:${Math.floor(target.leavingAt / 1000)}:R>`
+      ? `Leave time <t:${Math.floor(target.leavingAt / 1000)}:t>`
       : "No leave time set";
   return ephemeralPanel(
     `**Leaving in~ — Spot ${target.index + 1} · ${target.label}** (${formatBoardUser(target.occupant)})\n${current}`,
@@ -470,7 +470,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
   });
 
   const leaving =
-    seated?.leavingAt != null ? ` · leave time <t:${Math.floor(seated.leavingAt / 1000)}:R>` : "";
+    seated?.leavingAt != null ? ` · leave time <t:${Math.floor(seated.leavingAt / 1000)}:t>` : "";
   const alsoWaiting = offered
     ? ` · claiming **${offered.index + 1} · ${offered.label}**`
     : queuedIdx !== -1
@@ -493,7 +493,7 @@ export function buildLeaderRequestPayload(
 ): EphemeralPanel {
   const uid = actorUserId(actor);
   const seated = state.spots.find(s => s.occupant?.id === uid);
-  const time = seated ? `\nSet leave time for **${seated.label}**${seated.leavingAt ? ` · currently <t:${Math.floor(seated.leavingAt / 1000)}:R>` : ""}` : "";
+  const time = seated ? `\nSet leave time for **${seated.label}**${seated.leavingAt ? ` · currently <t:${Math.floor(seated.leavingAt / 1000)}:t>` : ""}` : "";
   const actionRow = (btn?: DiscordComponent): DiscordComponent[] => {
     if (forManager) return btn ? [{ type: 1, components: [btn] }] : [];
     const rows: DiscordComponent[] = [];

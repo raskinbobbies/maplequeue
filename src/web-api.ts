@@ -285,7 +285,7 @@ export function sanitizeRoomForWeb(state: RoomState): RoomState {
 export function sanitizeWebReply(reply: string, ...states: RoomState[]): string {
   // Browsers cannot render Discord timestamps
   reply = reply
-    ?.replace(/leaving <t:(\d+):R>/g, (_m, sec: string) =>
+    ?.replace(/leaving (?:at )?<t:(\d+):[tR]>/g, (_m, sec: string) =>
       formatLeavingIn(Number(sec) * 1000, Date.now())
     )
     .replace(/transfers <t:(\d+):R>/g, (_m, sec: string) =>

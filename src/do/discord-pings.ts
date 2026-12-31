@@ -434,7 +434,7 @@ export async function flushCoverPings(
       const timing = !spot.occupant
         ? " (open now)"
         : spot.leavingAt != null && spot.leavingAt > Date.now()
-          ? `, leaving <t:${Math.floor(spot.leavingAt / 1000)}:R>`
+          ? `, leaving at <t:${Math.floor(spot.leavingAt / 1000)}:t>`
           : "";
       const content = !spot.occupant
         ? `@here Need someone to cover ${spotTitle}${timing} at **${safeMap} (Ch. ${latest.ch})** (requested by ${safeRequester}).`

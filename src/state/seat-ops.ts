@@ -609,7 +609,7 @@ export function setSpotEta(
     state: next,
     visualChanged: false,
     reply: nextSpot.leavingAt
-      ? `Set leave time for ${who}: leaving <t:${Math.floor(nextSpot.leavingAt / 1000)}:R>.`
+      ? `Set leave time for ${who}: leaving at <t:${Math.floor(nextSpot.leavingAt / 1000)}:t>.`
       : `Cleared leave time for ${who}.`
   };
 }

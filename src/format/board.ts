@@ -30,20 +30,30 @@ function textLength(value: unknown): number {
 
 export function buildBoardPayload(
   state: RoomState,
-  opts: BoardPayloadOptions = {}
+  opts: BoardPayloadOptions = {},
+  now = Date.now()
 ): DiscordMessagePayload {
   let payload!: DiscordMessagePayload;
   for (const spotLimit of WAITER_LIMITS) {
-    payload = renderBoard(state, opts, spotLimit);
+    payload = renderBoard(state, opts, spotLimit, now);
     if (textLength(payload.components) <= MAX_BOARD_TEXT) break;
   }
   return payload;
 }
 
+// The room alarm refreshes future countdowns. Once due, Discord keeps elapsed
+// time live even when the room is idle and the alarm has stopped.
+function boardTime(at: number, now: number): string {
+  const seconds = Math.floor(at / 1000);
+  const remaining = at > now ? formatTrainDuration((at - now) / 60_000) : `<t:${seconds}:R>`;
+  return `<t:${seconds}:t> (${remaining})`;
+}
+
 function renderBoard(
   state: RoomState,
   opts: BoardPayloadOptions,
-  spotLimit: number
+  spotLimit: number,
+  now: number
 ): DiscordMessagePayload {
   const activeCount = state.spots.filter((s) => s.occupant !== null).length;
   const openCount = state.spots.length - activeCount;
@@ -63,10 +73,7 @@ function renderBoard(
     state.status === "active" && openCount === 0
       ? state.spots.flatMap((s) => (s.occupant && !s.pendingOffer && s.leavingAt != null ? [s.leavingAt] : []))
       : [];
-  const nextOpeningAt = leaveTimes.length ? Math.floor(Math.min(...leaveTimes) / 1000) : null;
-  // Discord keeps relative times live as estimates pass, even without a board edit.
-  const nextOpening =
-    nextOpeningAt != null ? ` · est. opening <t:${nextOpeningAt}:t> (<t:${nextOpeningAt}:R>)` : "";
+  const nextOpening = leaveTimes.length ? ` · est. opening ${boardTime(Math.min(...leaveTimes), now)}` : "";
   const containerChildren: DiscordComponent[] = [];
   const attachments: Array<{ id: string | number; filename?: string }> = [];
   if (opts.attachmentFilename) {
@@ -165,7 +172,7 @@ function renderBoard(
           : "";
       const leaving =
         spot.leavingAt != null && state.status === "active"
-          ? ` · leave time <t:${Math.floor(spot.leavingAt / 1000)}:R>`
+          ? ` · leave time ${boardTime(spot.leavingAt, now)}`
           : "";
       const seatedLine = `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}`;
       const offer = state.status === "active" ? spot.pendingOffer : null;
