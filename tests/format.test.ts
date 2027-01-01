@@ -94,7 +94,7 @@ describe("format and Discord limits", () => {
     expect(countComponents(payload.components)).toBeLessThanOrEqual(40);
     expect(countTextChars(payload.components)).toBeLessThanOrEqual(4000);
     expect(payload.attachments).toEqual([{ id: 0, filename: "map-r42.png" }]);
-    expect(JSON.stringify(payload.components)).toContain("<t:2:R>");
+    expect(JSON.stringify(payload.components)).toContain(" waiting");
     expect(JSON.stringify(payload.components)).toContain("Offer to ");
 
     // Offering a spot renders the 5-min pending offer + ✓ Claim Spot button
@@ -147,8 +147,8 @@ describe("format and Discord limits", () => {
     room = mustOk(joinQueue(room, { id: "2", name: "DiscordAimie", ign: "AimieIGN", avatar: null }, 1100));
 
     const boardJson = JSON.stringify(buildBoardPayload(room).components);
-    expect(boardJson).toContain("👑 Leader: **RaskinRobbi**");
-    expect(boardJson.indexOf("👑 Leader: **RaskinRobbi**")).toBeLessThan(boardJson.indexOf("**1 ·"));
+    expect(boardJson).toContain("👑 **RaskinRobbi**");
+    expect(boardJson.indexOf("👑 **RaskinRobbi**")).toBeLessThan(boardJson.indexOf("**1 ·"));
     expect(boardJson).toContain("**RaskinRobbi** 👑");
     expect(boardJson).toContain("**AimieIGN**");
     expect(boardJson).not.toContain("<@1>");
@@ -272,11 +272,11 @@ describe("format and Discord limits", () => {
     const choices = autocompletePresets("rotting");
     expect(choices[0]?.value).toBe("rotting2");
 
-    // Active occupied spots include seated relative timestamps; closed boards omit timers
+    // Active occupied spots include compact seated durations; closed boards omit timers
     const activeBoard = buildBoardPayload(room);
-    expect(JSON.stringify(activeBoard.components)).toContain("<t:1:R>");
+    expect(JSON.stringify(activeBoard.components)).toContain(" seated");
     const closedBoard = buildBoardPayload({ ...room, status: "closed" });
-    expect(JSON.stringify(closedBoard.components)).not.toContain(":R>");
+    expect(JSON.stringify(closedBoard.components)).not.toContain(" seated");
 
     // Launcher card & modals respect Discord V2 and title limits
     const launcher = buildLauncherPayload();
@@ -331,7 +331,7 @@ describe("spot notes on the board card", () => {
     const board = text(state);
     expect(board).toContain("\\n-# *Rec. Lv 55+*");
     expect(board).toContain("\\n-# *Cleric preferred*");
-    expect(board.match(/-# /g)).toHaveLength(2);
+    expect(board.match(/-# \*/g)).toHaveLength(2);
 
     const offered = mustOk(offerSpot(state, 1, "1", false, 3000));
     expect(text(offered)).toContain("-# *Cleric preferred*");
@@ -445,9 +445,9 @@ describe("unified board and Manage Players panel", () => {
     room = mustOk(joinQueue(room, u("100000000000000002", "Anyone"), 2000));
     room = mustOk(joinQueue(room, u("100000000000000003", "Picky"), 3000, [1]));
     room.spots[1]!.note = "Priest / HS spot";
-    const json = JSON.stringify(buildBoardPayload(room).components);
-    expect(json).toContain("Leader: <@100000000000000001>");
-    expect(json).toContain("> ↳ `#2` <@100000000000000003> · <t:3:R>");
+    const json = JSON.stringify(buildBoardPayload(room, {}, 123000).components);
+    expect(json).toContain("👑 <@100000000000000001>");
+    expect(json).toContain("> ↳ `#2` <@100000000000000003> · 2m waiting");
     expect(json).toContain("Offer to Anyone");
     expect(json.match(/<@100000000000000002>/g)).toHaveLength(8);
     expect(json).not.toContain("in-game");
@@ -562,7 +562,7 @@ describe("leaving ETA on Discord", () => {
   it("shows the countdown on the card and a short ETA in the queue picker", () => {
     const room = mustOk(setSpotEta(make(), 0, 25, "100000000000000001", false, NOW));
     const card = JSON.stringify(buildBoardPayload(room, {}, NOW).components);
-    expect(card).toContain(`<t:${NOW / 1000}:R> · leave time <t:${NOW / 1000 + 1500}:t> (~25m)`);
+    expect(card).toContain(`<1m seated\\n　🟠 Leaving <t:${NOW / 1000 + 1500}:t> · 25m left`);
     const picker = (now: number) =>
       JSON.stringify(buildQueuePreferencePayload(room, "x", [], undefined, now).components);
     expect(picker(NOW)).toContain("Occupied by Lead · leaving in ~25m");
@@ -834,7 +834,7 @@ describe("seated players who are also waiting", () => {
   });
 });
 
-describe("board header est. opening", () => {
+describe("compact board timers", () => {
   const NOW = 1_000_000;
   const fullRoom = () => {
     const preset = resolvePreset("pd3")!;
@@ -850,47 +850,28 @@ describe("board header est. opening", () => {
     }
     return room;
   };
-  const withEtas = () => {
-    const room = mustOk(setSpotEta(fullRoom(), 0, 30, "1", false, NOW));
-    return mustOk(setSpotEta(room, 1, 10, "1", false, NOW));
-  };
-  const header = (room: RoomState) => JSON.stringify(buildBoardPayload(room, {}, NOW).components);
-  const opening = (minutes: number) => {
-    const t = Math.floor((NOW + minutes * 60_000) / 1000);
-    return `**Full party** · est. opening <t:${t}:t> (~${minutes}m)`;
-  };
-
-  it("uses the same minute countdown for the opening and player until the ETA passes", () => {
-    const room = mustOk(setSpotEta(fullRoom(), 0, 66, "1", false, NOW));
+  it("keeps a single summary and separates local departures, overdue time and queue timing", () => {
+    let room = fullRoom();
+    room.spots[0]!.seatedAt = NOW - 20 * 3600_000;
+    room = mustOk(setSpotEta(room, 0, 66, "1", false, NOW));
+    room = mustOk(joinQueue(room, u("8", "P8"), NOW - 14 * 60_000, [0], 120, NOW + 120 * 60_000));
     const t = (NOW + 66 * 60_000) / 1000;
     const board = (minutes: number) => JSON.stringify(buildBoardPayload(room, {}, NOW + minutes * 60_000).components);
-    expect(board(0)).toContain(`est. opening <t:${t}:t> (~1h 6m)`);
-    expect(board(0)).toContain(`leave time <t:${t}:t> (~1h 6m)`);
-    expect(board(1)).toContain(`leave time <t:${t}:t> (~1h 5m)`);
-    expect(board(67)).toContain(`leave time <t:${t}:t> (<t:${t}:R>)`);
-  });
-
-  it("shows the earliest leave time on a full party", () => {
-    expect(header(withEtas())).toContain(opening(10));
-  });
-
-  it("skips spots that are already offered", () => {
-    const waiting = mustOk(joinQueue(mustOk(joinQueue(withEtas(), u("8", "P8"), NOW)), u("9", "P9"), NOW));
-    const once = mustOk(offerSpot(waiting, 1, "1", false, NOW, "9"));
-    expect(header(once)).toContain(opening(30));
-    const twice = mustOk(offerSpot(once, 0, "1", false, NOW, "8"));
-    expect(header(twice)).not.toContain("est. opening");
-  });
-
-  it("is omitted with an open spot, without ETAs, or once closed", () => {
-    const open = mustOk(leaveRoom(withEtas(), "3", NOW));
-    expect(header(open)).not.toContain("est. opening");
-    expect(header(fullRoom())).not.toContain("est. opening");
-    expect(header({ ...withEtas(), status: "closed" })).not.toContain("est. opening");
+    expect(board(0)).toContain("**5/5 Full** · 1 queued");
+    expect(board(0)).not.toContain("est. opening");
+    expect(board(0)).toContain(`20h seated\\n　🟠 Leaving <t:${t}:t> · 1h 6m left`);
+    expect(board(0)).toContain("14m waiting\\n> 　 Starts <t:8200:t> · ~2h training");
+    expect(board(1)).toContain(`Leaving <t:${t}:t> · 1h 5m left`);
+    expect(board(66)).toContain("Due now");
+    expect(board(95)).toContain("🔴 Over by 29m");
+    expect(board(95)).not.toContain("Leaving");
+    expect(board(120)).toContain("Ready now");
+    const closed = JSON.stringify(buildBoardPayload({ ...room, status: "closed" }).components);
+    expect(closed).not.toMatch(/seated|waiting|Starts|Leaving|Over by/);
   });
 });
 
-describe("board header Web room link", () => {
+describe("board footer Web room link", () => {
   const room = (webCode?: string | null): RoomState => {
     const preset = resolvePreset("pd3")!;
     const base = createRoom({
@@ -899,24 +880,26 @@ describe("board header Web room link", () => {
     });
     return { ...base, webCode };
   };
-  const link = "Share room · <https://maplelounge.app/#queue/BCDFGH>";
+  const link = "[Share room](<https://maplelounge.app/#queue/BCDFGH>)";
 
-  it("places the shareable link directly under the map title on active and closed boards", () => {
+  it("keeps the shareable link in the footer on active and closed boards", () => {
     for (const state of [room("BCDFGH"), { ...room("BCDFGH"), status: "closed" as const }]) {
       const children = buildBoardPayload(state, { attachmentFilename: "map-r1.png" }).components[0]!
         .components as DiscordComponent[];
       expect(children[0]!.type).toBe(12); // MediaGallery at top
       expect(children[1]!.type).toBe(14); // Separator below image
       const info = children[2]!.content as string;
-      expect(info).toContain(`## Perilous Descent III · Ch. 1 · Windia\n${link}\n`);
-      expect(info).toContain("👑 Leader:");
+      expect(info).toContain("## Perilous Descent III · Ch. 1 · Windia\n👑");
+      expect(info).not.toContain("https://");
+      expect(JSON.stringify(children)).toContain(link);
     }
   });
 
   it("omits a leading separator on text-only boards without an image", () => {
     const children = buildBoardPayload(room("BCDFGH")).components[0]!.components as DiscordComponent[];
     expect(children[0]!.type).toBe(10);
-    expect(children[0]!.content as string).toContain(`## Perilous Descent III · Ch. 1 · Windia\n${link}\n`);
+    expect(children[0]!.content as string).toContain("## Perilous Descent III · Ch. 1 · Windia\n👑");
+    expect(JSON.stringify(children)).toContain(link);
   });
 
   it("omits the link on boards without a code", () => {
@@ -961,8 +944,10 @@ describe("optional queue training duration on Discord", () => {
     const board = JSON.stringify(buildBoardPayload(queued).components);
     expect(board).toContain("~2h");
     queued.queue[0]!.availableAt = 92_000;
-    expect(JSON.stringify(buildBoardPayload(queued, {}, 5_000).components)).toContain("From <t:92:f>");
+    expect(JSON.stringify(buildBoardPayload(queued, {}, 5_000).components)).toContain("Starts <t:92:t>");
     expect(JSON.stringify(buildBoardPayload(queued, {}, 92_000).components)).toContain("Ready now");
+    queued.queue[0]!.availableAt = 13 * 3600_000;
+    expect(JSON.stringify(buildBoardPayload(queued, {}, 5_000).components)).toContain("Starts <t:46800:f>");
   });
 
   it("shows Offer to Waiter on occupied spots when eligible waiters exist and stays within Discord limits", () => {

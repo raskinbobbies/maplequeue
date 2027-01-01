@@ -41,12 +41,21 @@ export function buildBoardPayload(
   return payload;
 }
 
-// The room alarm refreshes future countdowns. Once due, Discord keeps elapsed
-// time live even when the room is idle and the alarm has stopped.
-function boardTime(at: number, now: number): string {
-  const seconds = Math.floor(at / 1000);
-  const remaining = at > now ? formatTrainDuration((at - now) / 60_000) : `<t:${seconds}:R>`;
-  return `<t:${seconds}:t> (${remaining})`;
+// Discord renders wall times in each viewer's zone. The room clock refreshes
+// the elapsed durations, which Discord's relative timestamps round to hours.
+function localClock(at: number, now: number): string {
+  return `<t:${Math.floor(at / 1000)}:${at - now > 12 * 3600_000 ? "f" : "t"}>`;
+}
+
+function elapsed(ms: number): string {
+  return ms < 60_000 ? "<1m" : formatTrainDuration(Math.floor(ms / 60_000)).slice(1);
+}
+
+function departure(at: number, now: number): string {
+  if (at < now) return `🔴 Over by ${elapsed(now - at)}`;
+  if (at === now) return "🟠 Due now";
+  const left = formatTrainDuration(Math.ceil((at - now) / 60_000)).slice(1);
+  return `🟠 Leaving ${localClock(at, now)} · ${left} left`;
 }
 
 function renderBoard(
@@ -57,23 +66,14 @@ function renderBoard(
 ): DiscordMessagePayload {
   const activeCount = state.spots.filter((s) => s.occupant !== null).length;
   const openCount = state.spots.length - activeCount;
-  const statusTag =
-    state.status === "closed"
-      ? "Closed"
-      : openCount > 0
-        ? `${openCount} open`
-        : "Full party";
+  const capacity = `${activeCount}/${state.spots.length}`;
+  const statusTag = state.status === "closed" ? "Closed"
+    : openCount > 0 ? `${capacity} active · ${openCount} open` : `${capacity} Full`;
   const leaderDisplay = formatLeaderHeader(state);
   const claim = state.status === "active" ? state.pendingLeaderClaim : null;
   const claimLine = claim
     ? `\n⏳ **${claim.requester.ign || claim.requester.name}** requested Leadership — transfers <t:${Math.floor(claim.expiresAt / 1000)}:R> unless Leader clicks **Keep Leader**.`
     : "";
-  // A spot already offered to someone isn't an opening for anyone else
-  const leaveTimes =
-    state.status === "active" && openCount === 0
-      ? state.spots.flatMap((s) => (s.occupant && !s.pendingOffer && s.leavingAt != null ? [s.leavingAt] : []))
-      : [];
-  const nextOpening = leaveTimes.length ? ` · est. opening ${boardTime(Math.min(...leaveTimes), now)}` : "";
   const containerChildren: DiscordComponent[] = [];
   const attachments: Array<{ id: string | number; filename?: string }> = [];
   if (opts.attachmentFilename) {
@@ -112,12 +112,9 @@ function renderBoard(
     containerChildren.push({ type: 14, divider: true, spacing: 1 }); // Separator
   }
 
-  // Angle brackets stop Discord from unfurling a link preview
   const boardInfo = [
     `## ${state.mapName} · Ch. ${state.ch} · ${state.world}`,
-    ...(state.webCode ? [`Share room · <${buildWebRoomUrl(state.webCode)}>`] : []),
-    `${activeCount}/${state.spots.length} active · **${statusTag}**${nextOpening}`,
-    `👑 Leader: ${leaderDisplay}`
+    `👑 ${state.leaderId ? leaderDisplay : "No leader"} · **${statusTag}** · ${state.queue.length} queued`
   ];
   if (claimLine) boardInfo.push(claimLine.trimStart());
   let occupiedBuffer: string[] = [boardInfo.join("\n")];
@@ -143,19 +140,21 @@ function renderBoard(
   });
 
   const waiterLine = (rank: number, entry: RoomState["queue"][number]): string => {
-    const start = entry.availableAt && state.status === "active"
-      ? entry.availableAt > now ? ` · From <t:${Math.floor(entry.availableAt / 1000)}:f>` : " · Ready now"
-      : "";
-    const train = entry.trainMinutes ? ` · ${formatTrainDuration(entry.trainMinutes)}` : "";
-    const since =
-      state.status === "active" ? ` · <t:${Math.floor(entry.joinedAt / 1000)}:R>` : "";
-    return `\`#${rank}\` ${formatBoardUser(entry.user)}${start}${train}${since}`;
+    const active = state.status === "active";
+    const since = active ? ` · ${elapsed(now - entry.joinedAt)} waiting` : "";
+    const any = entry.preferredSpots?.length ? "" : " · Any";
+    const details = [];
+    if (active && entry.availableAt) {
+      details.push(entry.availableAt > now ? `Starts ${localClock(entry.availableAt, now)}` : "Ready now");
+    }
+    if (entry.trainMinutes) details.push(`${formatTrainDuration(entry.trainMinutes)} training`);
+    const timing = details.length ? `\n> 　 ${details.join(" · ")}` : "";
+    return `> ↳ \`#${rank}\` ${formatBoardUser(entry.user)}${since}${any}${timing}`;
   };
   for (const spot of state.spots) {
     const waiters = eligible(spot);
     const first = firstReadyWaiter(state, spot.index, now)?.user;
-    const lines = waiters.slice(0, spotLimit).map((entry, i) =>
-      `> ↳ ${waiterLine(i + 1, entry)}${entry.preferredSpots?.length ? "" : " · Any"}`);
+    const lines = waiters.slice(0, spotLimit).map((entry, i) => waiterLine(i + 1, entry));
     if (waiters.length > spotLimit) lines.push(`> ↳ _+${waiters.length - spotLimit} waiting_`);
     const queueLine = lines.join("\n");
     const directSeat = first && !spot.occupant && isGuestUserId(first.id) &&
@@ -171,11 +170,11 @@ function renderBoard(
       const crown = isLeaderPlayer(state, spot.occupant) ? " 👑" : "";
       const since =
         spot.seatedAt !== null && state.status === "active"
-          ? ` · <t:${Math.floor(spot.seatedAt / 1000)}:R>`
+          ? ` · ${elapsed(now - spot.seatedAt)} seated`
           : "";
       const leaving =
         spot.leavingAt != null && state.status === "active"
-          ? ` · leave time ${boardTime(spot.leavingAt, now)}`
+          ? `\n　${departure(spot.leavingAt, now)}`
           : "";
       const seatedLine = `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}`;
       const offer = state.status === "active" ? spot.pendingOffer : null;
@@ -235,13 +234,8 @@ function renderBoard(
     containerChildren.push({ type: 14, divider: true, spacing: 1 });
   }
 
-  const summaryText =
-    state.queue.length > 0
-      ? `**Queued (${state.queue.length})** · ranks by platform · _Unofficial fan tool · Data & avatars by [ClassicRank](<https://classicrank.com>)_`
-      : state.status === "active"
-        ? "_No one queued — click + Join Queue below · Data & avatars by [ClassicRank](<https://classicrank.com>)_"
-        : "_None_";
-  const footerText = summaryText;
+  const roomLink = state.webCode ? `[Share room](<${buildWebRoomUrl(state.webCode)}>) · ` : "";
+  const footerText = `-# ${roomLink}Unofficial · Data & avatars by [ClassicRank](<https://classicrank.com>)`;
 
   containerChildren.push({
     type: 10,
