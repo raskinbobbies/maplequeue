@@ -14,6 +14,7 @@ import {
   bumpRevision,
   cloneState,
   normalizePreferredSpots,
+  offerExpired,
   recordSpotStint,
   visibleQueueSignature,
   type MutationError,
@@ -270,7 +271,7 @@ export function updateQueuePreference(
     // If the Leader offered this player a spot while the train-time selector was open, save trainMinutes on the offer
     if (preferredSpots === undefined && trainMinutes !== undefined) {
       const offerIdx = state.spots.findIndex(
-        (s) => s.pendingOffer?.user.id === userId && now < s.pendingOffer.expiresAt
+        (s) => s.pendingOffer?.user.id === userId && !offerExpired(s.pendingOffer, now)
       );
       if (offerIdx !== -1) {
         const next = cloneState(state);
@@ -724,7 +725,7 @@ export function addGuestPlayer(
         error: `**${dest.index + 1} · ${dest.label}** is already occupied by ${formatUserMention(replaced)}.`
       };
     }
-    if (dest.pendingOffer && now < dest.pendingOffer.expiresAt) {
+    if (dest.pendingOffer && !offerExpired(dest.pendingOffer, now)) {
       return {
         ok: false,
         error: `**${dest.index + 1} · ${dest.label}** has a pending offer for ${formatUserMention(dest.pendingOffer.user)}.`

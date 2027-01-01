@@ -1,4 +1,3 @@
-import { firstReadyWaiter } from "./shared.ts";
 import { isGuestUserId, sanitizeLabel } from "../discord-security.ts";
 import {
   COVER_REQUEST_COOLDOWN_MS,
@@ -22,6 +21,8 @@ import {
 import {
   bumpRevision,
   cloneState,
+  firstReadyWaiter,
+  offerExpired,
   recordSpotStint,
   visibleQueueSignature,
   type StateOutcome
@@ -57,7 +58,7 @@ export function expirePendingOffers(state: RoomState, now: number): RoomState | 
   if (state.status !== "active") return null;
   let expiredAny = false;
   for (const spot of state.spots) {
-    if (spot.pendingOffer && now >= spot.pendingOffer.expiresAt) {
+    if (spot.pendingOffer && offerExpired(spot.pendingOffer, now)) {
       expiredAny = true;
       break;
     }
@@ -65,7 +66,7 @@ export function expirePendingOffers(state: RoomState, now: number): RoomState | 
   if (!expiredAny) return null;
   const next = cloneState(state);
   for (const spot of next.spots) {
-    if (spot.pendingOffer && now >= spot.pendingOffer.expiresAt) {
+    if (spot.pendingOffer && offerExpired(spot.pendingOffer, now)) {
       const expiredUserId = spot.pendingOffer.user.id;
       spot.pendingOffer = null;
       dropAbsentClaim(next, expiredUserId);
@@ -97,7 +98,7 @@ export function offerSpot(
   if (spot.occupant && !targetUserId && !allowOccupied) {
     return { ok: false, error: `**${spot.index + 1} · ${spot.label}** is already taken.` };
   }
-  if (spot.pendingOffer && now < spot.pendingOffer.expiresAt) {
+  if (spot.pendingOffer && !offerExpired(spot.pendingOffer, now)) {
     return {
       ok: false,
       error: `**${spot.index + 1} · ${spot.label}** is already offered to ${formatUserMention(spot.pendingOffer.user)}.`
@@ -150,7 +151,7 @@ export function offerSpot(
     };
   }
 
-  const expiresAt = now + OFFER_TTL_MS;
+  const expiresAt = isGuestUserId(entry.user.id) ? null : now + OFFER_TTL_MS;
   nextSpot.pendingOffer = {
     user: entry.user,
     offeredAt: now,
@@ -163,8 +164,8 @@ export function offerSpot(
     ok: true,
     state: next,
     visualChanged: true,
-    reply: `Offered **${nextSpot.index + 1} · ${nextSpot.label}** to ${formatUserMention(entry.user)} (5 min to claim).${
-      isGuestUserId(entry.user.id) ? " They're in-game only — click **✓ Claim Spot** for them." : ""
+    reply: `Offered **${nextSpot.index + 1} · ${nextSpot.label}** to ${formatUserMention(entry.user)}${
+      expiresAt === null ? ". No expiry. Click **✓ Claim Spot** for them when ready." : " (5 min to claim)."
     }`,
     promoted: {
       user: entry.user,
@@ -196,7 +197,7 @@ export function claimSpot(
         : `No active spot offer on **${spot.index + 1} · ${spot.label}**.`
     };
   }
-  if (now >= offer.expiresAt) {
+  if (offerExpired(offer, now)) {
     return { ok: false, error: "That spot offer has expired." };
   }
 
@@ -293,7 +294,7 @@ export function seatOrMoveUser(
     if (fromSpot.index === dest.index) {
       return { ok: false, error: `That player is already on **${dest.index + 1} · ${dest.label}**.` };
     }
-    if (dest.pendingOffer && dest.pendingOffer.user.id !== targetUserId && now < dest.pendingOffer.expiresAt) {
+    if (dest.pendingOffer && dest.pendingOffer.user.id !== targetUserId && !offerExpired(dest.pendingOffer, now)) {
       return {
         ok: false,
         error: `**${dest.index + 1} · ${dest.label}** has a pending offer for ${formatUserMention(dest.pendingOffer.user)}. Remove it first.`
@@ -306,7 +307,7 @@ export function seatOrMoveUser(
       displaced &&
       fromSpot.pendingOffer &&
       fromSpot.pendingOffer.user.id !== displaced.id &&
-      now < fromSpot.pendingOffer.expiresAt
+      !offerExpired(fromSpot.pendingOffer, now)
     ) {
       return {
         ok: false,
@@ -364,7 +365,7 @@ export function seatOrMoveUser(
   const qIdx = next.queue.findIndex((q) => q.user.id === targetUserId);
   const targetUser = offerRow?.pendingOffer?.user ?? next.queue[qIdx]?.user;
   if (!targetUser) return { ok: false, error: "That player is no longer in this room." };
-  if (dest.index !== offerRow?.index && dest.pendingOffer && now < dest.pendingOffer.expiresAt) {
+  if (dest.index !== offerRow?.index && dest.pendingOffer && !offerExpired(dest.pendingOffer, now)) {
     return {
       ok: false,
       error: `**${dest.index + 1} · ${dest.label}** already has a pending offer for ${formatUserMention(dest.pendingOffer.user)}.`

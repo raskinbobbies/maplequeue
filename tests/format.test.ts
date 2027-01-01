@@ -513,6 +513,21 @@ describe("unified board and Manage Players panel", () => {
     expect(text).not.toContain("****");
   });
 
+  it("shows no expiry for manual guest offers before and after a seat opens", () => {
+    const lead = "100000000000000001";
+    const guest = u("guest_oak", "Oak");
+    let room = mustOk(addGuestPlayer(seatCreator(room8()), guest, null, lead, false, 2000));
+    expect(JSON.stringify(buildPlayerPanelPayload(room, guest.id))).toContain("no expiry");
+    room = mustOk(offerSpot(room, 0, lead, false, 3000, guest.id));
+    expect(serializeRoomForWeb(room).spots[0]?.pendingOffer?.expiresAt).toBeNull();
+    for (const state of [room, mustOk(leaveRoom(room, lead, 4000, "seat"))]) {
+      const board = JSON.stringify(buildBoardPayload(state).components);
+      expect(board).toContain("No expiry");
+      expect(board).toContain("✓ Claim Spot");
+      expect(board).not.toContain("expires <t:");
+    }
+  });
+
   it("lets Manage Players offer an occupied spot and cancel only the offer", () => {
     let room = mustOk(joinQueue(seatCreator(room8()), u("100000000000000002", "Waiter"), 2000));
     const waiting = JSON.stringify(buildPlayerPanelPayload(room, "100000000000000002")!.components);

@@ -37,7 +37,8 @@ export interface PendingOffer {
   offeredAt: number;
   /** Restore if an early offer is returned to the queue. */
   availableAt?: number;
-  expiresAt: number;
+  /** Offers to manually added guests stay open until resolved. */
+  expiresAt: number | null;
   /** Optional planned training duration carried from the queue entry (minutes). */
   trainMinutes?: number | null;
 }

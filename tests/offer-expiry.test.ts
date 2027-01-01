@@ -22,6 +22,7 @@ interface Notice {
 
 describe("MapRoomDO spot offer expiry", () => {
   let notices: Notice[];
+  let promotions: Notice[];
   let deletes: string[];
   let noticeStatus: number;
   let noticeAttempts: number;
@@ -34,6 +35,7 @@ describe("MapRoomDO spot offer expiry", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(T0);
     notices = [];
+    promotions = [];
     deletes = [];
     noticeStatus = 200;
     noticeAttempts = 0;
@@ -67,6 +69,7 @@ describe("MapRoomDO spot offer expiry", () => {
             notices.push(body);
             return Response.json({ id: `notice-${notices.length}` });
           }
+          if (typeof body.content === "string") promotions.push(body);
         }
         return Response.json(url.includes("?limit=1") ? [] : { id: "msg" });
       })
@@ -88,7 +91,8 @@ describe("MapRoomDO spot offer expiry", () => {
     db.state.waitUntil = (p: Promise<unknown>) => {
       background.push(p);
     };
-    const room = new MapRoomDO(db.state, { DISCORD_BOT_TOKEN: "t" } as unknown as Env);
+    const env = { DISCORD_BOT_TOKEN: "t" } as unknown as Env;
+    const room = new MapRoomDO(db.state, env);
     const flush = async () => {
       while (background.length) await Promise.all(background.splice(0));
     };
@@ -128,7 +132,7 @@ describe("MapRoomDO spot offer expiry", () => {
     await command({ type: "fill", spotIndex: 1, targetUserId: OFFERED, actor: leader, isMod: false });
 
     const rows = (table: string) => db.sql.exec(`SELECT * FROM ${table}`).toArray();
-    return { db, room, alarms, flush, post, command, state, rows, leader };
+    return { db, room, alarms, flush, post, command, state, rows, leader, env };
   }
 
   it("keeps the spot open, pings a Discord Leader once on alarm, and deletes the ping later", async () => {
@@ -161,6 +165,48 @@ describe("MapRoomDO spot offer expiry", () => {
     await flush();
     expect(deletes).toContain("notice-1");
     expect(rows("pending_deletes")).toEqual([]);
+  });
+
+  it("keeps a guest reservation through alarms and lets the leader claim it later", async () => {
+    const { room, command, state, rows, flush, leader } = await setup();
+    await command({ type: "claim", spotIndex: 1, actor: leader, isMod: false });
+    const guest = { id: "guest_oak", ign: "Oak", name: "Oak", avatar: null };
+    await command({ type: "add_guest", actorId: leader.id, isMod: false, guest, spotIndex: null, trainMinutes: 90 });
+    await command({ type: "fill", actor: leader, isMod: false, spotIndex: 1, allowOccupied: true });
+    const ping = promotions.find(body => body.content.includes("No expiry"));
+    expect(ping?.content).toContain("Oak");
+    expect(ping?.content).not.toContain("You're on");
+    vi.setSystemTime(EXPIRY + 600_000);
+    await room.alarm();
+    await flush();
+    const spot = (await state()).spots[1]!;
+    expect(spot.occupant?.id).toBe(OFFERED);
+    expect(spot.pendingOffer?.expiresAt).toBeNull();
+    expect(notices).toEqual([]);
+    expect(rows("pending_expiry_pings")).toEqual([]);
+    await command({ type: "claim", actor: leader, isMod: false, spotIndex: 1 });
+    const seated = (await state()).spots[1]!;
+    expect(seated.occupant?.id).toBe(guest.id);
+    expect(seated.leavingAt).toBe(Date.now() + 90 * 60_000);
+  });
+
+  it.each([OFFERED, null])("keeps web self-signups timed and tags only a matching server profile (%s)", async userId => {
+    const { command, state, leader, env } = await setup();
+    const lookup = vi.fn(async () => Response.json({ userId }));
+    env.MAP_ROOMS = {
+      idFromName: (name: string) => name,
+      get: (name: string) => name === "g1:profiles" ? { fetch: lookup } : { fetch: async () => Response.json({ claimed: true }) }
+    } as unknown as Env["MAP_ROOMS"];
+    promotions = [];
+    const actor = { id: "web_oak", ign: "Oak", name: "Oak", avatar: null };
+    await command({ type: "join", actor });
+    expect(promotions).toEqual([]);
+    await command({ type: "fill", actor: leader, isMod: false, spotIndex: 0, targetUserId: actor.id });
+    expect((await state()).spots[0]!.pendingOffer?.expiresAt).toBe(EXPIRY);
+    expect(lookup).toHaveBeenCalledWith("https://room.internal/profile-by-ign?ign=Oak&world=Windia");
+    expect(promotions).toHaveLength(1);
+    expect(promotions[0]!.content).toContain(userId ? `<@${userId}>` : "**Oak**");
+    expect(promotions[0]!.allowed_mentions.users ?? []).toEqual(userId ? [userId] : []);
   });
 
   it("sends the ping when a read finds the expired offer before the alarm does", async () => {

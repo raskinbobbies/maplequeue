@@ -20,6 +20,10 @@ import {
 const MAX_BOARD_TEXT = 4000;
 const WAITER_LIMITS = [3, 2, 1, 0];
 
+function offerDeadline(expiresAt: number | null): string {
+  return expiresAt === null ? "No expiry" : `expires <t:${Math.floor(expiresAt / 1000)}:R>`;
+}
+
 function textLength(value: unknown): number {
   if (Array.isArray(value)) return value.reduce<number>((n, v) => n + textLength(v), 0);
   if (!value || typeof value !== "object") return 0;
@@ -184,7 +188,7 @@ function renderBoard(
         containerChildren.push(
           claimSection(
             spot.index,
-            `${seatedLine}\n↳ ⏳ Offered to ${formatBoardUser(offer.user)} · expires <t:${Math.floor(offer.expiresAt / 1000)}:R>${rest}`
+            `${seatedLine}\n↳ ⏳ Offered to ${formatBoardUser(offer.user)} · ${offerDeadline(offer.expiresAt)}${rest}`
           )
         );
       } else if (state.status === "active" && nextButton) {
@@ -202,7 +206,7 @@ function renderBoard(
       containerChildren.push(
         claimSection(
           spot.index,
-          `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · expires <t:${Math.floor(spot.pendingOffer.expiresAt / 1000)}:R>` +
+          `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · ${offerDeadline(spot.pendingOffer.expiresAt)}` +
             noteLine +
             (queueLine ? `\n${queueLine}` : "")
         )
@@ -421,7 +425,7 @@ export function buildDiscordHelpText(): string {
     "**Join a queue**",
     "1. Click **+ Join Queue**. Enter your IGN if prompted and choose your platforms or Any.",
     "2. Set an optional **start time** to keep your rank while Offer Next skips you until then. Edit it in **Party Tools**. Ranks are per platform.",
-    "3. Click **✓ Claim Spot** within **5 minutes** of an offer. If it expires, rejoin at the back.",
+    "3. If you joined yourself, click **✓ Claim Spot** within **5 minutes** or rejoin at the back. Offers to manually added guests have no expiry.",
     "Use **Open in Web** to sign in privately. Share only the public room link.",
     "",
     "**Verify your IGN (optional)**",
