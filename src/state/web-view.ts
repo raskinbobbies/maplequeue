@@ -128,6 +128,7 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
             user: sanitizeWebUser(state, s.pendingOffer.user),
             offeredAt: s.pendingOffer.offeredAt,
             expiresAt: s.pendingOffer.expiresAt,
+            ...(s.pendingOffer.availableAt ? { availableAt: s.pendingOffer.availableAt } : {}),
             ...(s.pendingOffer.trainMinutes ? { trainMinutes: s.pendingOffer.trainMinutes } : {})
           }
         : null
@@ -135,6 +136,7 @@ export function serializeRoomForWeb(state: RoomState): RoomState {
     queue: state.queue.map((q) => ({
       user: sanitizeWebUser(state, q.user),
       joinedAt: q.joinedAt,
+      ...(q.availableAt ? { availableAt: q.availableAt } : {}),
       ...(q.preferredSpots && q.preferredSpots.length > 0
         ? { preferredSpots: [...q.preferredSpots] }
         : {}),

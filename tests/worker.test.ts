@@ -1511,7 +1511,8 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     const { press, state } = await setup();
     const old = (await state()).publicAliases!["u2"]!;
     const choice = await press("join");
-    expect(JSON.stringify(choice.data.components)).toContain("join_pick");
+    expect(choice).toMatchObject({ type: 9, data: { custom_id: "mq:w_abcd1234:join_pick" } });
+    expect(JSON.stringify(choice.data.components)).toContain("When can you start?");
     expect(JSON.stringify(choice.data.components)).not.toContain('"default":true');
     await press("join_pick", ["any", "1"]);
     expect((await state()).queue).toHaveLength(1);
@@ -1544,6 +1545,94 @@ describe("Manage Players panel and + Add queueing against a real room", () => {
     expect(JSON.stringify(confirm.data)).toContain("ping_cover:1");
     expect(JSON.stringify(confirm.data)).toContain("Ping @here");
     expect((await state()).spots[1]!.coverRequestedAt).toBeFalsy();
+  });
+
+  it("submits Discord platform and start delay together and rejects a stale manual offer", async () => {
+    const { send, state, press } = await setup();
+    const now = Date.now();
+    const reply = await send(5, {
+      custom_id: "mq:w_abcd1234:join_pick",
+      components: [
+        { type: 18, component: { type: 3, custom_id: "platforms", values: ["1"] } },
+        { type: 18, component: { type: 3, custom_id: "start", values: ["30"] } }
+      ]
+    });
+    expect(reply.type).toBe(4);
+    const room = await state();
+    expect(room.queue[1]).toMatchObject({ preferredSpots: [1] });
+    expect(room.queue[1]?.availableAt).toBeGreaterThanOrEqual(now + 30 * 60_000);
+    const id = room.publicAliases!["u1"]!;
+    expect((await press(`mp_hand:${id}`, ["1"])).data.content).toContain("starts later");
+    await press(`mp_hand:${id}`, ["early_1"]);
+    expect((await state()).spots[1]?.pendingOffer?.user.id).toBe("u1");
+  });
+
+  it("reports the saved timing when adding a platform to a real player", async () => {
+    const { press, send, state } = await setup();
+    await press("qpref", ["0"], "u2");
+    const response = await send(5, {
+      custom_id: "mq:w_abcd1234:addign_modal",
+      components: [
+        { type: 18, component: { type: 4, custom_id: "ign", value: "Aimie" } },
+        { type: 18, component: { type: 4, custom_id: "spot", value: "q2" } },
+        { type: 18, component: { type: 3, custom_id: "start", values: ["15"] } }
+      ]
+    });
+    expect(response.data.content).toContain("existing availability was kept");
+    expect(response.data.content).not.toContain("Available from");
+    expect((await state()).queue[0]?.availableAt).toBeUndefined();
+  });
+
+  it("queues a guest with a later start even if the requested spot is open", async () => {
+    const { send, state, press } = await setup();
+    const now = Date.now();
+    await send(5, {
+      custom_id: "mq:w_abcd1234:addign_modal",
+      components: [
+        { type: 18, component: { type: 4, custom_id: "ign", value: "Later" } },
+        { type: 18, component: { type: 4, custom_id: "spot", value: "2" } },
+        { type: 18, component: { type: 3, custom_id: "start", values: ["15"] } }
+      ]
+    });
+    const room = await state();
+    expect(room.spots[1]?.occupant).toBeNull();
+    expect(room.queue[1]).toMatchObject({ preferredSpots: [1], user: { ign: "Later" } });
+    expect(room.queue[1]!.availableAt).toBeGreaterThanOrEqual(now + 15 * 60_000);
+    expect(JSON.stringify((await press("mp_start:guest_later")).data)).toContain("mp_delay");
+    await press("mp_delay:guest_later", ["now"]);
+    expect((await state()).queue[1]?.availableAt).toBeUndefined();
+  });
+
+  it("rejects a stale next-player offer when a higher ranked waiter becomes ready again", async () => {
+    const { press, state } = await setup();
+    await press("join_pick", ["1"]);
+    await press("qstart", ["15"], "u2");
+    const next = (await state()).publicAliases!["u1"]!;
+    await press("qstart", ["now"], "u2");
+    expect((await press(`fill_named:1_${next}`)).data.content).toContain("queue changed");
+    expect((await state()).spots[1]!.pendingOffer).toBeNull();
+    await press("qstart", ["15"], "u2");
+    await press(`fill_named:1_${next}`);
+    expect((await state()).spots[1]!.pendingOffer?.user.id).toBe("u1");
+    expect((await state()).queue[0]?.user.id).toBe("u2");
+  });
+
+  it("saves and clears a start time on the player's own queue entry without losing rank", async () => {
+    const { press, state } = await setup();
+    await press("join_pick", ["1"]);
+    const before = (await state()).queue;
+    const start = Date.now();
+    const result = await press("qstart", ["30"]);
+    expect(result.data.content).toContain("Available from <t:");
+    const after = (await state()).queue;
+    expect(after[0]).toEqual(before[0]);
+    expect(after[1]).toMatchObject(before[1]!);
+    expect(after[1]!.availableAt).toBeGreaterThanOrEqual(start + 30 * 60_000);
+    expect(after[1]!.availableAt).toBeLessThanOrEqual(Date.now() + 30 * 60_000);
+    await press("qstart", ["-1"]);
+    expect((await state()).queue).toEqual(after);
+    await press("qstart", ["now"]);
+    expect((await state()).queue).toEqual(before);
   });
 
   it("lets a seated player queue elsewhere and asks before Leave drops the seat", async () => {

@@ -36,6 +36,7 @@ import { canManageRoom } from "./state.ts";
 import {
   MAX_CHANNEL,
   TRAIN_DURATION_PRESETS,
+  START_DELAY_PRESETS,
   type DiscordInteraction,
   type Env,
   type RoomState,
@@ -69,6 +70,11 @@ function parseGuestSpotInput(
   };
 }
 
+export function modalDelay(interaction: DiscordInteraction): number | null {
+  const raw = interaction.data?.components?.find(row => row.component?.custom_id === "start")?.component?.values?.[0];
+  return raw ? START_DELAY_PRESETS.find(minutes => String(minutes) === raw) ?? null : 0;
+}
+
 export async function handleModalSubmit(
   interaction: DiscordInteraction,
   env: Env,
@@ -86,6 +92,8 @@ export async function handleModalSubmit(
   }
 
   if (parsed.roomId === "launcher" && parsed.action === "ign_modal") {
+    const delay = modalDelay(interaction);
+    if (delay === null) return ephemeralReply("Choose a listed start time or leave it blank.");
     const rawIgn = extractModalField(interaction, "ign").trim();
     const target = parsed.arg ? await fetchRoomState(getRoomStubForId(env, interaction.guild_id, interaction.channel_id, parsed.arg)) : null;
     if (parsed.arg && (!target || target.roomId !== parsed.arg || target.status !== "active")) return ephemeralReply("This queue has ended.");
@@ -121,6 +129,7 @@ export async function handleModalSubmit(
         interactionId: `${interaction.id}:autojoin`,
         roomId: autoJoinRoomId,
         preferredSpots: preferredSpots ?? undefined,
+        ...(delay ? { availableAt: Date.now() + delay * 60_000 } : {}),
         actor: linked
       }).catch(() => null);
       if (joinRes?.ok) {
@@ -129,7 +138,7 @@ export async function handleModalSubmit(
         const entry = fresh?.queue.find(q => q.user.id === linked.id);
         if (fresh && fresh.roomId === autoJoinRoomId && entry) {
           const panel = buildQueuePreferencePayload(fresh, content, entry.preferredSpots, undefined, Date.now(), linked.id);
-          return { content, components: [...panel.components, ...(linkReply.components ?? [])].slice(0, 5) };
+          return { content: panel.content, components: [...panel.components, ...(linkReply.components ?? [])].slice(0, 5) };
         }
         return { ...linkReply, content };
       }
@@ -406,6 +415,9 @@ export async function handleModalSubmit(
     const rawIgn = extractModalField(interaction, "ign").trim();
     const rawSpot = extractModalField(interaction, "spot").trim();
     const selection = interaction.data?.components?.find(row => row.component?.custom_id === "train")?.component;
+    const delay = modalDelay(interaction);
+    if (delay === null) return ephemeralReply("Choose a listed start time or leave it blank.");
+    const availableAt = delay ? Date.now() + delay * 60_000 : undefined;
     const rawTrain = selection?.values?.[0];
     const trainMinutes = TRAIN_DURATION_PRESETS.find(minutes => String(minutes) === rawTrain);
     if (rawTrain && !trainMinutes) return ephemeralReply("Choose a listed training duration or leave it blank.");
@@ -432,8 +444,8 @@ export async function handleModalSubmit(
       let { spotIndex, preferredSpots } = target;
       let queuedNote = "";
       const wanted = spotIndex === null ? undefined : current.spots[spotIndex];
-      if (wanted && (wanted.occupant || wanted.pendingOffer)) {
-        queuedNote = ` **${wanted.index + 1} · ${wanted.label}** is taken, so they're queued for it.`;
+      if (wanted && (availableAt || wanted.occupant || wanted.pendingOffer)) {
+        if (!availableAt) queuedNote = ` **${wanted.index + 1} · ${wanted.label}** is taken, so they're queued for it.`;
         preferredSpots = [wanted.index];
         spotIndex = null;
       }
@@ -451,6 +463,7 @@ export async function handleModalSubmit(
 
       const res = await sendRoomCommand(stub, {
         type: "add_guest",
+        ...(availableAt && spotIndex === null ? { availableAt } : {}),
         ...(trainMinutes ? { trainMinutes } : {}),
         interactionId: interaction.id,
         roomId,
@@ -462,7 +475,11 @@ export async function handleModalSubmit(
         isMod
       });
       if (!res.ok) return res.reply;
-      const reply = `${res.reply}${queuedNote}`;
+      const saved = res.state?.queue.find(q => (q.user.ign || q.user.name).toLowerCase() === resolvedIgn.toLowerCase());
+      const start = !availableAt ? "" : saved?.availableAt === availableAt
+        ? ` Available from <t:${Math.floor(availableAt / 1000)}:f>.`
+        : " Their existing availability was kept.";
+      const reply = `${res.reply}${queuedNote}${start}`;
 
       if (lookup.ok) {
         const metaParts: string[] = [];

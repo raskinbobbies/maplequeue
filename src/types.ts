@@ -35,6 +35,8 @@ export interface UserProfile {
 export interface PendingOffer {
   user: UserRef;
   offeredAt: number;
+  /** Restore if an early offer is returned to the queue. */
+  availableAt?: number;
   expiresAt: number;
   /** Optional planned training duration carried from the queue entry (minutes). */
   trainMinutes?: number | null;
@@ -79,6 +81,8 @@ export interface SpotHistoryEntry {
 }
 
 export interface QueueEntry {
+  /** Earliest requested start in Unix milliseconds. Omitted when unspecified. */
+  availableAt?: number;
   user: UserRef;
   joinedAt: number;
   preferredSpots?: number[];
@@ -181,6 +185,7 @@ export const MAX_SPOT_HISTORY = 100;
 export const OPENING_TIMEOUT_MS = 45 * 1000;
 export const MAX_ETA_MINUTES = 720;
 export const ETA_PRESET_MINUTES = [15, 30, 60, 120] as const;
+export const START_DELAY_PRESETS = [5, 10, 15, 20, 30, 45, 60, 75, 90, 120, 150, 180, 240, 300, 360, 480, 600, 720] as const;
 export const TRAIN_DURATION_PRESETS = [30, 60, 90, 120, 180, 240] as const;
 export const PING_TTL_MS = 10 * 60 * 1000;
 /** Discord only dedupes a message nonce for a few minutes, so a retry later than this could post twice. */

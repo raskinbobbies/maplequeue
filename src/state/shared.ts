@@ -142,6 +142,11 @@ export function eligibleWaiters(state: RoomState, spotIndex: number) {
     (!entry.preferredSpots?.length || entry.preferredSpots.includes(spotIndex)));
 }
 
+// Rank includes everyone waiting. Only automatic next-player choices skip a later start.
+export function firstReadyWaiter(state: RoomState, spotIndex: number, now: number) {
+  return eligibleWaiters(state, spotIndex).find(entry => !entry.availableAt || entry.availableAt <= now);
+}
+
 export function selectVisibleWaiters(state: RoomState): {
   dock: RankedWaiter[];
   dockOverflow: number;

@@ -1,4 +1,4 @@
-import { eligibleWaiters } from "./shared.ts";
+import { firstReadyWaiter } from "./shared.ts";
 import { isGuestUserId, sanitizeLabel } from "../discord-security.ts";
 import {
   COVER_REQUEST_COOLDOWN_MS,
@@ -114,14 +114,14 @@ export function offerSpot(
   if (targetUserId && holder === targetUserId) {
     return { ok: false, error: `That player is already on **${nextSpot.index + 1} · ${nextSpot.label}**.` };
   }
-  const recipient = targetUserId ?? eligibleWaiters(next, spotIndex)[0]?.user.id;
+  const recipient = targetUserId ?? firstReadyWaiter(next, spotIndex, now)?.user.id;
   const qIdx = next.queue.findIndex(q => q.user.id === recipient);
   if (qIdx === -1) {
     return {
       ok: false,
       error: targetUserId
         ? "That player is no longer in the waitlist."
-        : `No one in the waitlist is queued for **${nextSpot.index + 1} · ${nextSpot.label}** — use **Manage Players** to seat someone manually.`
+        : `No one in the waitlist is ready for **${nextSpot.index + 1} · ${nextSpot.label}** — use **Manage Players** to seat someone manually.`
     };
   }
 
@@ -154,6 +154,7 @@ export function offerSpot(
   nextSpot.pendingOffer = {
     user: entry.user,
     offeredAt: now,
+    ...(entry.availableAt ? { availableAt: entry.availableAt } : {}),
     expiresAt,
     ...(entry.trainMinutes ? { trainMinutes: entry.trainMinutes } : {})
   };

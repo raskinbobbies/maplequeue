@@ -259,6 +259,9 @@ describe("format and Discord limits", () => {
     expect(addModal.type).toBe(9);
     expect(addModal.data.custom_id).toBe("mq:rg:addign_modal");
     expect(addModal.data.components[2]).toMatchObject({
+      type: 18, component: { type: 3, custom_id: "start", min_values: 0, required: false }
+    });
+    expect(addModal.data.components[3]).toMatchObject({
       type: 18,
       component: {
         type: 3, custom_id: "train", min_values: 0, required: false,
@@ -934,7 +937,11 @@ describe("optional queue training duration on Discord", () => {
     expect(parseCustomId("mq:r1:qtrain")).toEqual({ roomId: "r1", action: "qtrain" });
 
     const panel = buildQueuePreferencePayload(queued, "Joined", queued.queue[0]!.preferredSpots, undefined, 3_000, "2");
-    expect(panel.components).toHaveLength(2);
+    expect(panel.components).toHaveLength(3);
+    const startSelect = (panel.components[2]!.components as DiscordComponent[])[0]!;
+    expect(startSelect.custom_id).toBe("mq:r1:qstart");
+    expect(startSelect.placeholder).toContain("When can you start?");
+    expect((startSelect.options as Array<{ default?: boolean }>).every(o => !o.default)).toBe(true);
     const trainSelect = (panel.components[1]!.components as DiscordComponent[])[0]!;
     expect(trainSelect.custom_id).toBe("mq:r1:qtrain");
     const trainOptions = trainSelect.options as Array<{ value: string; default?: boolean }>;
@@ -953,6 +960,9 @@ describe("optional queue training duration on Discord", () => {
 
     const board = JSON.stringify(buildBoardPayload(queued).components);
     expect(board).toContain("~2h");
+    queued.queue[0]!.availableAt = 92_000;
+    expect(JSON.stringify(buildBoardPayload(queued, {}, 5_000).components)).toContain("From <t:92:f>");
+    expect(JSON.stringify(buildBoardPayload(queued, {}, 92_000).components)).toContain("Ready now");
   });
 
   it("shows Offer to Waiter on occupied spots when eligible waiters exist and stays within Discord limits", () => {

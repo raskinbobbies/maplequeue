@@ -2,7 +2,7 @@ import { buildCustomId, truncateCodePoints } from "../discord-security.ts";
 import { formatSpotsForEditor } from "../presets.ts";
 import { formatTrainDuration } from "../state.ts";
 import { TRAIN_DURATION_PRESETS, type MapPreset, type RoomState } from "../types.ts";
-import type { DiscordComponent } from "./shared.ts";
+import { startDelayOptions, type DiscordComponent } from "./shared.ts";
 
 export function buildPassIgnModal(roomId: string): {
   type: number;
@@ -69,6 +69,15 @@ export function buildAddGuestModal(state: RoomState): {
           label: `Spot 1-${state.spots.length}, q# to queue, or blank (any)`,
           component: {
             type: 4, custom_id: "spot", style: 1, placeholder: spotHint, max_length: 24, required: false
+          }
+        },
+        {
+          type: 18,
+          label: "When can they start?",
+          description: "Choosing a later start queues them even if the spot is open.",
+          component: {
+            type: 3, custom_id: "start", placeholder: "Choose a delay", required: false,
+            min_values: 0, max_values: 1, options: startDelayOptions()
           }
         },
         {
@@ -368,7 +377,7 @@ export function buildLinkIgnModal(autoJoinRoomId?: string, state?: RoomState): {
       components: [
         { type: 18, label: `Exact IGN on ${world}`, component:
           { type: 4, custom_id: "ign", style: 1, max_length: 13, required: true } },
-        { type: 18, label: "Queue for", component: joinChoice(state, "platforms") }
+        ...joinFields(state)
       ]
     } };
   }
@@ -411,6 +420,15 @@ export function buildLinkIgnModal(autoJoinRoomId?: string, state?: RoomState): {
       ]
     }
   };
+}
+
+export function joinFields(state: RoomState, userId?: string) {
+  return [
+    { type: 18, label: "Queue for", component: joinChoice(state, "platforms", userId) },
+    { type: 18, label: "When can you start?", description: "Leave blank if ready now. You keep your rank until then.",
+      component: { type: 3, custom_id: "start", placeholder: "Ready now", required: false,
+        min_values: 0, max_values: 1, options: startDelayOptions() } }
+  ];
 }
 
 export function joinChoice(state: RoomState, id: string, userId?: string) {

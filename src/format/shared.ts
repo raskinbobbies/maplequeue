@@ -1,5 +1,6 @@
 import { isGuestUserId, sanitizeNote, truncateCodePoints } from "../discord-security.ts";
-import { DISCORD_EPHEMERAL, type RoomState } from "../types.ts";
+import { formatTrainDuration } from "../state/queue-ops.ts";
+import { DISCORD_EPHEMERAL, START_DELAY_PRESETS, type RoomState } from "../types.ts";
 
 export const ACCENT_ACTIVE = 0xe0622d;
 export const ACCENT_CLOSED = 0x585b63;
@@ -89,6 +90,12 @@ export function formatPreferredSpots(
 
 export function ephemeralPanel(content: string, components: DiscordComponent[]): EphemeralPanel {
   return { flags: DISCORD_EPHEMERAL, content, allowed_mentions: { parse: [] }, components };
+}
+
+export function startDelayOptions() {
+  return START_DELAY_PRESETS.map(minutes => ({
+    label: `In ${formatTrainDuration(minutes).slice(1)}`, value: String(minutes)
+  }));
 }
 
 export function selectRow(

@@ -1,5 +1,5 @@
-import { eligibleWaiters } from "../state/shared.ts";
-import { buildCustomId, sanitizeNote, truncateCodePoints } from "../discord-security.ts";
+import { firstReadyWaiter } from "../state/shared.ts";
+import { buildCustomId, isGuestUserId, sanitizeNote, truncateCodePoints } from "../discord-security.ts";
 import {
   actorUserId,
   canManageRoom,
@@ -25,6 +25,7 @@ import {
   formatBoardUser,
   formatPreferredSpots,
   selectRow,
+  startDelayOptions,
   type DiscordComponent,
   type EphemeralPanel
 } from "./shared.ts";
@@ -70,7 +71,7 @@ function listRoomPlayers(state: RoomState) {
     const train = q.trainMinutes ? ` · ${formatTrainDuration(q.trainMinutes)}` : "";
     players.push({
       user: q.user,
-      where: `Waitlist #${i + 1} · Wants: ${formatPreferredSpots(q.preferredSpots, state.spots)}${train}`
+      where: `Waitlist #${i + 1}${q.availableAt && q.availableAt > Date.now() ? ` · Ready in ${Math.ceil((q.availableAt - Date.now()) / 60000)}m` : ""} · Wants: ${formatPreferredSpots(q.preferredSpots, state.spots)}${train}`
     });
   });
   const byId = new Map<string, (typeof players)[number]>();
@@ -176,6 +177,13 @@ export function buildQueuePreferencePayload(
       ]
     }
   ];
+
+  rows.push(selectRow(buildCustomId(state.roomId, "qstart"), "When can you start? (optional)", [
+    { label: "Ready now / Clear start time", value: "now" }, ...startDelayOptions()
+  ]));
+  if (qEntry?.availableAt && qEntry.availableAt > now) {
+    content += `\nAvailable from <t:${Math.floor(qEntry.availableAt / 1000)}:f>.`;
+  }
 
   if (webUrl) {
     rows.push({
@@ -283,9 +291,9 @@ export function buildLeaderToolsPayload(state: RoomState, limited = false, actor
   ]);
 }
 
-export function selfSeatOptions(state: RoomState) {
+export function selfSeatOptions(state: RoomState, now = Date.now()) {
   return state.spots.filter(s => !s.occupant && !s.pendingOffer &&
-    !eligibleWaiters(state, s.index).length);
+    !firstReadyWaiter(state, s.index, now));
 }
 
 /** Step 1 of Manage/Move Players: pick anyone in the room. */
@@ -388,6 +396,8 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
   const target = seated?.occupant ?? offered?.pendingOffer?.user ?? state.queue[queuedIdx]?.user;
   if (!target) return null;
 
+  const start = state.queue[queuedIdx]?.availableAt;
+  const later = start && start > Date.now();
   const arg = opaqueRoomUserId(state, targetUserId);
   const name = truncateCodePoints(target.ign || target.name, 40);
   const rows: DiscordComponent[] = [];
@@ -400,7 +410,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
       const holder = s.occupant ? s.occupant.ign || s.occupant.name : s === offered ? "Offered" : "Open";
       return {
         label: truncateCodePoints(`${s.index + 1} · ${s.label} (${holder})`, 100),
-        value: String(s.index),
+        value: later && !seated ? `early_${s.index}` : String(s.index),
         ...(s.occupant
           ? {
               description: seated
@@ -414,7 +424,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
     });
   if (seatOptions.length > 0) {
     rows.push(
-      selectRow(buildCustomId(state.roomId, "mp_seat", arg), `Seat / Replace Spot for ${name}...`, seatOptions)
+      selectRow(buildCustomId(state.roomId, "mp_seat", arg), later && !seated ? `Seat early / Replace for ${name}...` : `Seat / Replace Spot for ${name}...`, seatOptions)
     );
   }
   rows.push(
@@ -436,12 +446,12 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
           `${s.index + 1} · ${s.label} (${s.occupant ? s.occupant.ign || s.occupant.name : "Open"})`,
           100
         ),
-        value: String(s.index),
+        value: later ? `early_${s.index}` : String(s.index),
         ...(s.occupant ? { description: "Occupant stays until the offer is claimed" } : {})
       }));
     if (offerOptions.length > 0) {
       rows.push(
-        selectRow(buildCustomId(state.roomId, "mp_hand", arg), `Offer Spot to ${name} (5 min claim)...`, offerOptions)
+        selectRow(buildCustomId(state.roomId, "mp_hand", arg), later ? `Offer early to ${name} (5 min claim)...` : `Offer Spot to ${name} (5 min claim)...`, offerOptions)
       );
     }
   }
@@ -459,6 +469,7 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
   rows.push({
     type: 1,
     components: [
+      ...(queuedIdx !== -1 && isGuestUserId(targetUserId) ? [button("mp_start", "Start time", 2)] : []),
       ...(seated ? [button("mp_off", "Vacate Spot", 2)] : []),
       ...(offered
         ? [button("mp_unoffer", seated ? "Cancel Offer" : "Cancel Offer (removes player)", 2)]
@@ -481,7 +492,8 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
     : offered
       ? `currently claiming **${offered.index + 1} · ${offered.label}**`
       : `Waitlist **#${queuedIdx + 1}**`;
-  return ephemeralPanel(`**Manage ${formatBoardUser(target)}** (${where})`, rows);
+  const availability = later ? `\nAvailable from <t:${Math.floor(start / 1000)}:f>. Confirm they’re ready before offering early.` : "";
+  return ephemeralPanel(`**Manage ${formatBoardUser(target)}** (${where})${availability}`, rows);
 }
 
 /** Shown to non-managers who open Party Tools / Map Settings: a way out when the Leader is AFK. */

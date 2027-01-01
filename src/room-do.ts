@@ -1,5 +1,5 @@
 import type { SeatReplacement } from "./state/seat-ops.ts";
-import { eligibleWaiters } from "./state/shared.ts";
+import { firstReadyWaiter } from "./state/shared.ts";
 import { discordManager, managerActions, type AccessOperation } from "./managers.ts";
 import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
@@ -140,6 +140,7 @@ export type RoomCommand = { managerGrantVersion?: string } & (
       actor: UserRef;
       preferredSpots?: number[];
       trainMinutes?: number | null;
+      availableAt?: number | null;
     }
   | {
       type: "set_pref";
@@ -148,13 +149,15 @@ export type RoomCommand = { managerGrantVersion?: string } & (
       actorId: string;
       preferredSpots?: number[];
       trainMinutes?: number | null;
+      availableAt?: number | null;
     }
   | {
       type: "set_guest_train";
       interactionId: string;
       roomId: string;
       targetUserId: string;
-      trainMinutes: number | null;
+      trainMinutes?: number | null;
+      availableAt?: number | null;
       actor: UserRef;
       isMod: boolean;
     }
@@ -190,6 +193,7 @@ export type RoomCommand = { managerGrantVersion?: string } & (
   | {
       type: "fill";
       expectedNext?: string;
+      allowEarly?: boolean;
       interactionId: string;
       roomId: string;
       sourceMessageId?: string;
@@ -219,6 +223,7 @@ export type RoomCommand = { managerGrantVersion?: string } & (
   | {
       type: "seat_move";
       replacement?: SeatReplacement;
+      allowEarly?: boolean;
       interactionId: string;
       roomId: string;
       spotIndex: number;
@@ -235,6 +240,7 @@ export type RoomCommand = { managerGrantVersion?: string } & (
       roomId: string;
       guest: UserRef;
       trainMinutes?: number;
+      availableAt?: number;
       spotIndex: number | null;
       preferredSpots?: number[];
       actorId: string;
@@ -423,14 +429,18 @@ function normalizeRoomState(raw: RoomState): RoomState {
   return normalized;
 }
 
-// One edit per minute per linked board, regardless of the number of ETAs.
-// Include the final tick so past times switch to Discord's live relative display.
+// Coalesce countdown ticks with the next change in queue availability.
+// Start times only need one wake, even on boards without leave timers.
 function etaRefreshDeadline(state: RoomState): number | null {
   if (state.status !== "active" || !state.messageId) return null;
   const last = state.etaRefresh?.revision === state.revision ? state.etaRefresh.lastAt : state.updatedAt;
   if (last === null) return null;
-  return state.spots.some(s => s.occupant && s.leavingAt != null && s.leavingAt > last)
-    ? last + 60_000 : null;
+  let next = state.spots.some(s => s.occupant && s.leavingAt != null && s.leavingAt > last)
+    ? last + 60_000 : Infinity;
+  for (const entry of state.queue) {
+    if (entry.availableAt && entry.availableAt > last) next = Math.min(next, entry.availableAt);
+  }
+  return Number.isFinite(next) ? next : null;
 }
 
 const LEVEL_REFRESH_MS = 60 * 60 * 1000;
@@ -2020,6 +2030,13 @@ export class MapRoomDO extends DurableObject<Env> {
       cmd.targetUserId = resolveRealRoomUserId(current, cmd.targetUserId);
     }
 
+    // An old button must not silently override a newly delayed start.
+    if ((cmd.type === "fill" || cmd.type === "seat_move") && cmd.targetUserId && !cmd.allowEarly &&
+        (cmd.type === "fill" || !current.spots.some(s => s.occupant?.id === cmd.targetUserId)) &&
+        current.queue.some(q => q.user.id === cmd.targetUserId && (q.availableAt ?? 0) > now)) {
+      return { ok: false, reply: "That player starts later. Check their availability and select an early action to proceed." };
+    }
+
     let outcome: StateOutcome;
     switch (cmd.type) {
       case "adopt_guest": {
@@ -2038,7 +2055,7 @@ export class MapRoomDO extends DurableObject<Env> {
         break;
       }
       case "join":
-        outcome = joinQueue(current, cmd.actor, now, cmd.preferredSpots, cmd.trainMinutes);
+        outcome = joinQueue(current, cmd.actor, now, cmd.preferredSpots, cmd.trainMinutes, cmd.availableAt);
         break;
       case "set_eta": {
         const actor = cmd.actor ?? cmd.actorId;
@@ -2068,7 +2085,8 @@ export class MapRoomDO extends DurableObject<Env> {
           cmd.actorId,
           cmd.preferredSpots,
           now,
-          cmd.trainMinutes
+          cmd.trainMinutes,
+          cmd.availableAt
         );
         break;
       case "set_guest_train": {
@@ -2077,8 +2095,8 @@ export class MapRoomDO extends DurableObject<Env> {
         } else if (!isGuestUserId(cmd.targetUserId) || !current.queue.some(q => q.user.id === cmd.targetUserId)) {
           outcome = { ok: false, error: "That guest is no longer waiting. Check the roster." };
         } else {
-          outcome = updateQueuePreference(current, cmd.targetUserId, undefined, now, cmd.trainMinutes);
-          if (outcome.ok) outcome.reply = "Guest training time updated.";
+          outcome = updateQueuePreference(current, cmd.targetUserId, undefined, now, cmd.trainMinutes, cmd.availableAt);
+          if (outcome.ok) outcome.reply = cmd.availableAt !== undefined ? "Guest start time updated." : "Guest training time updated.";
         }
         break;
       }
@@ -2100,7 +2118,7 @@ export class MapRoomDO extends DurableObject<Env> {
         const spot = current.spots[cmd.spotIndex];
         if (!spot || spot.occupant || spot.pendingOffer || !canManageRoom(current, cmd.actor, cmd.isMod) ||
             current.spots.some(s => s.occupant?.id === cmd.actor.id || s.pendingOffer?.user.id === cmd.actor.id) ||
-            current.queue.some(q => q.user.id === cmd.actor.id) || eligibleWaiters(current, spot.index).length) {
+            current.queue.some(q => q.user.id === cmd.actor.id) || firstReadyWaiter(current, spot.index, now)) {
           outcome = { ok: false, error: "Cannot seat yourself here. Check the queue and open spots." };
           break;
         }
@@ -2112,7 +2130,7 @@ export class MapRoomDO extends DurableObject<Env> {
       case "fill":
         if (cmd.expectedNext) {
           const spot = current.spots[cmd.spotIndex];
-          const first = eligibleWaiters(current, cmd.spotIndex)[0];
+          const first = firstReadyWaiter(current, cmd.spotIndex, now);
           if (!first || resolveRealRoomUserId(current, cmd.expectedNext) !== first.user.id ||
               Boolean(spot?.occupant) !== Boolean(cmd.allowOccupied)) {
             outcome = { ok: false, error: "The queue changed. Check who’s next on the latest board." };
@@ -2156,7 +2174,8 @@ export class MapRoomDO extends DurableObject<Env> {
           now,
           cmd.preferredSpots,
           cmd.trainMinutes,
-          cmd.replaceOccupantId
+          cmd.replaceOccupantId,
+          cmd.availableAt
         );
         break;
       case "remove":

@@ -1,4 +1,4 @@
-import { eligibleWaiters } from "../state/shared.ts";
+import { eligibleWaiters, firstReadyWaiter } from "../state/shared.ts";
 import { buildCustomId, isGuestUserId, truncateCodePoints } from "../discord-security.ts";
 import { MAP_PRESETS } from "../presets.ts";
 import { formatTrainDuration, isLeaderPlayer, opaqueRoomUserId } from "../state.ts";
@@ -143,14 +143,17 @@ function renderBoard(
   });
 
   const waiterLine = (rank: number, entry: RoomState["queue"][number]): string => {
+    const start = entry.availableAt && state.status === "active"
+      ? entry.availableAt > now ? ` · From <t:${Math.floor(entry.availableAt / 1000)}:f>` : " · Ready now"
+      : "";
     const train = entry.trainMinutes ? ` · ${formatTrainDuration(entry.trainMinutes)}` : "";
     const since =
       state.status === "active" ? ` · <t:${Math.floor(entry.joinedAt / 1000)}:R>` : "";
-    return `\`#${rank}\` ${formatBoardUser(entry.user)}${train}${since}`;
+    return `\`#${rank}\` ${formatBoardUser(entry.user)}${start}${train}${since}`;
   };
   for (const spot of state.spots) {
     const waiters = eligible(spot);
-    const first = waiters[0]?.user;
+    const first = firstReadyWaiter(state, spot.index, now)?.user;
     const lines = waiters.slice(0, spotLimit).map((entry, i) =>
       `> ↳ ${waiterLine(i + 1, entry)}${entry.preferredSpots?.length ? "" : " · Any"}`);
     if (waiters.length > spotLimit) lines.push(`> ↳ _+${waiters.length - spotLimit} waiting_`);
@@ -221,7 +224,7 @@ function renderBoard(
         accessory: nextButton
       });
     } else if (state.status === "active") {
-      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — 🟢 Open${noteLine}`);
+      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — 🟢 Open${noteLine}${queueLine ? `\n${queueLine}` : ""}`);
     } else {
       occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — _Open_${noteLine}`);
     }
@@ -423,7 +426,7 @@ export function buildDiscordHelpText(): string {
     "## MapleQueue — Quick Guide",
     "**Join a queue**",
     "1. Click **+ Join Queue**. Enter your IGN if prompted and choose your platforms or Any.",
-    "2. Use **Party Tools** to edit preferences or set your leave time. Ranks are per platform.",
+    "2. Set an optional **start time** to keep your rank while Offer Next skips you until then. Edit it in **Party Tools**. Ranks are per platform.",
     "3. Click **✓ Claim Spot** within **5 minutes** of an offer. If it expires, rejoin at the back.",
     "Use **Open in Web** to sign in privately. Share only the public room link.",
     "",

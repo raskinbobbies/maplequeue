@@ -2242,10 +2242,14 @@ describe("direct Web entry into Discord-opened rooms", () => {
     }
     expect((await api({ ...add, trainMinutes: 90 }, await discordSession(MEMBER, "Other"))).body.ok).toBe(false);
     expect((await rawState()).queue).toHaveLength(0);
-    const queued = await api({ ...add, trainMinutes: 90 }, leader);
+    const availableAt = Date.now() + 45 * 60_000;
+    const queued = await api({ ...add, trainMinutes: 90, availableAt }, leader);
+    expect(queued.body.state.queue[0].availableAt).toBe(availableAt);
     expect(queued.body.state.queue[0]).toMatchObject({ trainMinutes: 90, preferredSpots: [1] });
     expect((await api({ ...add, preferredSpots: [0] }, leader)).body.state.queue[0].trainMinutes).toBe(90);
-    expect((await api({ action: "seat_move", targetUserId: "guest_guest", spotIndex: 1 }, leader)).status).toBe(200);
+    const seat = { action: "seat_move", targetUserId: "guest_guest", spotIndex: 1 };
+    expect((await api(seat, leader)).status).toBe(400);
+    expect((await api({ ...seat, allowEarly: true }, leader)).status).toBe(200);
     const seated = (await rawState()).spots[1]!;
     expect(seated.leavingAt).toBe(seated.seatedAt! + 90 * 60_000);
     expect((await api({ action: "add_guest", guest: { ign: "Second" }, spotIndex: 0, trainMinutes: 45 }, leader)).status).toBe(200);
@@ -2637,14 +2641,25 @@ describe("web trainMinutes and queue reordering", () => {
     const invalid = await api(action, { action: "join", actor: { id: "web_bad", ign: "Bad" }, trainMinutes: 9999 });
     expect(invalid.status).toBe(400);
 
-    const p1 = await api(action, { action: "join", actor: { id: "web_b1", ign: "Bravo" }, preferredSpots: [0], trainMinutes: 90 });
+    for (const availableAt of [-1, Date.now() + 26 * 3600000, "18:00"]) {
+      expect((await api(action, { action: "join", actor: { id: "web_bad", ign: "Bad" }, availableAt })).status).toBe(400);
+    }
+    const availableAt = Date.now() + 900000;
+    const p1 = await api(action, { action: "join", actor: { id: "web_b1", ign: "Bravo" }, preferredSpots: [0], trainMinutes: 90, availableAt });
     expect(p1.status).toBe(200);
     expect(p1.body.state.queue[0]).toMatchObject({ preferredSpots: [0], trainMinutes: 90 });
     const p1Auth = { Authorization: `Bearer ${p1.body.sessionToken}` };
 
     const updated = await api(action, { action: "set_pref", trainMinutes: 180 }, p1Auth);
     expect(updated.status).toBe(200);
-    expect(updated.body.state.queue[0]).toMatchObject({ preferredSpots: [0], trainMinutes: 180 });
+    expect(updated.body.state.queue[0]).toMatchObject({ preferredSpots: [0], trainMinutes: 180, availableAt });
+    const elapsed = await api(action, { action: "set_pref", availableAt: Date.now() - 1000 }, p1Auth);
+    expect(elapsed.status).toBe(200);
+    expect(elapsed.body.state.queue[0].availableAt).toBeUndefined();
+    await api(action, { action: "set_pref", availableAt }, p1Auth);
+    const cleared = await api(action, { action: "set_pref", availableAt: null }, p1Auth);
+    expect(cleared.body.state.queue[0]).toMatchObject({ preferredSpots: [0], trainMinutes: 180, joinedAt: p1.body.state.queue[0].joinedAt });
+    expect(cleared.body.state.queue[0].availableAt).toBeUndefined();
 
     const p2 = await api(action, { action: "join", actor: { id: "web_c2", ign: "Charlie" }, preferredSpots: [0] });
     expect(p2.status).toBe(200);
