@@ -1550,6 +1550,31 @@ describe("seated players queueing for other spots", () => {
 describe("optional queue training duration", () => {
   const T = 50_000;
 
+  it("preserves rank while skipping a later start for automatic offers only", () => {
+    const start = T + 60_000;
+    const first = mustOk(joinQueue(makeRoom(T), u("2", "Two"), T, [0], 90, start));
+    expect(offerSpot(first, 0, "1", false, start - 1).ok).toBe(false);
+    const both = mustOk(joinQueue(first, u("3", "Three"), T + 1));
+    const early = mustOk(offerSpot(both, 0, "1", false, start - 1));
+    expect(early.spots[0]?.pendingOffer?.user.id).toBe("3");
+    expect(early.queue).toEqual(first.queue);
+    const ready = mustOk(offerSpot(both, 0, "1", false, start));
+    expect(ready.spots[0]?.pendingOffer).toMatchObject({ user: { id: "2" }, trainMinutes: 90 });
+    const manual = mustOk(offerSpot(both, 0, "1", false, start - 1, "2"));
+    expect(manual.spots[0]?.pendingOffer?.user.id).toBe("2");
+    const returned = mustOk(moveToQueue(manual, "2", [0], "1", false, start - 1));
+    expect(returned.queue[1]).toMatchObject({ availableAt: start, trainMinutes: 90 });
+  });
+
+  it("a verified join replaces guest availability while passive adoption preserves it", () => {
+    const guest = { id: "guest_alice", name: "Alice", ign: "Alice", avatar: null };
+    const room = mustOk(addGuestPlayer(makeRoom(T), guest, null, "1", false, T, [0], 30, undefined, T + 60000));
+    const actor = { ...guest, id: "u_alice", verified: true, verifiedWorld: "Windia" as const };
+    expect(adoptGuestSeat(room, actor, T + 1)?.state.queue[0]?.availableAt).toBe(T + 60000);
+    expect(mustOk(joinQueue(room, actor, T + 1)).queue[0]?.availableAt).toBeUndefined();
+    expect(mustOk(joinQueue(room, actor, T + 1, [0], undefined, T + 5000)).queue[0]?.availableAt).toBe(T + 5000);
+  });
+
   it("formats durations concisely and stores/updates/clears trainMinutes without losing FIFO rank", () => {
     expect(formatTrainDuration(30)).toBe("~30m");
     expect(formatTrainDuration(60)).toBe("~1h");

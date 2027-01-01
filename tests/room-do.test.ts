@@ -1626,6 +1626,55 @@ describe("MapRoomDO board image resilience", () => {
     return { patches, posts, fail, keep, mock, editCh, join, bump, att, render, roomDo };
   }
 
+  it("re-arms a start deadline when the alarm runs during an older board PATCH", async () => {
+    const { mock, roomDo, editCh } = await setup();
+    const state = mock.getState()!;
+    const availableAt = Date.now() + 10_000;
+    state.queue = [{ user: { id: "later", name: "Later", ign: "Later", avatar: null }, joinedAt: Date.now(), availableAt }];
+    mock.setState(state);
+    const request = vi.mocked(fetch);
+    const respond = request.getMockImplementation()!;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let patchStarted!: () => void;
+    const sent = new Promise<void>(resolve => { patchStarted = resolve; });
+    request.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") {
+        patchStarted();
+        await blocked;
+      }
+      return respond(url, init);
+    });
+    const edit = editCh();
+    await sent;
+    vi.setSystemTime(availableAt);
+    const alarm = roomDo.alarm();
+    await vi.waitFor(() => expect(mock.getState()?.etaRefresh?.lastAt).toBe(availableAt));
+    release();
+    await Promise.all([edit, alarm]);
+    expect(mock.getAlarm()).toBeLessThanOrEqual(availableAt);
+    request.mockClear();
+    await roomDo.alarm();
+    expect(readRequestBodyText(request.mock.calls[0]![1]?.body)).toContain("Offer to Later");
+  });
+
+  it("refreshes the Discord offer at a waiter's start time, even without a leave timer", async () => {
+    const { mock, roomDo, editCh } = await setup();
+    const state = mock.getState()!;
+    const availableAt = Date.now() + 180_000;
+    state.queue = [{ user: { id: "later", name: "Later", ign: "Later", avatar: null }, joinedAt: Date.now(), availableAt }];
+    mock.setState(state);
+    await editCh();
+    const calls = vi.mocked(fetch);
+    expect(mock.getAlarm()).toBe(availableAt);
+    calls.mockClear();
+    vi.setSystemTime(availableAt);
+    await roomDo.alarm();
+    expect(calls).toHaveBeenCalledOnce();
+    expect(readRequestBodyText(calls.mock.calls[0]![1]?.body)).toContain("Offer to Later");
+    expect(mock.getAlarm()).toBeGreaterThan(availableAt + 60_000);
+  });
+
   it("ticks linked leave times in place, then stops without extending the room", async () => {
     const { patches, posts, mock, editCh, render, roomDo } = await setup();
     const state = mock.getState()!;
@@ -1763,6 +1812,28 @@ describe("MapRoomDO board image resilience", () => {
     posts.length = 0;
     await join();
     expect([...posts, ...patches.map((p) => p.multipart)]).not.toContain(true);
+  });
+});
+
+describe("MapRoomDO self-seating", () => {
+  it.each([true, false])("respects the first waiter's readiness (delayed=%s)", async (delayed) => {
+    const preset = resolvePreset("pd3")!;
+    const now = Date.now();
+    const lead = { id: "web_lead", name: "Lead", avatar: null };
+    const room = createRoom({
+      roomId: "r1", guildId: "g1", channelId: "c1", mapSlug: preset.slug, mapName: preset.name,
+      shortName: preset.shortName, ch: 1, world: "Windia", spots: preset.spots,
+      creator: lead, now
+    });
+    room.queue = [{ user: { id: "waiter", name: "Waiter", avatar: null }, joinedAt: now,
+      availableAt: delayed ? now + 60_000 : now }];
+    const mock = makeMockDOState({ initialRoomJson: JSON.stringify(room) });
+    const inst = new MapRoomDO(mock.ctx, { DISCORD_BOT_TOKEN: "t" } as Env);
+    const res = await sendCmd(inst, { type: "seat_self", interactionId: "web:seat", roomId: "r1",
+      actor: lead, isMod: false, spotIndex: 0 });
+    expect(res.ok).toBe(delayed);
+    expect(mock.getState()!.queue).toEqual(room.queue);
+    expect(mock.getState()!.spots[0]!.occupant?.id).toBe(delayed ? lead.id : undefined);
   });
 });
 

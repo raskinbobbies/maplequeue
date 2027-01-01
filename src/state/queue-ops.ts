@@ -74,7 +74,8 @@ export function joinQueue(
   rawUser: UserRef,
   now: number,
   preferredSpots?: number[],
-  trainMinutes?: number | null
+  trainMinutes?: number | null,
+  availableAt?: number | null
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -120,6 +121,11 @@ export function joinQueue(
 
   const adopted = adoptGuestSeat(state, rawUser, now);
   if (adopted) {
+    const entry = adopted.state.queue.find(q => q.user.id === user.id);
+    if (entry) {
+      if (availableAt) entry.availableAt = availableAt;
+      else delete entry.availableAt;
+    }
     return adopted;
   }
 
@@ -136,6 +142,7 @@ export function joinQueue(
   next.queue.push({
     user,
     joinedAt: now,
+    ...(availableAt ? { availableAt } : {}),
     ...(prefs.length > 0 ? { preferredSpots: prefs } : {}),
     ...(wanted.anyOther ? { anyOtherSpot: true } : {}),
     ...(train !== null ? { trainMinutes: train } : {})
@@ -252,7 +259,8 @@ export function updateQueuePreference(
   userId: string,
   preferredSpots: number[] | undefined,
   now: number,
-  trainMinutes?: number | null
+  trainMinutes?: number | null,
+  availableAt?: number | null
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -305,7 +313,11 @@ export function updateQueuePreference(
   const nextTrain = trainMinutes === undefined ? prevTrain : normalizeTrainMinutes(trainMinutes);
   const trainChanged = trainMinutes !== undefined && nextTrain !== prevTrain;
 
-  if (!prefsChanged && !trainChanged) {
+  const startChanged = availableAt !== undefined && (entry.availableAt ?? null) !== availableAt;
+  if (!prefsChanged && !trainChanged && !startChanged) {
+    if (availableAt !== undefined) {
+      return { ok: true, state: next, visualChanged: false, reply: "Your start time is unchanged." };
+    }
     if (preferredSpots === undefined && trainMinutes !== undefined) {
       return {
         ok: true,
@@ -334,12 +346,20 @@ export function updateQueuePreference(
     if (nextAnyOther) entry.anyOtherSpot = true;
     else delete entry.anyOtherSpot;
   }
+  if (startChanged) {
+    if (availableAt) entry.availableAt = availableAt;
+    else delete entry.availableAt;
+  }
   if (trainChanged) {
     if (nextTrain !== null) entry.trainMinutes = nextTrain;
     else delete entry.trainMinutes;
   }
   const visualChanged = beforeVis !== visibleQueueSignature(next);
   bumpRevision(next, now, visualChanged);
+  if (startChanged && !prefsChanged && !trainChanged) {
+    return { ok: true, state: next, visualChanged,
+      reply: availableAt ? "Start time updated. Your queue position is unchanged." : "Start time cleared." };
+  }
   if (!prefsChanged && trainChanged) {
     return {
       ok: true,
@@ -480,6 +500,7 @@ export function moveToQueue(
       joinedAt: next.queue[rank]?.joinedAt ?? now,
       ...(finalPrefs.length > 0 ? { preferredSpots: finalPrefs } : {}),
       ...(finalAnyOther ? { anyOtherSpot: true } : {}),
+      ...(next.queue[rank]?.availableAt ? { availableAt: next.queue[rank]!.availableAt } : {}),
       ...(existingTrain ? { trainMinutes: existingTrain } : {})
     };
     recordRecentPlayer(next, seated.occupant);
@@ -512,12 +533,14 @@ export function moveToQueue(
       (existing !== -1 ? next.queue[existing]?.trainMinutes : null) ??
       offered?.pendingOffer?.trainMinutes ??
       null;
+    const start = next.queue[existing]?.availableAt ?? offered?.pendingOffer?.availableAt;
     if (offered) offered.pendingOffer = null;
     const rank = existing === -1 ? next.queue.length : existing;
     next.queue[rank] = {
       user,
       joinedAt: next.queue[rank]?.joinedAt ?? now,
       ...(prefs.length > 0 ? { preferredSpots: prefs } : {}),
+      ...(start ? { availableAt: start } : {}),
       ...(existingTrain ? { trainMinutes: existingTrain } : {})
     };
     recordRecentPlayer(next, user);
@@ -556,7 +579,8 @@ export function addGuestPlayer(
   now: number,
   preferredSpots?: number[],
   trainMinutes?: number,
-  replaceOccupantId?: string
+  replaceOccupantId?: string,
+  availableAt?: number
 ): StateOutcome {
   if (state.status !== "active") {
     return { ok: false, error: "This map queue is already closed." };
@@ -602,6 +626,7 @@ export function addGuestPlayer(
         const beforeVis = visibleQueueSignature(next);
         next.queue[qIdx] = {
           ...next.queue[qIdx]!,
+          ...(availableAt && isGuestUserId(existing.user.id) ? { availableAt } : {}),
           ...(train && isGuestUserId(existing.user.id) ? { trainMinutes: train } : {}),
           ...(merged.length > 0 ? { preferredSpots: merged } : {})
         };
@@ -666,12 +691,15 @@ export function addGuestPlayer(
     const beforeVis = visibleQueueSignature(next);
     const rank = ownQIdx === -1 ? next.queue.length : ownQIdx;
     const existingTrain = next.queue[rank]?.trainMinutes;
-    const planned = ownQIdx === -1 || isGuestUserId(seatedUser.id) ? train ?? existingTrain : existingTrain;
+    const canSetTiming = ownQIdx === -1 || isGuestUserId(seatedUser.id);
+    const planned = canSetTiming ? train ?? existingTrain : existingTrain;
+    const start = (canSetTiming ? availableAt : undefined) ?? next.queue[rank]?.availableAt;
     next.queue[rank] = {
       user: seatedUser,
       joinedAt: next.queue[rank]?.joinedAt ?? now,
       ...(finalPrefs.length > 0 ? { preferredSpots: finalPrefs } : {}),
       ...(finalAnyOther ? { anyOtherSpot: true } : {}),
+      ...(start ? { availableAt: start } : {}),
       ...(planned ? { trainMinutes: planned } : {})
     };
     recordRecentPlayer(next, seatedUser);
@@ -729,6 +757,7 @@ export function addGuestPlayer(
   next.queue.push({
     user: guest,
     joinedAt: now,
+    ...(availableAt ? { availableAt } : {}),
     ...(train ? { trainMinutes: train } : {}),
     ...(prefs.length > 0 ? { preferredSpots: prefs } : {})
   });

@@ -1,6 +1,6 @@
-import { joinChoice, joinPreferences } from "./format/modals.ts";
+import { joinFields, joinPreferences } from "./format/modals.ts";
 import { selfSeatOptions } from "./format/panels.ts";
-import { selectRow } from "./format/shared.ts";
+import { selectRow, startDelayOptions } from "./format/shared.ts";
 import { managerAccess, canOperate, discordManager } from "./managers.ts";
 import type {
   DiscordInteraction,
@@ -10,7 +10,7 @@ import type {
   UserRef,
   World
 } from "./types.ts";
-import { DISCORD_EPHEMERAL, MAX_CHANNEL, MAX_SPOTS } from "./types.ts";
+import { DISCORD_EPHEMERAL, MAX_CHANNEL, MAX_SPOTS, START_DELAY_PRESETS } from "./types.ts";
 import { autocompletePresets, parseCustomPlatforms, resolvePreset } from "./presets.ts";
 import {
   buildCustomId,
@@ -94,14 +94,14 @@ import {
   syncPassRows,
   type VerifyReply
 } from "./discord-verify.ts";
-import { handleModalSubmit } from "./discord-modals.ts";
+import { handleModalSubmit, modalDelay } from "./discord-modals.ts";
 
 export { MapRoomDO } from "./room-do.ts";
 
 // No IGN is needed for delegated controls. Personal actions retain the normal identity checks.
 const MANAGER_COMPONENTS = new Set([
   "leader_tools", "lt_back", "lt_players", "lt_eta", "mp_pick", "mp_more", "mp_back",
-  "mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_unoffer", "mp_remove",
+  "mp_start", "mp_delay", "mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_unoffer", "mp_remove",
   "eta_menu", "eta_pick", "eta_set", "editch", "editspots", "editspots_text", "addign",
   "seat_to", "offer_to", "fill_named", "next_named", "fill", "fill_next", "claim", "rmseat", "rmq"
 ]);
@@ -867,7 +867,19 @@ async function handleComponent(
     return Response.json({ type: 7, data: subPanel });
   }
 
-  if (["mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_unoffer", "mp_lead", "mp_remove"].includes(parsed.action)) {
+  if (parsed.action === "mp_start" && parsed.arg) {
+    const state = await panelState();
+    if (!state || state.roomId !== parsed.roomId || !canOperate(state, linkedActor, isMod)) return ephemeralReply("Open Party Tools again.");
+    const guest = state.queue.find(q => q.user.id === parsed.arg && q.user.id.startsWith("guest_"));
+    if (!guest) return ephemeralReply("That guest is no longer waiting.");
+    return ephemeralReply(`When can **${guest.user.ign || guest.user.name}** start?`, [
+      selectRow(buildCustomId(state.roomId, "mp_delay", parsed.arg), "Choose a start time", [
+        { label: "Ready now / Clear start time", value: "now" }, ...startDelayOptions()
+      ])
+    ]);
+  }
+
+  if (["mp_delay", "mp_seat", "mp_hand", "mp_queue", "mp_eta", "mp_off", "mp_unoffer", "mp_lead", "mp_remove"].includes(parsed.action)) {
     const targetUserId = parsed.arg;
     if (!targetUserId) return ephemeralReply("Invalid button payload.");
     const base = {
@@ -879,19 +891,25 @@ async function handleComponent(
       isMod
     };
     const value = interaction.data?.values?.[0];
-    const spotIndex = value !== undefined && /^\d+$/.test(value) ? Number(value) : null;
+    const allowEarly = (parsed.action === "mp_seat" || parsed.action === "mp_hand") && Boolean(value?.startsWith("early_"));
+    const index = allowEarly ? value?.slice(6) : value;
+    const spotIndex = index !== undefined && /^\d+$/.test(index) ? Number(index) : null;
     let cmd: RoomCommand;
-    if (parsed.action === "mp_eta") {
+    if (parsed.action === "mp_delay") {
+      const delay = START_DELAY_PRESETS.find(m => String(m) === value);
+      if (!delay && value !== "now") return ephemeralReply("Choose a listed start time.");
+      cmd = { type: "set_guest_train", ...base, availableAt: delay ? Date.now() + delay * 60_000 : null };
+    } else if (parsed.action === "mp_eta") {
       if (spotIndex === null) return ephemeralReply("Invalid leave time selection.");
       // The room resolves the player's seat in the same step as the write
       cmd = { type: "set_eta", ...base, minutes: spotIndex };
     } else if (parsed.action === "mp_seat") {
       if (spotIndex === null) return ephemeralReply("Invalid spot selection.");
-      cmd = { type: "seat_move", spotIndex, ...base };
+      cmd = { type: "seat_move", spotIndex, allowEarly, ...base };
     } else if (parsed.action === "mp_hand") {
       // Only waitlisted players can be offered a spot; the room rejects anyone else
       if (spotIndex === null) return ephemeralReply("Invalid spot selection.");
-      cmd = { type: "fill", spotIndex, ...base };
+      cmd = { type: "fill", spotIndex, allowEarly, ...base };
     } else if (parsed.action === "mp_queue") {
       if (spotIndex === null && value !== "any") return ephemeralReply("Invalid spot selection.");
       cmd = { type: "move_to_queue", preferredSpots: spotIndex === null ? [] : [spotIndex], ...base };
@@ -1069,15 +1087,20 @@ async function handleComponent(
     const waiting = state.queue.some(q => q.user.id === actor.id);
     if (!waiting && parsed.action === "join") {
       if (state.spots.some(s => s.pendingOffer?.user.id === actor.id)) return ephemeralReply("You already have an offer. Claim or decline it first.");
-      return ephemeralReply("Choose your platforms or Any to join the queue.", [
-        { type: 1, components: [joinChoice(state, buildCustomId(state.roomId, "join_pick"), actor.id)] }
-      ]);
+      return Response.json({ type: 9, data: {
+        custom_id: buildCustomId(state.roomId, "join_pick"), title: "Join Queue",
+        components: joinFields(state, actor.id)
+      } });
     }
     if (!waiting && parsed.action === "join_pick") {
-      const preferredSpots = joinPreferences(interaction.data?.values ?? [], state);
+      const delay = modalDelay(interaction);
+      if (delay === null) return ephemeralReply("Choose a listed start time or leave it blank.");
+      const choices = interaction.data?.components?.find(c => c.component?.custom_id === "platforms")?.component?.values;
+      const preferredSpots = joinPreferences(choices ?? interaction.data?.values ?? [], state);
       if (!preferredSpots) return ephemeralReply("Choose Any by itself or select specific platforms.");
       const res = await sendRoomCommand(stub, { type: "join", interactionId: interaction.id,
-        roomId: parsed.roomId, preferredSpots, actor: linkedActor });
+        roomId: parsed.roomId, preferredSpots, actor: linkedActor,
+        ...(delay ? { availableAt: Date.now() + delay * 60_000 } : {}) });
       if (!res.ok) return ephemeralReply(res.reply);
       notice = res.reply;
       state = await fetchRoomState(stub).catch(() => null);
@@ -1089,10 +1112,10 @@ async function handleComponent(
         () => undefined
       );
       return Response.json({
-        type: parsed.action === "join_pick" ? 7 : 4,
+        type: parsed.action === "join_pick" && interaction.type === 3 ? 7 : 4,
         data: buildQueuePreferencePayload(
           state,
-          `${notice}\nEdit your platforms or set an optional training time below.`,
+          `${notice}\nOptional start time keeps your rank. Offer Next skips you until then.`,
           inQueue.preferredSpots,
           webUrl,
           Date.now(),
@@ -1118,6 +1141,20 @@ async function handleComponent(
       preferredSpots
     });
     return ephemeralReply(res.reply);
+  }
+
+  if (parsed.action === "qstart") {
+    const raw = interaction.data?.values?.[0];
+    const delay = START_DELAY_PRESETS.find(minutes => String(minutes) === raw);
+    if (!delay && raw !== "now") return ephemeralReply("Choose a start time from the menu.");
+    const availableAt = delay ? Date.now() + delay * 60_000 : null;
+    const res = await sendRoomCommand(stub, {
+      type: "set_pref", interactionId: interaction.id, roomId: parsed.roomId,
+      actorId: linkedActor.id, availableAt
+    });
+    return ephemeralReply(res.ok && availableAt
+      ? `Available from <t:${Math.floor(availableAt / 1000)}:f>. Your queue position is unchanged.`
+      : res.reply);
   }
 
   if (parsed.action === "qtrain") {
@@ -1444,6 +1481,9 @@ export default {
         case 3: // MESSAGE_COMPONENT
           return await handleComponent(interaction, env, url.origin, ctx);
         case 5: // MODAL_SUBMIT
+          if (parseCustomId(interaction.data?.custom_id)?.action === "join_pick") {
+            return await handleComponent(interaction, env, url.origin, ctx);
+          }
           return await handleModalSubmit(interaction, env, ctx);
         default:
           return ephemeralReply("Unsupported interaction type.");

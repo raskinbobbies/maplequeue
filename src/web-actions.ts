@@ -18,6 +18,10 @@ export interface WebActionBody {
   };
   preferredSpots?: number[];
   trainMinutes?: number | null;
+  availableAt?: number | null;
+  expectedNext?: string;
+  allowOccupied?: boolean;
+  allowEarly?: boolean;
   spotIndex?: number | null;
   targetUserId?: string;
   anchorUserId?: string;
@@ -74,6 +78,16 @@ export async function buildWebActionCommand(params: {
 }): Promise<BuiltWebActionCommand> {
   const { env, state, body, actor, authActor, isMod, interactionId, scope, lookupIgn } = params;
 
+  const now = Date.now();
+  let { availableAt } = body;
+  if (availableAt != null && (!Number.isSafeInteger(availableAt) || availableAt < now - 60_000 ||
+      availableAt > now + 25 * 60 * 60_000)) {
+    return { ok: false, status: 400, error: "Choose a start time within the next day." };
+  }
+
+  // A selected minute may have arrived during an IGN lookup or in transit.
+  if (availableAt != null && availableAt <= now) availableAt = null;
+
   switch (body.action) {
     case "adopt_guest":
       if (!actor.verified) {
@@ -104,6 +118,7 @@ export async function buildWebActionCommand(params: {
           roomId: state.roomId,
           actor,
           preferredSpots: Array.isArray(body.preferredSpots) ? body.preferredSpots : undefined,
+          ...(availableAt !== undefined ? { availableAt } : {}),
           ...(parsed.value !== undefined ? { trainMinutes: parsed.value } : {})
         }
       };
@@ -121,9 +136,10 @@ export async function buildWebActionCommand(params: {
           actorId: actor.id,
           preferredSpots: Array.isArray(body.preferredSpots)
             ? body.preferredSpots
-            : parsed.value !== undefined
+            : parsed.value !== undefined || availableAt !== undefined
               ? undefined
               : [],
+          ...(availableAt !== undefined ? { availableAt } : {}),
           ...(parsed.value !== undefined ? { trainMinutes: parsed.value } : {})
         }
       };
@@ -132,7 +148,7 @@ export async function buildWebActionCommand(params: {
     case "set_guest_train": {
       const parsed = parseTrainMinutes(body.trainMinutes);
       if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
-      if (parsed.value === undefined || typeof body.targetUserId !== "string" || !body.targetUserId) {
+      if ((parsed.value === undefined && availableAt === undefined) || typeof body.targetUserId !== "string" || !body.targetUserId) {
         return { ok: false, status: 400, error: "Choose a guest and training duration." };
       }
       return {
@@ -143,6 +159,7 @@ export async function buildWebActionCommand(params: {
           roomId: state.roomId,
           targetUserId: body.targetUserId,
           trainMinutes: parsed.value,
+          ...(availableAt !== undefined ? { availableAt } : {}),
           actor: authActor,
           isMod
         }
@@ -191,10 +208,13 @@ export async function buildWebActionCommand(params: {
         ok: true,
         cmd: {
           type: "fill",
+          allowEarly: body.allowEarly === true,
           interactionId,
           roomId: state.roomId,
           spotIndex: body.spotIndex,
-          targetUserId: body.targetUserId ? resolveRealRoomUserId(state, body.targetUserId) : undefined,
+          ...(typeof body.expectedNext === "string" && body.expectedNext
+            ? { expectedNext: body.expectedNext, allowOccupied: body.allowOccupied === true }
+            : { targetUserId: body.targetUserId ? resolveRealRoomUserId(state, body.targetUserId) : undefined }),
           actor: authActor,
           isMod
         }
@@ -275,6 +295,7 @@ export async function buildWebActionCommand(params: {
         ok: true,
         cmd: {
           type: "seat_move",
+          allowEarly: body.allowEarly === true,
           replacement,
           interactionId,
           roomId: state.roomId,
@@ -320,6 +341,7 @@ export async function buildWebActionCommand(params: {
         cmd: {
           type: "add_guest",
           replaceOccupantId,
+          ...(spotIndex === null && availableAt != null ? { availableAt } : {}),
           ...(parsed.value != null ? { trainMinutes: parsed.value } : {}),
           interactionId,
           roomId: state.roomId,

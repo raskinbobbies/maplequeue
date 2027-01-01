@@ -408,12 +408,13 @@ async function drainBoardEdits(
       if (outcome === "rate_limited") break;
     }
 
+    const renderedAt = Date.now();
     let payload: DiscordMessagePayload;
     let clearedImage = false;
     let hasImagePayload = false;
 
     if (file) {
-      payload = buildBoardPayload(snapshot, { attachmentFilename: file.filename });
+      payload = buildBoardPayload(snapshot, { attachmentFilename: file.filename }, renderedAt);
       hasImagePayload = true;
     } else if (
       // Also covers a failed render: an outdated map beats wiping the one on the card
@@ -424,10 +425,10 @@ async function drainBoardEdits(
       payload = buildBoardPayload(snapshot, {
         keepAttachmentId: keepId,
         keepAttachmentFilename: keepFilename
-      });
+      }, renderedAt);
       hasImagePayload = true;
     } else {
-      payload = buildBoardPayload(snapshot, { clearAttachments: true });
+      payload = buildBoardPayload(snapshot, { clearAttachments: true }, renderedAt);
       clearedImage = true;
     }
 
@@ -477,6 +478,12 @@ async function drainBoardEdits(
 
         const current = host.loadState();
         if (current && current.roomId === entry.room_id && current.messageId === entry.message_id) {
+          // A start alarm may have fired while this PATCH was in flight.
+          // Acknowledge only the clock actually rendered so the alarm can re-arm.
+          if (current.revision === snapshot.revision && current.queue.some(q =>
+              q.availableAt && q.availableAt > renderedAt && q.availableAt <= finishedAt)) {
+            current.etaRefresh = { revision: current.revision, lastAt: renderedAt };
+          }
           current.lastAttachmentId = nextAttId;
           current.lastAttachmentFilename = nextAttFilename;
           current.lastRenderedVisualRevision = nextRenderedRev;
