@@ -1350,14 +1350,25 @@ describe("pre-offers on occupied spots", () => {
     expect(offerSpot(room, 2, "1", false, 1301).ok).toBe(false);
   });
 
-  it("offers an occupied spot to an in-game guest instead of seating them", () => {
+  it("keeps a manual guest offer while the other player's offer expires, until claimed or cancelled", () => {
     let room = handoff();
     room = mustOk(addGuestPlayer(room, { id: "guest_randy", name: "Randy", ign: "Randy", avatar: null }, null, "1", false, 2100));
     const res = offerSpot(room, 0, "1", false, 2200, "guest_randy");
     const next = mustOk(res);
     expect(res.ok && res.promoted?.user.id).toBe("guest_randy");
     expect(next.spots[0]!.occupant?.id).toBe("1");
-    const claimed = mustOk(claimSpot(next, 0, u("1", "Leader"), false, 2300));
+    expect(next.spots[0]!.pendingOffer?.expiresAt).toBeNull();
+    expect(res.ok && res.reply).toContain("No expiry");
+    const late = 2200 + 3 * OFFER_TTL_MS;
+    const after = expirePendingOffers(next, late)!;
+    expect(after.spots[1]!.pendingOffer).toBeNull();
+    expect(after.spots[0]!.pendingOffer?.user.id).toBe("guest_randy");
+    expect(expirePendingOffers(after, late + 1)).toBeNull();
+    expect(offerSpot(after, 0, "1", false, late, "3")).toMatchObject({ ok: false, error: expect.stringContaining("already offered") });
+    const cancelled = mustOk(removeUser(after, "guest_randy", "1", false, late, "offer"));
+    expect(cancelled.spots[0]!.pendingOffer).toBeNull();
+    expect(cancelled.spots[0]!.occupant?.id).toBe("1");
+    const claimed = mustOk(claimSpot(after, 0, u("1", "Leader"), false, late));
     expect(claimed.spots[0]!.occupant?.id).toBe("guest_randy");
     expect(claimed.leaderId).toBe("1");
   });

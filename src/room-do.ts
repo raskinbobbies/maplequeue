@@ -1,5 +1,5 @@
 import type { SeatReplacement } from "./state/seat-ops.ts";
-import { firstReadyWaiter } from "./state/shared.ts";
+import { firstReadyWaiter, offerExpired } from "./state/shared.ts";
 import { discordManager, managerActions, type AccessOperation } from "./managers.ts";
 import { DurableObject } from "cloudflare:workers";
 import type { Env, PresetSpot, RoomState, UserRef, World } from "./types.ts";
@@ -944,7 +944,7 @@ export class MapRoomDO extends DurableObject<Env> {
   private enqueuePromotionPing(
     id: string,
     state: RoomState,
-    promoted: { user: UserRef; spotIndex: number; spotLabel: string; offerExpiresAt?: number },
+    promoted: NonNullable<Extract<StateOutcome, { ok: true }>["promoted"]>,
     now: number
   ): void {
     if (!state.messageId || !state.channelId || state.channelId === "web") return;
@@ -995,7 +995,7 @@ export class MapRoomDO extends DurableObject<Env> {
     if (!messageId || !channelId || channelId === "web") return;
     for (const spot of before.spots) {
       const offer = spot.pendingOffer;
-      if (!offer || now < offer.expiresAt) continue;
+      if (!offer || !offerExpired(offer, now)) continue;
       // Doubles as the Discord nonce, which is capped at 25 characters
       const id = `x${offer.offeredAt.toString(36)}-${spot.index}-${roomId.slice(-8)}`;
       this.ctx.storage.sql.exec(
@@ -1188,7 +1188,7 @@ export class MapRoomDO extends DurableObject<Env> {
         deadlines.push(published);
       }
       for (const spot of state.spots) {
-        if (spot.pendingOffer) {
+        if (spot.pendingOffer?.expiresAt != null) {
           deadlines.push(spot.pendingOffer.expiresAt);
         }
       }

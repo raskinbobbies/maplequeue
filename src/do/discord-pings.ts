@@ -1,4 +1,5 @@
 import { sanitizeLabel } from "../discord-security.ts";
+import { offerExpired } from "../state/shared.ts";
 import { DiscordApiError, type DiscordClient } from "../discord-api.ts";
 import {
   EXPIRY_PING_MAX_AGE_MS,
@@ -126,7 +127,7 @@ export async function drainPromotionPings(
     const matchesOffer =
       spot?.pendingOffer?.user.id === ping.user_id &&
       spot?.pendingOffer?.offeredAt === ping.seated_at &&
-      Date.now() < spot.pendingOffer.expiresAt;
+      !offerExpired(spot.pendingOffer, Date.now());
     const stillValid =
       Date.now() < ping.expires_at &&
       latest !== null &&
@@ -144,7 +145,11 @@ export async function drainPromotionPings(
       const mentionId = await host.resolveDiscordMentionId(latest.guildId, latest.world, targetUser);
       const offerExpiresAt = matchesOffer ? spot!.pendingOffer!.expiresAt : null;
       const spotOccupied = matchesOffer && Boolean(spot!.occupant);
-      if (mentionId) {
+      if (matchesOffer && offerExpiresAt === null) {
+        const player = mentionId ? `<@${mentionId}>` : `**${sanitizeLabel(targetUser?.ign || targetUser?.name || "Player", 32)}**`;
+        const content = `Offered **${ping.spot_label}** to ${player} at **${latest.mapName} (Ch. ${latest.ch})**. No expiry. The Party Leader can click **✓ Claim Spot** when ready.`;
+        await host.discord.sendNotice(ping.channel_id, content, mentionId ? [mentionId] : [], ping.id);
+      } else if (mentionId) {
         await host.discord.sendPromotionPing(
           ping.channel_id,
           mentionId,

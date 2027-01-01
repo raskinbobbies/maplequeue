@@ -3,6 +3,7 @@ import {
   MAX_VISUAL_QUEUE,
   MAX_VISUAL_SPOT_WAITERS,
   ROOM_TTL_MS,
+  type PendingOffer,
   type QueueEntry,
   type RoomState,
   type Spot,
@@ -16,7 +17,7 @@ export interface MutationResult {
   state: RoomState;
   visualChanged: boolean;
   reply: string;
-  promoted?: { user: UserRef; spotIndex: number; spotLabel: string; offerExpiresAt?: number };
+  promoted?: { user: UserRef; spotIndex: number; spotLabel: string; offerExpiresAt?: number | null };
   coverRequest?: {
     spotIndex: number;
     spotLabel: string;
@@ -33,6 +34,10 @@ export interface MutationError {
 }
 
 export type StateOutcome = MutationResult | MutationError;
+
+export function offerExpired(offer: PendingOffer, now: number): boolean {
+  return offer.expiresAt !== null && now >= offer.expiresAt;
+}
 
 export function cloneState(state: RoomState): RoomState {
   return {

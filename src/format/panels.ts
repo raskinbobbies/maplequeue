@@ -451,7 +451,8 @@ export function buildPlayerPanelPayload(state: RoomState, targetUserId: string, 
       }));
     if (offerOptions.length > 0) {
       rows.push(
-        selectRow(buildCustomId(state.roomId, "mp_hand", arg), later ? `Offer early to ${name} (5 min claim)...` : `Offer Spot to ${name} (5 min claim)...`, offerOptions)
+        selectRow(buildCustomId(state.roomId, "mp_hand", arg),
+          `${later ? "Offer early" : "Offer Spot"} to ${name} (${isGuestUserId(targetUserId) ? "no expiry" : "5 min claim"})...`, offerOptions)
       );
     }
   }

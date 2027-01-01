@@ -24,6 +24,7 @@ import {
   bumpRevision,
   cloneState,
   normalizePreferredSpots,
+  offerExpired,
   recordSpotStint,
   visibleQueueSignature,
   type MutationResult,
@@ -327,7 +328,7 @@ export function reopenRoom(
   next.status = "active";
   next.pendingLeaderClaim = null;
   for (const spot of next.spots) {
-    if (spot.pendingOffer && now >= spot.pendingOffer.expiresAt) spot.pendingOffer = null;
+    if (spot.pendingOffer && offerExpired(spot.pendingOffer, now)) spot.pendingOffer = null;
     if (!spot.occupant) continue;
     // New stint, so the closed downtime is not counted
     spot.spotSeatedAt = now;
