@@ -429,14 +429,14 @@ function normalizeRoomState(raw: RoomState): RoomState {
   return normalized;
 }
 
-// Coalesce countdown ticks with the next change in queue availability.
-// Start times only need one wake, even on boards without leave timers.
+// Only linked boards with live timers need minute edits. An earlier
+// availability change must also refresh the next-player button on time.
 function etaRefreshDeadline(state: RoomState): number | null {
   if (state.status !== "active" || !state.messageId) return null;
   const last = state.etaRefresh?.revision === state.revision ? state.etaRefresh.lastAt : state.updatedAt;
   if (last === null) return null;
-  let next = state.spots.some(s => s.occupant && s.leavingAt != null && s.leavingAt > last)
-    ? last + 60_000 : Infinity;
+  const ticking = state.queue.length > 0 || state.spots.some(s => s.occupant && (s.seatedAt != null || s.leavingAt != null));
+  let next = ticking ? last + 60_000 : Infinity;
   for (const entry of state.queue) {
     if (entry.availableAt && entry.availableAt > last) next = Math.min(next, entry.availableAt);
   }

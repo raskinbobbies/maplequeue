@@ -1666,19 +1666,39 @@ describe("MapRoomDO board image resilience", () => {
     mock.setState(state);
     await editCh();
     const calls = vi.mocked(fetch);
-    expect(mock.getAlarm()).toBe(availableAt);
+    expect(mock.getAlarm()).toBe(Date.now() + 60_000);
+    calls.mockClear();
+    vi.setSystemTime(mock.getAlarm()!);
+    await roomDo.alarm();
+    expect(readRequestBodyText(calls.mock.calls[0]![1]?.body)).toContain("1m waiting");
     calls.mockClear();
     vi.setSystemTime(availableAt);
     await roomDo.alarm();
     expect(calls).toHaveBeenCalledOnce();
     expect(readRequestBodyText(calls.mock.calls[0]![1]?.body)).toContain("Offer to Later");
-    expect(mock.getAlarm()).toBeGreaterThan(availableAt + 60_000);
+    expect(mock.getAlarm()).toBe(availableAt + 60_000);
   });
 
-  it("ticks linked leave times in place, then stops without extending the room", async () => {
+  it("stops clock edits once the last waiter leaves an empty board", async () => {
+    const { mock, roomDo, editCh } = await setup();
+    const state = mock.getState()!;
+    state.queue = [{ user: { id: "later", name: "Later", avatar: null }, joinedAt: Date.now() }];
+    mock.setState(state);
+    await editCh();
+    expect(mock.getAlarm()).toBe(Date.now() + 60_000);
+    const res = await sendCmd(roomDo, { type: "leave", roomId: state.roomId, interactionId: "leave-last",
+      actorId: "later", scope: "queue" });
+    expect(res.ok).toBe(true);
+    await mock.flushBackground();
+    expect(mock.getState()?.queue).toHaveLength(0);
+    expect(mock.getAlarm()).toBeGreaterThan(Date.now() + 60_000);
+  });
+
+  it("ticks seated and overdue durations in place without extending the room", async () => {
     const { patches, posts, mock, editCh, render, roomDo } = await setup();
     const state = mock.getState()!;
     state.spots[0]!.occupant = state.leader!;
+    state.spots[0]!.seatedAt = Date.now();
     state.spots[0]!.leavingAt = Date.now() + 66 * 60_000;
     mock.setState(state);
     await editCh();
@@ -1689,7 +1709,7 @@ describe("MapRoomDO board image resilience", () => {
     vi.setSystemTime(mock.getAlarm()!);
     await roomDo.alarm();
     expect(calls).toHaveBeenCalledOnce();
-    expect(readRequestBodyText(calls.mock.calls[0]![1]?.body)).toContain("(~1h 5m)");
+    expect(readRequestBodyText(calls.mock.calls[0]![1]?.body)).toContain("1h 5m left");
     expect(patches.at(-1)).toMatchObject({ multipart: false, attachments: [{ id: "gal-1" }] });
     expect(render).not.toHaveBeenCalled();
     expect(posts).toHaveLength(1);
@@ -1699,9 +1719,16 @@ describe("MapRoomDO board image resilience", () => {
     expect(mock.getAlarm()).toBe(Date.now() + 60_000);
     vi.setSystemTime(state.spots[0]!.leavingAt! + 1000);
     await roomDo.alarm();
-    expect(mock.getAlarm()).toBeGreaterThan(Date.now() + 60_000);
+    expect(mock.getAlarm()).toBe(Date.now() + 60_000);
     expect(calls).toHaveBeenCalledTimes(2);
-    expect(readRequestBodyText(calls.mock.calls[1]![1]?.body)).toContain(`(<t:${Math.floor(state.spots[0]!.leavingAt! / 1000)}:R>)`);
+    const body = readRequestBodyText(calls.mock.calls[1]![1]?.body);
+    expect(body).toContain("1h 6m seated");
+    expect(body).toContain("Over by <1m");
+    vi.setSystemTime(mock.getAlarm()!);
+    await roomDo.alarm();
+    expect(readRequestBodyText(calls.mock.calls[2]![1]?.body)).toContain("Over by 1m");
+    expect(mock.getState()!.expiresAt).toBe(start.expiresAt);
+    expect(posts).toHaveLength(1);
   });
 
   it("pauses a missing board's clock without closing the room, and resumes after a room change", async () => {
