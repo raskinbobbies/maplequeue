@@ -9,6 +9,7 @@ import {
   ACCENT_ACTIVE,
   ACCENT_CLOSED,
   countComponents,
+  countTextChars,
   formatBoardUser,
   formatLeaderHeader,
   formatSpotNote,
@@ -25,14 +26,6 @@ function offerDeadline(expiresAt: number | null): string {
   return expiresAt === null ? "No expiry" : `expires <t:${Math.floor(expiresAt / 1000)}:R>`;
 }
 
-function textLength(value: unknown): number {
-  if (Array.isArray(value)) return value.reduce<number>((n, v) => n + textLength(v), 0);
-  if (!value || typeof value !== "object") return 0;
-  const node = value as Record<string, unknown>;
-  const own = node.type === 10 && typeof node.content === "string" ? node.content.length : 0;
-  return own + textLength(node.components) + textLength(node.accessory);
-}
-
 export function buildBoardPayload(
   state: RoomState,
   opts: BoardPayloadOptions = {},
@@ -41,12 +34,12 @@ export function buildBoardPayload(
   let payload!: DiscordMessagePayload;
   for (const spotLimit of WAITER_LIMITS) {
     payload = renderBoard(state, opts, spotLimit, now);
-    if (textLength(payload.components) <= MAX_BOARD_TEXT) return payload;
+    if (countTextChars(payload.components) <= MAX_BOARD_TEXT) return payload;
     // Preserve the first waiter and offer context ahead of decorative icons.
     if (spotLimit === 1 && opts.monsterIds) {
       opts = { ...opts, monsterIds: undefined };
       payload = renderBoard(state, opts, spotLimit, now);
-      if (textLength(payload.components) <= MAX_BOARD_TEXT) return payload;
+      if (countTextChars(payload.components) <= MAX_BOARD_TEXT) return payload;
     }
   }
   return payload;
