@@ -55,4 +55,4 @@ npm test
 
 On first use of each preset, the bot looks up its [application emojis](https://docs.discord.com/developers/resources/emoji#applicationowned-emoji) and creates missing `mq_*` icons using the existing bot token. It reuses matching names and never edits guild emojis. A failed lookup leaves platform labels and controls available. Custom maps keep the dividers without monster icons.
 
-The platform pins in `src/platform-monsters.ts` use spawn locations from [Classic Maple Wiki](https://classicmaplewiki.com/maps/perilous-descent-iii/) and [MapleStory Classic](https://maplestory-classic.com/maps/perilous-descent-iii). The pixel art lives in `src/monster-art.ts`.
+The platform pins in `src/platform-monsters.ts` use spawn locations from [Classic Maple Wiki](https://classicmaplewiki.com/maps/perilous-descent-iii/) and [MapleStory Classic](https://maplestory-classic.com/maps/perilous-descent-iii). The vector portraits in `src/monster-art.ts` render to transparent 128×128 PNGs. The bot registers them under `mq_v2_*` so existing messages can still use the original icons.

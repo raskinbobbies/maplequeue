@@ -32,22 +32,27 @@ describe("Discord monster icons", () => {
     expect(keys.size).toBe(14);
     for (const key of keys) {
       expect(monsterSvg(key)).not.toContain("undefined");
+      expect(monsterSvg(key)).toContain("<path");
       const png = await renderMonsterPng(key);
       expect([...png.slice(0, 4)]).toEqual([137, 80, 78, 71]);
       const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
       expect([view.getUint32(16), view.getUint32(20)]).toEqual([128, 128]);
+      expect(png[25]).toBe(6); // PNG color type RGBA, preserving the transparent background
       expect(png.length).toBeLessThan(256 * 1024);
     }
   });
 
-  it("reuses existing application emojis and only creates the missing one across concurrent opens", async () => {
+  it("reuses current art and upgrades a pixel icon only once across concurrent opens", async () => {
     const requests: Request[] = [];
     const discord = createDiscordClient("test", async (url, init) => {
       const req = new Request(url, init);
       requests.push(req);
       return Response.json(req.method === "GET"
-        ? { items: [{ id: ids.echopus, name: "mq_echopus" }] }
-        : { id: ids.duskmander, name: "mq_duskmander" });
+        ? { items: [
+            { id: ids.echopus, name: "mq_v2_echopus" },
+            { id: "123456789012345681", name: "mq_duskmander" }
+          ] }
+        : { id: ids.duskmander, name: "mq_v2_duskmander" });
     });
     const catalog = new MonsterCatalog();
     expect(await Promise.all([catalog.resolve("pd3", app, discord), catalog.resolve("pd3", app, discord)])).toEqual([ids, ids]);
@@ -56,15 +61,15 @@ describe("Discord monster icons", () => {
       expect(req.url).toBe(`https://discord.com/api/v10/applications/${app}/emojis`);
       expect(req.headers.get("authorization")).toBe("Bot test");
     }
-    expect(await requests[1]!.json()).toEqual({ name: "mq_duskmander", image: expect.stringMatching(/^data:image\/png;base64,iVBOR/) });
+    expect(await requests[1]!.json()).toEqual({ name: "mq_v2_duskmander", image: expect.stringMatching(/^data:image\/png;base64,iVBOR/) });
   });
 
   it("keeps known icons on a rate limit and rechecks before retrying uploads", async () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const list = vi.fn().mockResolvedValueOnce([{ name: "mq_echopus", id: ids.echopus }])
-        .mockResolvedValue(Object.entries(ids).map(([key, id]) => ({ name: "mq_" + key, id })));
+      const list = vi.fn().mockResolvedValueOnce([{ name: "mq_v2_echopus", id: ids.echopus }])
+        .mockResolvedValue(Object.entries(ids).map(([key, id]) => ({ name: "mq_v2_" + key, id })));
       const create = vi.fn().mockRejectedValue(new DiscordApiError(429, "", 90_000));
       const client = { listApplicationEmojis: list, createApplicationEmoji: create };
       const catalog = new MonsterCatalog();
@@ -101,11 +106,11 @@ describe("Discord monster icons", () => {
     const parts = buildBoardPayload(room, { monsterIds: ids }, 120001).components[0]!.components as DiscordComponent[];
     expect(parts.map(p => p.type)).toEqual([10, 14, 9, 14, 10, 14, 9, 14, 10, 14, 10, 14, 10, 1]);
     const first = JSON.stringify(parts[2]);
-    expect(first).toContain(`<:mq_echopus:${ids.echopus}> Top`);
+    expect(first).toContain(`<:mq_v2_echopus:${ids.echopus}> Top`);
     for (const bit of ["2m seated", "2m waiting", "Offer to Frutie"]) expect(first).toContain(bit);
     expect(JSON.stringify(parts[6])).toContain("Claim Spot");
-    expect(parts[8]!.content).toContain(`<:mq_duskmander:${ids.duskmander}><:mq_echopus:${ids.echopus}> Bot-Left`);
-    expect(JSON.stringify(buildBoardPayload(room))).not.toContain("mq_echopus");
+    expect(parts[8]!.content).toContain(`<:mq_v2_duskmander:${ids.duskmander}><:mq_v2_echopus:${ids.echopus}> Bot-Left`);
+    expect(JSON.stringify(buildBoardPayload(room))).not.toContain("mq_v2_echopus");
   });
 
   it("preserves seven dividers and all eight actions with a minimap at the component limit", () => {
@@ -118,6 +123,6 @@ describe("Discord monster icons", () => {
     expect(inner.filter(p => p.type === 14)).toHaveLength(7);
     expect(inner.filter(p => p.type === 9)).toHaveLength(8);
     expect(countComponents(components)).toBeLessThanOrEqual(40);
-    expect(JSON.stringify(inner).match(/<:mq_/g)).toHaveLength(32);
+    expect(JSON.stringify(inner).match(/<:mq_v2_/g)).toHaveLength(32);
   });
 });
