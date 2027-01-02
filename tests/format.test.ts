@@ -478,7 +478,8 @@ describe("unified board and Manage Players panel", () => {
     expect(chars).toBeLessThanOrEqual(4000);
   });
 
-  it("shows a pre-offer under the seated player with a Claim button, within limits on 8 spots", () => {
+  // Clock labels with zero, one and two minute digits can select different waiter limits.
+  it.each([0, 5, 58])("keeps eight pre-offers and Claim buttons within limits at minute %i", (minute) => {
     let room = room8();
     for (let i = 0; i < 8; i++) {
       const seated = `3000000000000000${i}0`;
@@ -494,7 +495,8 @@ describe("unified board and Manage Players panel", () => {
     for (let i = 0; i < MAX_QUEUE; i++) {
       room = mustOk(joinQueue(room, u(String(500000000000000000n + BigInt(i)), `W${i}`), 5000, i < 10 ? [] : [i % 8]));
     }
-    const payload = buildBoardPayload(room, { attachmentFilename: "m.png" });
+    const now = Date.UTC(2027, 0, 2, 9, minute, 30);
+    const payload = buildBoardPayload(room, { attachmentFilename: "m.png" }, now);
     const text = JSON.stringify(payload.components);
     expect(text.match(/✓ Claim Spot"/g)).toHaveLength(8);
     expect(text).toContain("<@300000000000000000>");

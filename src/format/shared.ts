@@ -1,3 +1,4 @@
+import type { MonsterIds } from "../platform-monsters.ts";
 import { isGuestUserId, sanitizeNote, truncateCodePoints } from "../discord-security.ts";
 import { formatTrainDuration } from "../state/queue-ops.ts";
 import { DISCORD_EPHEMERAL, START_DELAY_PRESETS, type RoomState } from "../types.ts";
@@ -11,6 +12,7 @@ export interface DiscordComponent {
 }
 
 export interface BoardPayloadOptions {
+  monsterIds?: MonsterIds;
   attachmentFilename?: string;
   keepAttachmentId?: string;
   keepAttachmentFilename?: string;

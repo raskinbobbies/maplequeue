@@ -69,6 +69,7 @@ import {
   type MessageAttachmentRow
 } from "./do/discord-sync.ts";
 import { buildBoardPayload, type DiscordMessagePayload } from "./format.ts";
+import { MonsterCatalog, RoomEmojiCache } from "./do/monster-emojis.ts";
 import {
   createDiscordClient,
   DiscordApiError,
@@ -491,6 +492,8 @@ export class MapRoomDO extends DurableObject<Env> {
   private openingInteractionId: string | null = null;
   private openingPromise: Promise<RoomCommandResponse> | null = null;
   private readonly discord: DiscordClient;
+  private readonly roomEmojis = new RoomEmojiCache();
+  private monsterCatalog?: MonsterCatalog;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1338,6 +1341,7 @@ export class MapRoomDO extends DurableObject<Env> {
       resolveDiscordMentionId: (guildId, world, user) =>
         this.resolveDiscordMentionId(guildId, world, user),
       tryRenderBoardImage: (state) => this.tryRenderBoardImage(state),
+      getMonsterIds: (slug) => this.roomEmojis.get(this.env, slug),
       postBoardWithAmbiguousRetry: (channelId, payload, file) =>
         this.postBoardWithAmbiguousRetry(channelId, payload, file),
       rescheduleAlarm: () => this.rescheduleAlarm(),
@@ -1374,6 +1378,12 @@ export class MapRoomDO extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.origin === "https://room.internal" && url.pathname === "/monster-emojis" && request.method === "GET") {
+      this.monsterCatalog ??= new MonsterCatalog();
+      const ids = this.monsterCatalog.resolve(url.searchParams.get("map") ?? "", this.env.DISCORD_APPLICATION_ID, this.discord);
+      this.ctx.waitUntil(ids);
+      return Response.json(await ids);
+    }
     if (url.pathname === "/ws" && request.method === "GET") {
       const current = this.reconcileExpiry(Date.now());
       // Checked here, with no await before the accept, so a replacement board cannot slip in between
@@ -1642,9 +1652,12 @@ export class MapRoomDO extends DurableObject<Env> {
       discordLinked: true,
       status: "active"
     };
-    const file =
-      cmd.canAttachFiles === false ? undefined : await this.tryRenderBoardImage(activeView);
+    const [file, monsterIds] = await Promise.all([
+      cmd.canAttachFiles === false ? undefined : this.tryRenderBoardImage(activeView),
+      this.roomEmojis.get(this.env, activeView.mapSlug)
+    ]);
     const payload = buildBoardPayload(activeView, {
+      monsterIds,
       attachmentFilename: file?.filename
     });
     payload.nonce = cmd.interactionId;
@@ -1661,7 +1674,7 @@ export class MapRoomDO extends DurableObject<Env> {
         logImageFallback(err);
         imageCooldown = imageCooldownMs(err);
         try {
-          const textPayload = buildBoardPayload(activeView);
+          const textPayload = buildBoardPayload(activeView, { monsterIds });
           textPayload.nonce = cmd.interactionId;
           textPayload.enforce_nonce = true;
           posted = await this.postBoardWithAmbiguousRetry(activeView.channelId, textPayload);
@@ -1747,9 +1760,12 @@ export class MapRoomDO extends DurableObject<Env> {
       channelId: cmd.channelId,
       discordLinked: true
     };
-    const file =
-      cmd.canAttachFiles === false ? undefined : await this.tryRenderBoardImage(previewState);
+    const [file, monsterIds] = await Promise.all([
+      cmd.canAttachFiles === false ? undefined : this.tryRenderBoardImage(previewState),
+      this.roomEmojis.get(this.env, previewState.mapSlug)
+    ]);
     const payload = buildBoardPayload(previewState, {
+      monsterIds,
       attachmentFilename: file?.filename
     });
     payload.nonce = cmd.interactionId;
@@ -1765,7 +1781,7 @@ export class MapRoomDO extends DurableObject<Env> {
         logImageFallback(err);
         imageCooldown = imageCooldownMs(err);
         try {
-          const textPayload = buildBoardPayload(previewState);
+          const textPayload = buildBoardPayload(previewState, { monsterIds });
           textPayload.nonce = cmd.interactionId;
           textPayload.enforce_nonce = true;
           posted = await this.postBoardWithAmbiguousRetry(cmd.channelId, textPayload);

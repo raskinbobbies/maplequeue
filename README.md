@@ -50,3 +50,9 @@ npm test
    DISCORD_APPLICATION_ID=... DISCORD_BOT_TOKEN=... DISCORD_GUILD_ID=... npm run register
    ```
 6. Point **Interactions Endpoint URL** to `https://queue.maplelounge.app/interactions` (or your Worker custom domain).
+
+### Platform icons
+
+On first use of each preset, the bot looks up its [application emojis](https://docs.discord.com/developers/resources/emoji#applicationowned-emoji) and creates missing `mq_*` icons using the existing bot token. It reuses matching names and never edits guild emojis. A failed lookup leaves platform labels and controls available. Custom maps keep the dividers without monster icons.
+
+The platform pins in `src/platform-monsters.ts` use spawn locations from [Classic Maple Wiki](https://classicmaplewiki.com/maps/perilous-descent-iii/) and [MapleStory Classic](https://maplestory-classic.com/maps/perilous-descent-iii). The pixel art lives in `src/monster-art.ts`.
