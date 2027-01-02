@@ -46,4 +46,6 @@ export function platformMonsters(slug: string, {x, y}: Pick<Spot, "x" | "y">): r
 }
 
 export type MonsterIds = Partial<Record<Monster, string>>;
-export const emojiName = (key: Monster) => `mq_${key}`;
+// Discord reuses existing emoji IDs by name. Bump the art revision to upload
+// new portraits without invalidating emoji on older messages.
+export const emojiName = (key: Monster) => `mq_v2_${key}`;
