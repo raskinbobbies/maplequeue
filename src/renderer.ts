@@ -1,4 +1,5 @@
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
+import { monsterSvg, type Monster } from "./monster-art.ts";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import type { RoomState, UserRef } from "./types.ts";
 import { MAX_VISUAL_SPOT_WAITERS } from "./types.ts";
@@ -687,6 +688,11 @@ export async function renderTacticalCardPng(
     console.warn("2x minimap render failed; retrying at 1x:", err);
     return rasterize(svg, width);
   }
+}
+
+export async function renderMonsterPng(key: Monster): Promise<Uint8Array> {
+  await ensureWasm();
+  return rasterize(monsterSvg(key), 128);
 }
 
 function rasterize(svg: string, targetWidth: number): Uint8Array {

@@ -4,6 +4,7 @@ import {
   type FileUpload
 } from "../discord-api.ts";
 import { buildBoardPayload, type DiscordMessagePayload } from "../format.ts";
+import type { MonsterIds } from "../platform-monsters.ts";
 import { expireRoom } from "../state.ts";
 import type { RoomState } from "../types.ts";
 import {
@@ -89,6 +90,7 @@ export interface DiscordSyncHost extends DiscordPingHost {
   getPendingEditRevision(messageId: string): number | null;
   enqueueBoardEdit(state: RoomState, now: number): void;
   tryRenderBoardImage(state: RoomState): Promise<FileUpload | undefined>;
+  getMonsterIds(slug: string): Promise<MonsterIds | undefined>;
   postBoardWithAmbiguousRetry(
     channelId: string,
     payload: DiscordMessagePayload,
@@ -119,6 +121,7 @@ async function editWithImageFallback(
   host: DiscordSyncHost,
   entry: PendingEditRow,
   snapshot: RoomState,
+  monsterIds: MonsterIds | undefined,
   payload: DiscordMessagePayload,
   file: FileUpload | undefined,
   hasImagePayload: boolean
@@ -144,7 +147,7 @@ async function editWithImageFallback(
     const freshFile = await host.tryRenderBoardImage(snapshot);
     if (freshFile) {
       try {
-        const fresh = buildBoardPayload(snapshot, { attachmentFilename: freshFile.filename });
+        const fresh = buildBoardPayload(snapshot, { monsterIds, attachmentFilename: freshFile.filename });
         const result = await editWithArchivedRecovery(host, entry, fresh, freshFile);
         return { result, uploadedFile: freshFile };
       } catch (err) {
@@ -156,7 +159,7 @@ async function editWithImageFallback(
 
   // Text-only + attachments: [] so queue state is never dropped
   logImageFallback(imageError);
-  const textOnly = buildBoardPayload(snapshot, { clearAttachments: true });
+  const textOnly = buildBoardPayload(snapshot, { monsterIds, clearAttachments: true });
   const result = await editWithArchivedRecovery(host, entry, textOnly);
   return { result, imageCooldown: imageCooldownMs(imageError) };
 }
@@ -165,6 +168,7 @@ async function repostIfSticky(
   host: DiscordSyncHost,
   entry: PendingEditRow,
   snapshot: RoomState,
+  monsterIds: MonsterIds | undefined,
   file: FileUpload | undefined,
   bumped: boolean,
   stickyRepostRooms: Set<string>,
@@ -173,9 +177,7 @@ async function repostIfSticky(
   const { sql } = host.storage;
   const postNonce = `${entry.room_id}-b${entry.revision}`;
   const postPayload: DiscordMessagePayload = {
-    ...(file
-      ? buildBoardPayload(snapshot, { attachmentFilename: file.filename })
-      : buildBoardPayload(snapshot)),
+    ...buildBoardPayload(snapshot, { monsterIds, attachmentFilename: file?.filename }),
     nonce: postNonce,
     enforce_nonce: true
   };
@@ -189,7 +191,7 @@ async function repostIfSticky(
       if (file && isRecoverableImage4xx(err)) {
         logImageFallback(err);
         const textOnly: DiscordMessagePayload = {
-          ...buildBoardPayload(snapshot),
+          ...buildBoardPayload(snapshot, { monsterIds }),
           nonce: postNonce,
           enforce_nonce: true
         };
@@ -368,9 +370,10 @@ async function drainBoardEdits(
     const canRender = !timerEdit && snapshot.status === "active" && (!imageOnCooldown || bumped);
     const visualStale = snapshot.visualRevision > lastRenderedRev || !keepId || !keepFilename;
     const renderNow = canRender && (forceRepost || visualStale);
-    const [latestMsgId, earlyFile] = await Promise.all([
+    const [latestMsgId, earlyFile, monsterIds] = await Promise.all([
       checkLatest ? host.discord.getLatestChannelMessageId(entry.channel_id) : null,
-      renderNow ? host.tryRenderBoardImage(snapshot) : undefined
+      renderNow ? host.tryRenderBoardImage(snapshot) : undefined,
+      host.getMonsterIds(snapshot.mapSlug)
     ]);
     const shouldStickyRepost =
       forceRepost || (latestMsgId !== null && latestMsgId !== entry.message_id);
@@ -399,6 +402,7 @@ async function drainBoardEdits(
         host,
         entry,
         snapshot,
+        monsterIds,
         file,
         bumped,
         stickyRepostRooms,
@@ -414,7 +418,7 @@ async function drainBoardEdits(
     let hasImagePayload = false;
 
     if (file) {
-      payload = buildBoardPayload(snapshot, { attachmentFilename: file.filename }, renderedAt);
+      payload = buildBoardPayload(snapshot, { monsterIds, attachmentFilename: file.filename }, renderedAt);
       hasImagePayload = true;
     } else if (
       // Also covers a failed render: an outdated map beats wiping the one on the card
@@ -423,12 +427,13 @@ async function drainBoardEdits(
       (snapshot.status === "active" || snapshot.visualRevision === lastRenderedRev)
     ) {
       payload = buildBoardPayload(snapshot, {
+        monsterIds,
         keepAttachmentId: keepId,
         keepAttachmentFilename: keepFilename
       }, renderedAt);
       hasImagePayload = true;
     } else {
-      payload = buildBoardPayload(snapshot, { clearAttachments: true }, renderedAt);
+      payload = buildBoardPayload(snapshot, { monsterIds, clearAttachments: true }, renderedAt);
       clearedImage = true;
     }
 
@@ -440,7 +445,7 @@ async function drainBoardEdits(
       } = timerEdit
         // Never unarchive a thread or regenerate the map just to advance a clock.
         ? { result: await host.discord.editChannelMessage(entry.channel_id, entry.message_id, payload) }
-        : await editWithImageFallback(host, entry, snapshot, payload, file, hasImagePayload);
+        : await editWithImageFallback(host, entry, snapshot, monsterIds, payload, file, hasImagePayload);
       const finishedAt = Date.now();
       host.storage.transactionSync(() => {
         sql.exec(

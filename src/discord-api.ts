@@ -39,7 +39,11 @@ export interface DiscordMessageResult {
   attachmentFilename: string | null;
 }
 
+interface ApplicationEmoji { id: string; name: string }
+
 export interface DiscordClient {
+  listApplicationEmojis(appId: string): Promise<ApplicationEmoji[]>;
+  createApplicationEmoji(appId: string, name: string, image: string): Promise<ApplicationEmoji>;
   createChannelMessage(
     channelId: string,
     payload: DiscordMessagePayload,
@@ -212,14 +216,14 @@ export function createDiscordClient(
   botToken: string,
   fetchImpl: typeof fetch = fetch
 ): DiscordClient {
-  async function requestJson(
+  async function requestJson<T = DiscordRawMessage>(
     method: string,
     path: string,
     payload?: unknown,
     file?: FileUpload,
     auth = true,
     allowInlineRetry = true
-  ): Promise<DiscordRawMessage> {
+  ): Promise<T> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const built = payload !== undefined ? buildRequestBody(payload, file) : null;
       const headers: Record<string, string> = {
@@ -249,12 +253,18 @@ export function createDiscordClient(
         throw new DiscordApiError(res.status, text, null, parseDiscordCode(text));
       }
 
-      return (await res.json()) as DiscordRawMessage;
+      return (await res.json()) as T;
     }
     throw new DiscordApiError(429, "Rate limited after retry", 2000);
   }
 
   return {
+    async listApplicationEmojis(appId) {
+      return (await requestJson<{ items: ApplicationEmoji[] }>("GET", `/applications/${appId}/emojis`)).items;
+    },
+    createApplicationEmoji(appId, name, image) {
+      return requestJson<ApplicationEmoji>("POST", `/applications/${appId}/emojis`, { name, image });
+    },
     async createChannelMessage(channelId, payload, file) {
       const msg = await requestJson("POST", `/channels/${channelId}/messages`, payload, file);
       const { attachmentId, attachmentFilename } = extractAttachment(msg, file?.filename);

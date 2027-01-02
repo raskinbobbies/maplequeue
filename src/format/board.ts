@@ -1,3 +1,4 @@
+import { emojiName, platformMonsters } from "../platform-monsters.ts";
 import { eligibleWaiters, firstReadyWaiter } from "../state/shared.ts";
 import { buildCustomId, isGuestUserId, truncateCodePoints } from "../discord-security.ts";
 import { MAP_PRESETS } from "../presets.ts";
@@ -40,7 +41,13 @@ export function buildBoardPayload(
   let payload!: DiscordMessagePayload;
   for (const spotLimit of WAITER_LIMITS) {
     payload = renderBoard(state, opts, spotLimit, now);
-    if (textLength(payload.components) <= MAX_BOARD_TEXT) break;
+    if (textLength(payload.components) <= MAX_BOARD_TEXT) return payload;
+    // Preserve the first waiter and offer context ahead of decorative icons.
+    if (spotLimit === 1 && opts.monsterIds) {
+      opts = { ...opts, monsterIds: undefined };
+      payload = renderBoard(state, opts, spotLimit, now);
+      if (textLength(payload.components) <= MAX_BOARD_TEXT) return payload;
+    }
   }
   return payload;
 }
@@ -105,43 +112,14 @@ function renderBoard(
   }
 
   const eligible = (spot: Spot) => eligibleWaiters(state, spot.index);
-  const interactiveSpotRows =
-    state.status === "active"
-      ? state.spots.filter((s) => Boolean(s.pendingOffer) || eligible(s).length).length
-      : 0;
-  // Keep worst-case 8-open-spot custom boards safely within Discord's 40-component cap
-  const includeDividers = interactiveSpotRows < 7;
-
-  if (includeDividers && containerChildren.length > 0) {
-    containerChildren.push({ type: 14, divider: true, spacing: 1 }); // Separator
-  }
-
   const boardInfo = [
     `## ${state.mapName} · Ch. ${state.ch} · ${state.world}`,
     `👑 ${state.leaderId ? leaderDisplay : "No leader"} · **${statusTag}** · ${state.queue.length} queued`
   ];
   if (claimLine) boardInfo.push(claimLine.trimStart());
-  let occupiedBuffer: string[] = [boardInfo.join("\n")];
-  const flushOccupied = () => {
-    if (occupiedBuffer.length > 0) {
-      containerChildren.push({
-        type: 10,
-        content: occupiedBuffer.join("\n")
-      });
-      occupiedBuffer = [];
-    }
-  };
-
-  const claimSection = (spotIndex: number, content: string): DiscordComponent => ({
-    type: 9, // Section
-    components: [{ type: 10, content }],
-    accessory: {
-      type: 2, // Button
-      style: 3, // Success (green)
-      label: "✓ Claim Spot",
-      custom_id: buildCustomId(state.roomId, "claim", spotIndex)
-    }
-  });
+  const header = { type: 10, content: boardInfo.join("\n") };
+  const rows: DiscordComponent[] = [];
+  const divider = () => ({ type: 14, divider: true, spacing: 1 });
 
   const waiterLine = (rank: number, entry: RoomState["queue"][number]): string => {
     const active = state.status === "active";
@@ -169,82 +147,41 @@ function renderBoard(
       custom_id: buildCustomId(state.roomId, spot.occupant ? "next_named" : "fill_named",
         `${spot.index}_${opaqueRoomUserId(state, first.id)}`)
     } : null;
-    const noteLine = formatSpotNote(spot.note);
+    const offer = state.status === "active" ? spot.pendingOffer : null;
+    const icons = opts.monsterIds ? platformMonsters(state.mapSlug, spot).map(key => {
+      const id = opts.monsterIds?.[key];
+      return id ? `<:${emojiName(key)}:${id}>` : "";
+    }).join("") : "";
+    const heading = `**${spot.index + 1} · ${icons ? icons + " " : ""}${spot.label}**`;
+    let content: string;
     if (spot.occupant) {
       const crown = isLeaderPlayer(state, spot.occupant) ? " 👑" : "";
-      const since =
-        spot.seatedAt !== null && state.status === "active"
-          ? ` · ${elapsed(now - spot.seatedAt)} seated`
-          : "";
-      const leaving =
-        spot.leavingAt != null && state.status === "active"
-          ? `\n　${departure(spot.leavingAt, now)}`
-          : "";
-      const seatedLine = `**${spot.index + 1} · ${spot.label}** — ${formatBoardUser(spot.occupant)}${crown}${since}${leaving}`;
-      const offer = state.status === "active" ? spot.pendingOffer : null;
-      const rest = noteLine + (queueLine ? `\n${queueLine}` : "");
-      if (offer) {
-        flushOccupied();
-        containerChildren.push(
-          claimSection(
-            spot.index,
-            `${seatedLine}\n↳ ⏳ Offered to ${formatBoardUser(offer.user)} · ${offerDeadline(offer.expiresAt)}${rest}`
-          )
-        );
-      } else if (state.status === "active" && nextButton) {
-        flushOccupied();
-        containerChildren.push({
-          type: 9, // Section
-          components: [{ type: 10, content: seatedLine + rest }],
-          accessory: nextButton
-        });
-      } else {
-        occupiedBuffer.push(seatedLine + rest);
-      }
-    } else if (spot.pendingOffer && state.status === "active") {
-      flushOccupied();
-      containerChildren.push(
-        claimSection(
-          spot.index,
-          `**${spot.index + 1} · ${spot.label}** — ⏳ ${formatBoardUser(spot.pendingOffer.user)} · ${offerDeadline(spot.pendingOffer.expiresAt)}` +
-            noteLine +
-            (queueLine ? `\n${queueLine}` : "")
-        )
-      );
-    } else if (state.status === "active" && nextButton) {
-      flushOccupied();
-      containerChildren.push({
-        type: 9, // Section
-        components: [
-          {
-            type: 10,
-            content:
-              `**${spot.index + 1} · ${spot.label}** — 🟢 Open` +
-              noteLine +
-              (queueLine ? `\n${queueLine}` : "")
-          }
-        ],
-        accessory: nextButton
-      });
-    } else if (state.status === "active") {
-      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — 🟢 Open${noteLine}${queueLine ? `\n${queueLine}` : ""}`);
+      const since = spot.seatedAt !== null && state.status === "active" ? ` · ${elapsed(now - spot.seatedAt)} seated` : "";
+      content = `${heading} — ${formatBoardUser(spot.occupant)}${crown}${since}`;
+      if (spot.leavingAt != null && state.status === "active") content += `\n　${departure(spot.leavingAt, now)}`;
     } else {
-      occupiedBuffer.push(`**${spot.index + 1} · ${spot.label}** — _Open_${noteLine}`);
+      content = `${heading} — ${offer ? "" : state.status === "active" ? "🟢 Open" : "_Open_"}`;
     }
-  }
-  flushOccupied();
+    if (offer) {
+      const prefix = spot.occupant ? "\n↳ ⏳ Offered to " : "⏳ ";
+      content += `${prefix}${formatBoardUser(offer.user)} · ${offerDeadline(offer.expiresAt)}`;
+    }
+    content += formatSpotNote(spot.note);
+    if (queueLine && (spot.occupant || state.status === "active")) content += `\n${queueLine}`;
 
-  if (includeDividers) {
-    containerChildren.push({ type: 14, divider: true, spacing: 1 });
+    const accessory = offer ? {
+      type: 2, style: 3, label: "✓ Claim Spot", custom_id: buildCustomId(state.roomId, "claim", spot.index)
+    } : state.status === "active" ? nextButton : null;
+    const text = { type: 10, content };
+    if (rows.length) rows.push(divider());
+    rows.push(accessory ? { type: 9, components: [text], accessory } : text);
   }
 
   const roomLink = state.webCode ? `[Share room](<${buildWebRoomUrl(state.webCode)}>) · ` : "";
   const footerText = `-# ${roomLink}Unofficial · Data & avatars by [ClassicRank](<https://classicrank.com>)`;
 
-  containerChildren.push({
-    type: 10,
-    content: footerText
-  });
+  const footer = { type: 10, content: footerText };
+  const controls: DiscordComponent[] = [];
 
   if (state.status === "active") {
     const contextButton: DiscordComponent = !state.leaderId
@@ -268,7 +205,7 @@ function renderBoard(
             custom_id: buildCustomId(state.roomId, "help")
           };
 
-    containerChildren.push({
+    controls.push({
       type: 1, // ActionRow — single clean row (5 is Discord's row limit)
       components: [
         {
@@ -299,12 +236,12 @@ function renderBoard(
       ]
     });
   } else {
-    containerChildren.push({
+    controls.push({
       type: 10,
       content: "_This map queue has ended._"
     });
     if (state.status === "closed") {
-      containerChildren.push({
+      controls.push({
         type: 1,
         components: [
           {
@@ -318,15 +255,25 @@ function renderBoard(
     }
   }
 
-  // 8 spot Sections + map image lands at 41: fold the footer into the block above it,
-  // a Section or a TextDisplay (the +1 is the Container itself)
-  if (countComponents(containerChildren) + 1 > 40) {
-    const footerAt = containerChildren.findIndex((c) => c.content === footerText);
-    const above = containerChildren[footerAt - 1]!;
-    const text = above.type === 9 ? (above.components as DiscordComponent[])[0]! : above;
-    text.content = `${text.content}\n${footerText}`;
-    containerChildren.splice(footerAt, 1);
+  // Reserve every platform divider and action first. At maximum capacity, share
+  // the first and last text blocks with the header and footer to fit Discord's 40.
+  const budget = 40 - 1 - countComponents(containerChildren) - countComponents(rows) - countComponents(controls);
+  const rowText = (row: DiscordComponent) => row.type === 9 ? (row.components as DiscordComponent[])[0]! : row;
+  if (budget >= 5 && containerChildren.length) containerChildren.push(divider());
+  if (budget >= 1) containerChildren.push(header);
+  else {
+    const first = rowText(rows[0]!);
+    first.content = `${header.content}\n${first.content}`;
   }
+  if (budget >= 4) containerChildren.push(divider());
+  containerChildren.push(...rows);
+  if (budget >= 3) containerChildren.push(divider());
+  if (budget >= 2) containerChildren.push(footer);
+  else {
+    const last = rowText(rows[rows.length - 1]!);
+    last.content = `${last.content}\n${footerText}`;
+  }
+  containerChildren.push(...controls);
 
   const payload: DiscordMessagePayload = {
     flags: DISCORD_IS_COMPONENTS_V2,
